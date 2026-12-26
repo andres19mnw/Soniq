@@ -2,10 +2,28 @@
 //!
 //! Etapa 2 de `STAGES_RUST.md`:
 //! - `yt-dlp` (+ Node runtime configurable) con progreso y clasificación de errores.
-//! - `ffmpeg` para extracción/transcodificación.
+//! - `ffmpeg` para extracción/transcodificación y postprocesado de audio/portadas.
+//! - Cola de descarga con deduplicación por `videoId` y errores parciales sin abortar.
 //! - Todos los procesos con `CREATE_NO_WINDOW` en Windows, sin terminales visibles.
-//!
-//! Este crate es un stub compilable de la Etapa 1.
+//! - Sin servidores HTTP locales.
+
+pub mod error;
+pub mod ffmpeg;
+pub mod process;
+pub mod progress;
+pub mod queue;
+pub mod yt_dlp;
+
+pub use error::{
+    DownloadError, DownloadResult, ErrorClass, TrackDownloadStatus,
+};
+pub use ffmpeg::FfmpegRunner;
+pub use process::{run_silent, run_silent_lines, ProcessOutput};
+pub use progress::{
+    DownloadProgress, ProgressStatus,
+};
+pub use queue::{DownloadQueue, QueueEntry};
+pub use yt_dlp::{YtDlpOptions, YtDlpRunner, YtDlpVideoInfo};
 
 /// Nombre de la etapa en la que este crate se implementa.
 pub const STAGE: &str = "etapa-2";

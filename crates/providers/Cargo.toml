@@ -9,3 +9,13 @@ authors.workspace = true
 
 [dependencies]
 soniq-core.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+urlencoding.workspace = true
+thiserror.workspace = true
+regex.workspace = true
+
+[dev-dependencies]
