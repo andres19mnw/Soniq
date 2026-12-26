@@ -6,6 +6,11 @@ Aplicación nativa en Rust (CLI + GUI de escritorio, referencia Sonora/GPUI) ubi
 - **Ubicación:** todo el código, migraciones, documentación y pruebas viven exclusivamente dentro de `utilsmusic/Soniq/`. No modificar los repositorios Python existentes (`ytm-downloader/`, `playlist-manager/`, `m4a-mp3/`, `bats/`).
 - **Lógica 100 % nativa en Rust:** no reutilizar ni ejecutar los módulos Python viejos para lógica de negocio. Portar a Rust nativo el matcher, parser/escritor M3U, caché, tags, `mtime`, snapshots, concurrencia y clientes HTTP (Apple iTunes, Deezer, BetterLyrics). Solo se invocan como procesos externos silenciosos (`CREATE_NO_WINDOW` en Windows): `yt-dlp`, `ffmpeg` y el puente aislado `uv`/`venv` de `spotifyscraper`.
 - **Cierre de etapa y commits:** al terminar cada etapa definida en `STAGES_RUST.md`, detente, **sugiere un nombre de commit de una línea** (`tipo: descripción`) y **espera mi aprobación** antes de ejecutar el commit o avanzar a la siguiente etapa.
+  - Usa Commits Convencionales sin scope:
+    - `feat:` para funcionalidad nueva.
+    - `fix:` para corrección de errores.
+    - `docs:` para cambios de documentación.
+    - `refactor:` para cambios drásticos de funcionamiento sin alterar el comportamiento externo.
 - **Nunca borrar por desaparición en YouTube:** archivos locales y entradas ya aprobadas en `.m3u` se conservan; solo se reportan como `missing`/`failed`.
 - **Respetar snapshots aprobados:** tras aprobar una corrida, no reordenar entradas bloqueadas; aplicar orden o `mtime` secuencial (`interval_ms`, default 2000 ms) solo al delta nuevo pendiente de aprobación.
 - **Sin servidores ni ventanas negras:** sin backend HTTP local ni terminales visibles. Todo proceso externo usa `CREATE_NO_WINDOW` en Windows.
