@@ -1,0 +1,7 @@
+#EXTM3U
+#EXTINF:1000,Absolute Windows (anonimizado)
+C:/Users/Example/Music/Library/Absolute.mp3
+#EXTINF:2000,Relative Posix
+Library/Relative.mp3
+#EXTINF:3000,Absolute POSIX (anonimizado)
+/home/example/Music/Absolute.flac

@@ -1,0 +1,185 @@
+{
+  "schema_version": 1,
+  "description": "Plantilla de manifiesto para muestras de audio reales de Soniq. Copiar a real/manifest.json y completar con los valores medidos.",
+  "checks": {
+    "read_tags": "title/artist/album leídos sin pérdida (UTF-8).",
+    "duration_ms": "duración calculada como length * 1000, tolerancia ±1 ms.",
+    "cover_extract": "portada embebida detectada con MIME y dimensiones correctas.",
+    "cover_square_crop": "portada no cuadrada recortada al centro a cuadrado.",
+    "cover_jpeg_q95": "portada resultante recompuesta como JPEG calidad 95.",
+    "lyrics_read": "letra LRC/plana leída y conservada.",
+    "lyrics_status": "estado synced/plain/none/missing correcto.",
+    "write_tags": "escritura de tags y lectura posterior estables.",
+    "preserve_existing_tags": "no se borran tags existentes al escribir valores vacíos (salvo lyrics explícito).",
+    "preserve_mtime": "atime_ns/mtime_ns iguales tras escribir con preserve_mtime=true.",
+    "atomic_write": "escritura temporal + rename; sin archivos parciales.",
+    "unicode_roundtrip": "acentos/CJK/emoji sobreviven lectura y escritura.",
+    "long_duration_format": "3661 s se formatea como 61:01.",
+    "wav_limitations": "documentar si el crate no soporta portada/tags WAV."
+  },
+  "samples": [
+    {
+      "filename": "mp3_id3v23_square_synced_lrc.mp3",
+      "format": "mp3",
+      "codec": "mp3",
+      "tag_container": "ID3v2.3",
+      "tags": {"title": "Test Tone 440", "artist": "Soniq QA", "album": "Parity Fixtures", "duration_ms": 5000},
+      "cover": {"present": true, "width": 600, "height": 600, "mime": "image/jpeg", "square": true},
+      "lyrics": {"kind": "synced_lrc", "expected_status": "synced"},
+      "checks": ["read_tags", "duration_ms", "cover_extract", "lyrics_read", "lyrics_status", "write_tags", "preserve_mtime", "atomic_write"]
+    },
+    {
+      "filename": "mp3_id3v24_landscape_plain.mp3",
+      "format": "mp3",
+      "codec": "mp3",
+      "tag_container": "ID3v2.4",
+      "tags": {"title": "Landscape Test", "artist": "Soniq QA", "album": "Parity Fixtures", "duration_ms": 5000},
+      "cover": {"present": true, "width": 1200, "height": 800, "mime": "image/jpeg", "square": false},
+      "lyrics": {"kind": "plain", "expected_status": "plain"},
+      "checks": ["read_tags", "cover_extract", "cover_square_crop", "cover_jpeg_q95", "lyrics_status"]
+    },
+    {
+      "filename": "mp3_id3v24_portrait_png.mp3",
+      "format": "mp3",
+      "codec": "mp3",
+      "tag_container": "ID3v2.4",
+      "tags": {"title": "Portrait PNG", "artist": "Soniq QA", "album": "Parity Fixtures", "duration_ms": 5000},
+      "cover": {"present": true, "width": 800, "height": 1200, "mime": "image/png", "square": false},
+      "lyrics": {"kind": "none", "expected_status": "none"},
+      "checks": ["cover_extract", "cover_square_crop", "cover_jpeg_q95"]
+    },
+    {
+      "filename": "m4a_aac_square_synced_lrc.m4a",
+      "format": "m4a",
+      "codec": "aac",
+      "tag_container": "MP4 atoms",
+      "tags": {"title": "M4A Synced", "artist": "Soniq QA", "album": "Parity Fixtures", "duration_ms": 5000},
+      "cover": {"present": true, "width": 600, "height": 600, "mime": "image/jpeg", "square": true},
+      "lyrics": {"kind": "synced_lrc", "expected_status": "synced"},
+      "checks": ["read_tags", "duration_ms", "cover_extract", "lyrics_read", "lyrics_status", "write_tags", "preserve_mtime"]
+    },
+    {
+      "filename": "m4a_aac_landscape_plain.m4a",
+      "format": "m4a",
+      "codec": "aac",
+      "tag_container": "MP4 atoms",
+      "tags": {"title": "M4A Landscape", "artist": "Soniq QA", "album": "Parity Fixtures", "duration_ms": 5000},
+      "cover": {"present": true, "width": 1600, "height": 900, "mime": "image/jpeg", "square": false},
+      "lyrics": {"kind": "plain", "expected_status": "plain"},
+      "checks": ["cover_extract", "cover_square_crop", "cover_jpeg_q95", "lyrics_status"]
+    },
+    {
+      "filename": "flac_vorbis_square_synced_lrc.flac",
+      "format": "flac",
+      "codec": "flac",
+      "tag_container": "Vorbis comments + PICTURE",
+      "tags": {"title": "FLAC Synced", "artist": "Soniq QA", "album": "Parity Fixtures", "duration_ms": 5000},
+      "cover": {"present": true, "width": 600, "height": 600, "mime": "image/jpeg", "square": true},
+      "lyrics": {"kind": "synced_lrc", "expected_status": "synced"},
+      "checks": ["read_tags", "duration_ms", "cover_extract", "lyrics_read", "lyrics_status", "write_tags", "preserve_mtime"]
+    },
+    {
+      "filename": "flac_vorbis_portrait_png.flac",
+      "format": "flac",
+      "codec": "flac",
+      "tag_container": "Vorbis comments + PICTURE",
+      "tags": {"title": "FLAC Portrait", "artist": "Soniq QA", "album": "Parity Fixtures", "duration_ms": 5000},
+      "cover": {"present": true, "width": 900, "height": 1600, "mime": "image/png", "square": false},
+      "lyrics": {"kind": "none", "expected_status": "none"},
+      "checks": ["cover_extract", "cover_square_crop", "cover_jpeg_q95"]
+    },
+    {
+      "filename": "opus_vorbis_square_synced_lrc.opus",
+      "format": "opus",
+      "codec": "opus",
+      "tag_container": "Vorbis comments + METADATA_BLOCK_PICTURE",
+      "tags": {"title": "OPUS Synced", "artist": "Soniq QA", "album": "Parity Fixtures", "duration_ms": 5000},
+      "cover": {"present": true, "width": 600, "height": 600, "mime": "image/jpeg", "square": true},
+      "lyrics": {"kind": "synced_lrc", "expected_status": "synced"},
+      "checks": ["read_tags", "duration_ms", "cover_extract", "lyrics_read", "lyrics_status", "write_tags", "preserve_mtime"]
+    },
+    {
+      "filename": "opus_vorbis_landscape_plain.opus",
+      "format": "opus",
+      "codec": "opus",
+      "tag_container": "Vorbis comments + METADATA_BLOCK_PICTURE",
+      "tags": {"title": "OPUS Landscape", "artist": "Soniq QA", "album": "Parity Fixtures", "duration_ms": 5000},
+      "cover": {"present": true, "width": 1280, "height": 720, "mime": "image/jpeg", "square": false},
+      "lyrics": {"kind": "plain", "expected_status": "plain"},
+      "checks": ["cover_extract", "cover_square_crop", "cover_jpeg_q95", "lyrics_status"]
+    },
+    {
+      "filename": "wav_id3_square.wav",
+      "format": "wav",
+      "codec": "pcm_s16le",
+      "tag_container": "chunk ID3/INFO",
+      "tags": {"title": "WAV Square", "artist": "Soniq QA", "album": "Parity Fixtures", "duration_ms": 5000},
+      "cover": {"present": true, "width": 600, "height": 600, "mime": "image/jpeg", "square": true},
+      "lyrics": {"kind": "none", "expected_status": "none"},
+      "checks": ["read_tags", "cover_extract", "wav_limitations"]
+    },
+    {
+      "filename": "wav_info_no_cover.wav",
+      "format": "wav",
+      "codec": "pcm_s16le",
+      "tag_container": "chunk INFO",
+      "tags": {"title": "WAV No Cover", "artist": "Soniq QA", "album": "Parity Fixtures", "duration_ms": 5000},
+      "cover": {"present": false, "width": 0, "height": 0, "mime": null, "square": null},
+      "lyrics": {"kind": "none", "expected_status": "none"},
+      "checks": ["read_tags", "wav_limitations"]
+    },
+    {
+      "filename": "mp3_no_tags.mp3",
+      "format": "mp3",
+      "codec": "mp3",
+      "tag_container": "none",
+      "tags": {"title": "mp3_no_tags", "artist": "", "album": "", "duration_ms": 5000},
+      "cover": {"present": false, "width": 0, "height": 0, "mime": null, "square": null},
+      "lyrics": {"kind": "none", "expected_status": "none"},
+      "checks": ["read_tags", "write_tags", "preserve_mtime"],
+      "notes": "Sin tags: el título debe caer al stem del archivo."
+    },
+    {
+      "filename": "flac_unicode_tags.flac",
+      "format": "flac",
+      "codec": "flac",
+      "tag_container": "Vorbis comments + PICTURE",
+      "tags": {"title": "Canción de Prueba", "artist": "Los Niños", "album": "Verano", "duration_ms": 5000},
+      "cover": {"present": true, "width": 600, "height": 600, "mime": "image/jpeg", "square": true},
+      "lyrics": {"kind": "plain", "expected_status": "plain", "text": "Línea uno\nLínea dos 夜"},
+      "checks": ["read_tags", "unicode_roundtrip", "lyrics_read", "write_tags"]
+    },
+    {
+      "filename": "mp3_existing_tags_cover_lyrics.mp3",
+      "format": "mp3",
+      "codec": "mp3",
+      "tag_container": "ID3v2.4",
+      "tags": {"title": "Existing Title", "artist": "Existing Artist", "album": "Existing Album", "duration_ms": 5000},
+      "cover": {"present": true, "width": 600, "height": 600, "mime": "image/jpeg", "square": true},
+      "lyrics": {"kind": "synced_lrc", "expected_status": "synced"},
+      "checks": ["preserve_existing_tags", "write_tags", "lyrics_status"],
+      "notes": "Escribir valores vacíos y verificar que solo lyrics vacío explícito limpia la letra."
+    },
+    {
+      "filename": "mp3_preserve_mtime.mp3",
+      "format": "mp3",
+      "codec": "mp3",
+      "tag_container": "ID3v2.3",
+      "tags": {"title": "Preserve Mtime", "artist": "Soniq QA", "album": "Parity Fixtures", "duration_ms": 5000},
+      "cover": {"present": true, "width": 600, "height": 600, "mime": "image/jpeg", "square": true},
+      "lyrics": {"kind": "plain", "expected_status": "plain"},
+      "checks": ["preserve_mtime", "atomic_write", "write_tags"],
+      "notes": "Fijar mtime/atime conocidos antes de la prueba y comparar atime_ns/mtime_ns."
+    },
+    {
+      "filename": "mp3_long_duration_3661s.mp3",
+      "format": "mp3",
+      "codec": "mp3",
+      "tag_container": "ID3v2.3",
+      "tags": {"title": "Long Duration", "artist": "Soniq QA", "album": "Parity Fixtures", "duration_ms": 3661700},
+      "cover": {"present": true, "width": 600, "height": 600, "mime": "image/jpeg", "square": true},
+      "lyrics": {"kind": "none", "expected_status": "none"},
+      "checks": ["duration_ms", "long_duration_format"]
+    }
+  ]
+}

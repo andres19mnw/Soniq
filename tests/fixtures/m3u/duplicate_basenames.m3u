@@ -1,0 +1,9 @@
+#EXTM3U
+#EXTINF:1000,Same Name A
+A/01 - Song.mp3
+#EXTINF:1000,Same Name B
+B/01 - Song.mp3
+#EXTINF:1000,Same Exact Path
+A/01 - Song.mp3
+#EXTINF:1000,Same Name C
+C/01 - Song.mp3

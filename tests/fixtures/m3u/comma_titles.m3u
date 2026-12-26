@@ -1,0 +1,7 @@
+#EXTM3U
+#EXTINF:100000,Hello, World
+Artist/Album/01 - Hello.mp3
+#EXTINF:200000,One, Two, Three
+Artist/Album/02 - Numbers.mp3
+#EXTINF:300000,No Comma Title
+Artist/Album/03 - No Comma.mp3

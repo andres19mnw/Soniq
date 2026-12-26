@@ -1,0 +1,7 @@
+#EXTM3U
+#EXTINF:1000,Missing Relative
+missing/does-not-exist.mp3
+#EXTINF:2000,Missing Absolute (anonimizado)
+C:/Users/Example/Music/Missing/missing.flac
+#EXTINF:3000,Missing Unicode
+Carpeta Ñandú/no existe.opus

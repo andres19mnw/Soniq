@@ -1,0 +1,391 @@
+{
+  "_meta": {
+    "generated_from": "playlist-manager/m3u.py::entradas_m3u (solo lectura)",
+    "platform": "Windows 11 / Python 3.12",
+    "notes": [
+      "resolved_relative es la ruta resultante relativa al directorio del .m3u, con separador '/'.",
+      "is_absolute se evaluo con os.path.isabs en Windows; en POSIX puede diferir para rutas tipo 'C:/...' y '/home/...'.",
+      "duration_seconds es None cuando falta #EXTINF, no hay coma o la duracion no es numerica.",
+      "title es None si no habia #EXTINF pendiente; puede ser cadena vacia si el #EXTINF tenia coma y titulo vacio."
+    ]
+  },
+  "files": {
+    "basic.m3u": [
+      {
+        "path_line": "M83/Hurry Up, We're Dreaming/01 - Midnight City.mp3",
+        "is_absolute": false,
+        "resolved_relative": "M83/Hurry Up, We're Dreaming/01 - Midnight City.mp3",
+        "title": "Midnight City",
+        "duration_seconds": 244.0
+      },
+      {
+        "path_line": "Queen/A Night at the Opera/01 - Bohemian Rhapsody.mp3",
+        "is_absolute": false,
+        "resolved_relative": "Queen/A Night at the Opera/01 - Bohemian Rhapsody.mp3",
+        "title": "Bohemian Rhapsody",
+        "duration_seconds": 354.0
+      },
+      {
+        "path_line": "The Weeknd/After Hours/01 - Blinding Lights.m4a",
+        "is_absolute": false,
+        "resolved_relative": "The Weeknd/After Hours/01 - Blinding Lights.m4a",
+        "title": "Blinding Lights",
+        "duration_seconds": 200.0
+      },
+      {
+        "path_line": "Los Niños/Verano/01 - Canción del Mar.flac",
+        "is_absolute": false,
+        "resolved_relative": "Los Niños/Verano/01 - Canción del Mar.flac",
+        "title": "Canción del Mar",
+        "duration_seconds": 180.0
+      }
+    ],
+    "basic.m3u8": [
+      {
+        "path_line": "Artiste/Álbum/01 - Déjà Vu.mp3",
+        "is_absolute": false,
+        "resolved_relative": "Artiste/Álbum/01 - Déjà Vu.mp3",
+        "title": "Déjà Vu",
+        "duration_seconds": 215.0
+      },
+      {
+        "path_line": "YOASOBI/THE BOOK/01 - 夜に駆ける.m4a",
+        "is_absolute": false,
+        "resolved_relative": "YOASOBI/THE BOOK/01 - 夜に駆ける.m4a",
+        "title": "夜に駆ける",
+        "duration_seconds": 198.0
+      },
+      {
+        "path_line": "Camilo/Álbum/01 - Señorita.opus",
+        "is_absolute": false,
+        "resolved_relative": "Camilo/Álbum/01 - Señorita.opus",
+        "title": "Señorita",
+        "duration_seconds": 180.0
+      },
+      {
+        "path_line": "Artist/Album/01 - Feel It.mp3",
+        "is_absolute": false,
+        "resolved_relative": "Artist/Album/01 - Feel It.mp3",
+        "title": "Feel It 🎵",
+        "duration_seconds": 150.0
+      }
+    ],
+    "bom.m3u8": [
+      {
+        "path_line": "﻿#EXTM3U",
+        "is_absolute": false,
+        "resolved_relative": "﻿#EXTM3U",
+        "title": null,
+        "duration_seconds": null
+      },
+      {
+        "path_line": "Artist/Album/01 - BOM.mp3",
+        "is_absolute": false,
+        "resolved_relative": "Artist/Album/01 - BOM.mp3",
+        "title": "BOM First Line",
+        "duration_seconds": 90.0
+      }
+    ],
+    "broken_paths.m3u": [
+      {
+        "path_line": "missing/does-not-exist.mp3",
+        "is_absolute": false,
+        "resolved_relative": "missing/does-not-exist.mp3",
+        "title": "Missing Relative",
+        "duration_seconds": 1.0
+      },
+      {
+        "path_line": "C:/Users/Example/Music/Missing/missing.flac",
+        "is_absolute": true,
+        "resolved_relative": "../../../../../../../../Example/Music/Missing/missing.flac",
+        "title": "Missing Absolute (anonimizado)",
+        "duration_seconds": 2.0
+      },
+      {
+        "path_line": "Carpeta Ñandú/no existe.opus",
+        "is_absolute": false,
+        "resolved_relative": "Carpeta Ñandú/no existe.opus",
+        "title": "Missing Unicode",
+        "duration_seconds": 3.0
+      }
+    ],
+    "comma_titles.m3u": [
+      {
+        "path_line": "Artist/Album/01 - Hello.mp3",
+        "is_absolute": false,
+        "resolved_relative": "Artist/Album/01 - Hello.mp3",
+        "title": "Hello, World",
+        "duration_seconds": 100.0
+      },
+      {
+        "path_line": "Artist/Album/02 - Numbers.mp3",
+        "is_absolute": false,
+        "resolved_relative": "Artist/Album/02 - Numbers.mp3",
+        "title": "One, Two, Three",
+        "duration_seconds": 200.0
+      },
+      {
+        "path_line": "Artist/Album/03 - No Comma.mp3",
+        "is_absolute": false,
+        "resolved_relative": "Artist/Album/03 - No Comma.mp3",
+        "title": "No Comma Title",
+        "duration_seconds": 300.0
+      }
+    ],
+    "crlf.m3u": [
+      {
+        "path_line": "Artist/Album/01 - CRLF One.mp3",
+        "is_absolute": false,
+        "resolved_relative": "Artist/Album/01 - CRLF One.mp3",
+        "title": "CRLF One",
+        "duration_seconds": 120.0
+      },
+      {
+        "path_line": "Artist/Album/02 - CRLF Two.flac",
+        "is_absolute": false,
+        "resolved_relative": "Artist/Album/02 - CRLF Two.flac",
+        "title": "CRLF Two",
+        "duration_seconds": 130.0
+      }
+    ],
+    "duplicate_basenames.m3u": [
+      {
+        "path_line": "A/01 - Song.mp3",
+        "is_absolute": false,
+        "resolved_relative": "A/01 - Song.mp3",
+        "title": "Same Name A",
+        "duration_seconds": 1.0
+      },
+      {
+        "path_line": "B/01 - Song.mp3",
+        "is_absolute": false,
+        "resolved_relative": "B/01 - Song.mp3",
+        "title": "Same Name B",
+        "duration_seconds": 1.0
+      },
+      {
+        "path_line": "A/01 - Song.mp3",
+        "is_absolute": false,
+        "resolved_relative": "A/01 - Song.mp3",
+        "title": "Same Exact Path",
+        "duration_seconds": 1.0
+      },
+      {
+        "path_line": "C/01 - Song.mp3",
+        "is_absolute": false,
+        "resolved_relative": "C/01 - Song.mp3",
+        "title": "Same Name C",
+        "duration_seconds": 1.0
+      }
+    ],
+    "empty.m3u": [],
+    "extinf_variants.m3u": [
+      {
+        "path_line": "Edge/01 - Zero Duration.mp3",
+        "is_absolute": false,
+        "resolved_relative": "Edge/01 - Zero Duration.mp3",
+        "title": "Zero Duration",
+        "duration_seconds": 0.0
+      },
+      {
+        "path_line": "Edge/02 - Empty Duration.mp3",
+        "is_absolute": false,
+        "resolved_relative": "Edge/02 - Empty Duration.mp3",
+        "title": "Empty Duration",
+        "duration_seconds": null
+      },
+      {
+        "path_line": "Edge/03 - Bad Duration.mp3",
+        "is_absolute": false,
+        "resolved_relative": "Edge/03 - Bad Duration.mp3",
+        "title": "Bad Duration",
+        "duration_seconds": null
+      },
+      {
+        "path_line": "Edge/04 - Comma Title.mp3",
+        "is_absolute": false,
+        "resolved_relative": "Edge/04 - Comma Title.mp3",
+        "title": "Title With, A Comma",
+        "duration_seconds": 123.456
+      },
+      {
+        "path_line": "Edge/05 - No Comma.mp3",
+        "is_absolute": false,
+        "resolved_relative": "Edge/05 - No Comma.mp3",
+        "title": "60000",
+        "duration_seconds": null
+      },
+      {
+        "path_line": "Edge/06 - Empty Title.mp3",
+        "is_absolute": false,
+        "resolved_relative": "Edge/06 - Empty Title.mp3",
+        "title": "",
+        "duration_seconds": 60.0
+      },
+      {
+        "path_line": "Edge/07 - After Comment.mp3",
+        "is_absolute": false,
+        "resolved_relative": "Edge/07 - After Comment.mp3",
+        "title": null,
+        "duration_seconds": null
+      },
+      {
+        "path_line": "Edge/08 - Whitespace.mp3",
+        "is_absolute": false,
+        "resolved_relative": "Edge/08 - Whitespace.mp3",
+        "title": "Whitespace Padded",
+        "duration_seconds": 5.0
+      }
+    ],
+    "mixed_absolute_relative.m3u": [
+      {
+        "path_line": "C:/Users/Example/Music/Library/Absolute.mp3",
+        "is_absolute": true,
+        "resolved_relative": "../../../../../../../../Example/Music/Library/Absolute.mp3",
+        "title": "Absolute Windows (anonimizado)",
+        "duration_seconds": 1.0
+      },
+      {
+        "path_line": "Library/Relative.mp3",
+        "is_absolute": false,
+        "resolved_relative": "Library/Relative.mp3",
+        "title": "Relative Posix",
+        "duration_seconds": 2.0
+      },
+      {
+        "path_line": "/home/example/Music/Absolute.flac",
+        "is_absolute": true,
+        "resolved_relative": "../../../../../../../../../home/example/Music/Absolute.flac",
+        "title": "Absolute POSIX (anonimizado)",
+        "duration_seconds": 3.0
+      }
+    ],
+    "no_extinf.m3u8": [
+      {
+        "path_line": "Plain/Path/01 - Plain One.mp3",
+        "is_absolute": false,
+        "resolved_relative": "Plain/Path/01 - Plain One.mp3",
+        "title": null,
+        "duration_seconds": null
+      },
+      {
+        "path_line": "Plain/Path/02 - Plain Two.flac",
+        "is_absolute": false,
+        "resolved_relative": "Plain/Path/02 - Plain Two.flac",
+        "title": null,
+        "duration_seconds": null
+      },
+      {
+        "path_line": "Plain/Path/03 - Plain Three.opus",
+        "is_absolute": false,
+        "resolved_relative": "Plain/Path/03 - Plain Three.opus",
+        "title": null,
+        "duration_seconds": null
+      }
+    ],
+    "no_header.m3u": [
+      {
+        "path_line": "Various/No Header/01 - No Header Track.mp3",
+        "is_absolute": false,
+        "resolved_relative": "Various/No Header/01 - No Header Track.mp3",
+        "title": "No Header Track",
+        "duration_seconds": 100.0
+      },
+      {
+        "path_line": "Various/No Header/02 - Second Without Header.flac",
+        "is_absolute": false,
+        "resolved_relative": "Various/No Header/02 - Second Without Header.flac",
+        "title": "Second Without Header",
+        "duration_seconds": 110.0
+      }
+    ],
+    "relative_paths.m3u": [
+      {
+        "path_line": "./album/01 - Dot.mp3",
+        "is_absolute": false,
+        "resolved_relative": "album/01 - Dot.mp3",
+        "title": "Dot Relative",
+        "duration_seconds": 1.0
+      },
+      {
+        "path_line": "../shared/02 - Parent.mp3",
+        "is_absolute": false,
+        "resolved_relative": "../shared/02 - Parent.mp3",
+        "title": "Parent Relative",
+        "duration_seconds": 2.0
+      },
+      {
+        "path_line": "nested/deep/folder/03 - Nested.flac",
+        "is_absolute": false,
+        "resolved_relative": "nested/deep/folder/03 - Nested.flac",
+        "title": "Nested",
+        "duration_seconds": 3.0
+      },
+      {
+        "path_line": "folder with spaces/04 - Spaces.m4a",
+        "is_absolute": false,
+        "resolved_relative": "folder with spaces/04 - Spaces.m4a",
+        "title": "Spaces In Path",
+        "duration_seconds": 4.0
+      },
+      {
+        "path_line": "Carpeta Ñandú/05 - Canción.opus",
+        "is_absolute": false,
+        "resolved_relative": "Carpeta Ñandú/05 - Canción.opus",
+        "title": "Unicode Relative",
+        "duration_seconds": 5.0
+      }
+    ],
+    "unicode_titles.m3u8": [
+      {
+        "path_line": "Artiste/Álbum/01 - Déjà Vu.mp3",
+        "is_absolute": false,
+        "resolved_relative": "Artiste/Álbum/01 - Déjà Vu.mp3",
+        "title": "Déjà Vu (Live)",
+        "duration_seconds": 210.0
+      },
+      {
+        "path_line": "YOASOBI/THE BOOK/01 - 夜に駆ける.m4a",
+        "is_absolute": false,
+        "resolved_relative": "YOASOBI/THE BOOK/01 - 夜に駆ける.m4a",
+        "title": "夜に駆ける",
+        "duration_seconds": 198.0
+      },
+      {
+        "path_line": "Camilo/Álbum/01 - Señorita.opus",
+        "is_absolute": false,
+        "resolved_relative": "Camilo/Álbum/01 - Señorita.opus",
+        "title": "Señorita",
+        "duration_seconds": 180.0
+      },
+      {
+        "path_line": "Artist/Album/01 - Feel It.mp3",
+        "is_absolute": false,
+        "resolved_relative": "Artist/Album/01 - Feel It.mp3",
+        "title": "Feel It 🎵",
+        "duration_seconds": 150.0
+      },
+      {
+        "path_line": "Queen/Jazz/01 - Don't Stop Me Now.flac",
+        "is_absolute": false,
+        "resolved_relative": "Queen/Jazz/01 - Don't Stop Me Now.flac",
+        "title": "Don't Stop Me Now",
+        "duration_seconds": 160.0
+      },
+      {
+        "path_line": "Artist/Album/01 - Quote.mp3",
+        "is_absolute": false,
+        "resolved_relative": "Artist/Album/01 - Quote.mp3",
+        "title": "\"Quote\" & Ampersand",
+        "duration_seconds": 170.0
+      },
+      {
+        "path_line": "Artist/Album/01 - Arabic.mp3",
+        "is_absolute": false,
+        "resolved_relative": "Artist/Album/01 - Arabic.mp3",
+        "title": "مرحبا بالعالم",
+        "duration_seconds": 175.0
+      }
+    ]
+  }
+}

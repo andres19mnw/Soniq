@@ -1,0 +1,11 @@
+# Muestras reales: no versionar audio ni portadas de terceros.
+real/
+**/*.mp3
+**/*.m4a
+**/*.flac
+**/*.opus
+**/*.wav
+**/*.ogg
+**/*.jpg
+**/*.jpeg
+**/*.png

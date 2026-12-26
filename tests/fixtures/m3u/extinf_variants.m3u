@@ -1,0 +1,19 @@
+#EXTM3U
+#PLAYLIST:Edge Cases
+#EXTINF:0,Zero Duration
+Edge/01 - Zero Duration.mp3
+#EXTINF:,Empty Duration
+Edge/02 - Empty Duration.mp3
+#EXTINF:not-a-number,Bad Duration
+Edge/03 - Bad Duration.mp3
+#EXTINF:123456,Title With, A Comma
+Edge/04 - Comma Title.mp3
+#EXTINF:60000
+Edge/05 - No Comma.mp3
+#EXTINF:60000,
+Edge/06 - Empty Title.mp3
+# comment that must be ignored
+Edge/07 - After Comment.mp3
+
+#EXTINF:5000,Whitespace Padded   
+Edge/08 - Whitespace.mp3

@@ -1,0 +1,5 @@
+#EXTM3U
+#EXTINF:120000,CRLF One
+Artist/Album/01 - CRLF One.mp3
+#EXTINF:130000,CRLF Two
+Artist/Album/02 - CRLF Two.flac

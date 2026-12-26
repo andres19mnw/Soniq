@@ -1,0 +1,17 @@
+{
+  "carpetas_vinculadas": {
+    "C:\\Users\\Example\\Music\\Playlists\\roadtrip.m3u": "C:\\Users\\Example\\Music\\Roadtrip",
+    "C:\\Users\\Example\\Music\\Playlists\\favorites.m3u8": "C:\\Users\\Example\\Music\\Favorites",
+    "C:\\Users\\Example\\Music\\Playlists\\empty.m3u": ""
+  },
+  "playlists_registradas": [
+    "C:\\Users\\Example\\Music\\Playlists\\roadtrip.m3u",
+    "C:\\Users\\Example\\Music\\Playlists\\favorites.m3u8",
+    "C:\\Users\\Example\\Music\\Playlists\\empty.m3u",
+    "C:\\Users\\Example\\Music\\Playlists\\ñandú.m3u"
+  ],
+  "seleccionadas": [
+    "C:\\Users\\Example\\Music\\Playlists\\roadtrip.m3u",
+    "C:\\Users\\Example\\Music\\Playlists\\favorites.m3u8"
+  ]
+}
