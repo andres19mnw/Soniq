@@ -1,0 +1,11 @@
+[package]
+name = "soniq-app"
+description = "Interfaz nativa de escritorio de Soniq (modo oscuro minimalista). Etapa 4."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+soniq-core.workspace = true

@@ -1,0 +1,203 @@
+//! `soniq-storage` — persistencia SQLite (WAL) de Soniq.
+//!
+//! Implementa el esquema congelado en `REQUIREMENTS_RUST.md` §6 y las
+//! operaciones de manifiesto (`tracks`), playlists, snapshots aprobados,
+//! caché de metadatos, recientes y corridas de sincronización.
+//!
+//! Reglas heredadas:
+//! - ninguna operación borra pistas ni entradas por desaparición; el estado se
+//!   marca (`missing`/`failed`);
+//! - `journal_mode = WAL` y `foreign_keys = ON`;
+//! - el importador normaliza rutas (acepta `\` y `/`) y nunca hardcodea rutas
+//!   de usuario.
+
+mod cache;
+mod importer;
+mod models;
+mod paths;
+mod playlists;
+mod runs;
+mod tracks;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use rusqlite::Connection;
+
+pub use importer::{import_legacy_state, ImportReport};
+pub use models::{
+    MetadataCacheEntry, PlaylistRecord, RecentPlaylist, Snapshot, SnapshotEntry, SnapshotRecord,
+    SyncRunRecord, TrackRecord,
+};
+pub use paths::{normalize_path_display, normalize_path_key, title_from_path};
+
+/// Versión del esquema aplicada por `migrations/001_init.sql`.
+pub const SCHEMA_VERSION: i64 = 1;
+
+/// SQL de la migración inicial, embebido en el binario.
+pub const INIT_SQL: &str = include_str!("../migrations/001_init.sql");
+
+/// Error del crate `soniq-storage`.
+#[derive(Debug, thiserror::Error)]
+pub enum StorageError {
+    #[error("error SQLite: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+
+    #[error("error de E/S en {path}: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error("JSON inválido en {path}: {source}")]
+    Json {
+        path: PathBuf,
+        #[source]
+        source: serde_json::Error,
+    },
+
+    #[error(transparent)]
+    Core(#[from] soniq_core::CoreError),
+
+    #[error("no existe la playlist {0}")]
+    PlaylistNotFound(i64),
+}
+
+impl StorageError {
+    fn io(path: impl Into<PathBuf>, source: std::io::Error) -> Self {
+        Self::Io {
+            path: path.into(),
+            source,
+        }
+    }
+}
+
+/// Alias de resultado del crate.
+pub type Result<T> = std::result::Result<T, StorageError>;
+
+/// Conexión SQLite configurada con el esquema de Soniq.
+pub struct Database {
+    conn: Connection,
+}
+
+impl Database {
+    /// Abre (o crea) la base de datos en `path`, configura WAL y migra.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|source| StorageError::io(parent, source))?;
+            }
+        }
+        let conn = Connection::open(path)?;
+        Self::from_connection(conn)
+    }
+
+    /// Base de datos efímera en memoria (útil para tests).
+    pub fn open_in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory()?;
+        Self::from_connection(conn)
+    }
+
+    fn from_connection(conn: Connection) -> Result<Self> {
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        // WAL no aplica a bases en memoria: SQLite devuelve "memory" sin fallar.
+        let _ = conn.pragma_update(None, "journal_mode", "WAL");
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        let database = Self { conn };
+        database.migrate()?;
+        Ok(database)
+    }
+
+    /// Aplica la migración inicial si aún no se ha ejecutado.
+    pub fn migrate(&self) -> Result<()> {
+        let version: i64 = self
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if version < SCHEMA_VERSION {
+            // El script no abre transacción explícita porque incluye PRAGMAs.
+            self.conn.execute_batch(INIT_SQL)?;
+            self.conn
+                .pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        }
+        Ok(())
+    }
+
+    /// Acceso de solo lectura a la conexión subyacente.
+    pub fn connection(&self) -> &Connection {
+        &self.conn
+    }
+
+    /// Acceso mutable (transacciones y escrituras puntuales).
+    pub fn connection_mut(&mut self) -> &mut Connection {
+        &mut self.conn
+    }
+
+    /// Versión de esquema registrada por SQLite.
+    pub fn schema_version(&self) -> Result<i64> {
+        Ok(self
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))?)
+    }
+
+    /// `true` si la tabla indicada existe.
+    pub fn has_table(&self, table: &str) -> Result<bool> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            [table],
+            |row| row.get(0),
+        )?;
+        Ok(count > 0)
+    }
+}
+
+/// Convierte un error de conversión de estado en un error SQLite legible.
+pub(crate) fn invalid_value(column: &str, value: &str) -> rusqlite::Error {
+    rusqlite::Error::InvalidColumnType(
+        0,
+        format!("{column}={value}"),
+        rusqlite::types::Type::Text,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migration_creates_every_table() {
+        let database = Database::open_in_memory().unwrap();
+        assert_eq!(database.schema_version().unwrap(), SCHEMA_VERSION);
+        for table in [
+            "tracks",
+            "playlists",
+            "playlist_snapshots",
+            "playlist_snapshot_entries",
+            "playlist_tracks",
+            "metadata_cache",
+            "recent_playlists",
+            "sync_runs",
+        ] {
+            assert!(database.has_table(table).unwrap(), "falta la tabla {table}");
+        }
+    }
+
+    #[test]
+    fn migration_is_idempotent() {
+        let database = Database::open_in_memory().unwrap();
+        database.migrate().unwrap();
+        database.migrate().unwrap();
+        assert_eq!(database.schema_version().unwrap(), SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn foreign_keys_are_enabled() {
+        let database = Database::open_in_memory().unwrap();
+        let enabled: i64 = database
+            .connection()
+            .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(enabled, 1);
+    }
+}

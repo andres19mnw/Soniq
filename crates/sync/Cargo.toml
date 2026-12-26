@@ -1,0 +1,11 @@
+[package]
+name = "soniq-sync"
+description = "Pipeline incremental, --dry-run y lock de orden de Soniq. Etapa 3."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+soniq-core.workspace = true

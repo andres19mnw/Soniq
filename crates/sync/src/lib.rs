@@ -1,0 +1,15 @@
+//! `soniq-sync` — pipeline incremental de Soniq.
+//!
+//! Etapa 3 de `STAGES_RUST.md`:
+//! - Diff por `videoId`, reporte de pistas `missing` sin borrar nada.
+//! - `--dry-run` completo.
+//! - Estampado de `mtime` (`interval_ms = 2000`) solo en el delta nuevo.
+//! - Comando `approve` y respeto de snapshots aprobados.
+//!
+//! Este crate es un stub compilable de la Etapa 1.
+
+/// Nombre de la etapa en la que este crate se implementa.
+pub const STAGE: &str = "etapa-3";
+
+/// Intervalo por defecto al estampar `mtime` del delta nuevo, en milisegundos.
+pub const DEFAULT_INTERVAL_MS: u64 = 2_000;

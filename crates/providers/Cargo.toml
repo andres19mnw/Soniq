@@ -1,0 +1,11 @@
+[package]
+name = "soniq-providers"
+description = "Clientes de metadatos de Soniq (Apple iTunes, Deezer, BetterLyrics) y puente Spotify. Etapa 2."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+soniq-core.workspace = true

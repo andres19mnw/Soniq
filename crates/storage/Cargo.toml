@@ -1,0 +1,18 @@
+[package]
+name = "soniq-storage"
+description = "Persistencia SQLite (WAL) de Soniq: manifiesto, snapshots, caché e importador heredado."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+soniq-core.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

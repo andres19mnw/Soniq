@@ -1,0 +1,11 @@
+[package]
+name = "soniq-cli"
+description = "CLI de Soniq: sync, dry-run, approve, import y update-deps. Etapa 4."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+soniq-core.workspace = true

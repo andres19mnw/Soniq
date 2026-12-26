@@ -1,0 +1,40 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/core",
+    "crates/storage",
+    "crates/m3u",
+    "crates/tags",
+    "crates/providers",
+    "crates/downloader",
+    "crates/sync",
+    "crates/cli",
+    "crates/app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+license = "MIT"
+authors = ["Soniq"]
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+rusqlite = { version = "0.44", features = ["bundled"] }
+lofty = "0.26"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+regex = "1"
+tempfile = "3"
+
+soniq-core = { path = "crates/core" }
+soniq-storage = { path = "crates/storage" }
+soniq-m3u = { path = "crates/m3u" }
+soniq-tags = { path = "crates/tags" }
+soniq-providers = { path = "crates/providers" }
+soniq-downloader = { path = "crates/downloader" }
+soniq-sync = { path = "crates/sync" }
+soniq-cli = { path = "crates/cli" }
+soniq-app = { path = "crates/app" }
