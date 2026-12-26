@@ -16,6 +16,7 @@ soniq-core.workspace = true
 soniq-storage.workspace = true
 soniq-downloader.workspace = true
 soniq-sync.workspace = true
+soniq-m3u.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 

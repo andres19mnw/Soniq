@@ -4,6 +4,7 @@
 //! `dry-run`, `approve`, importación y `update-deps`) corren en hilos de
 //! sistema y se comunican con la UI mediante un canal `mpsc`.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 use std::thread;
@@ -11,7 +12,10 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use soniq_core::{now_unix_ms, TrackStatus};
-use soniq_storage::{Database, PlaylistRecord, TrackRecord};
+use soniq_m3u::{M3uEntry, WriteEntry, WriteOptions};
+use soniq_storage::{
+    get_setting, set_setting, Database, PlaylistRecord, SnapshotEntry, TrackRecord,
+};
 use soniq_sync::{RemoteTrack, SyncEngine};
 
 /// Vistas de primer nivel de la sidebar. Solo existen estas cuatro.
@@ -110,6 +114,8 @@ pub struct PlaylistSummary {
     pub downloaded: usize,
     pub missing: usize,
     pub failed: usize,
+    /// URL de YouTube configurada para esta playlist (vacía si no hay).
+    pub youtube_url: String,
 }
 
 impl PlaylistSummary {
@@ -225,6 +231,10 @@ pub fn load_playlist_summaries(db: &Database) -> Result<Vec<PlaylistSummary>, St
             .ok()
             .flatten()
             .map(|snapshot| snapshot.record.version);
+        let youtube_url = get_setting(&db, &youtube_url_key(record.id))
+            .ok()
+            .flatten()
+            .unwrap_or_default();
         summaries.push(PlaylistSummary {
             record,
             snapshot_version,
@@ -233,6 +243,7 @@ pub fn load_playlist_summaries(db: &Database) -> Result<Vec<PlaylistSummary>, St
             downloaded,
             missing,
             failed,
+            youtube_url,
         });
     }
     Ok(summaries)
@@ -241,6 +252,181 @@ pub fn load_playlist_summaries(db: &Database) -> Result<Vec<PlaylistSummary>, St
 pub fn load_tracks(db: &Database, playlist_id: i64) -> Result<Vec<TrackRecord>, String> {
     db.list_playlist_tracks(playlist_id)
         .map_err(|error| format!("no se pudieron leer las pistas: {error}"))
+}
+
+/// Clave de `app_settings` para la URL de YouTube de una playlist.
+pub fn youtube_url_key(playlist_id: i64) -> String {
+    format!("app.playlist.{playlist_id}.youtube_url")
+}
+
+/// Clave de `app_settings` para el umbral de coincidencia de metadatos.
+pub const KEY_MATCH_THRESHOLD: &str = "app.match_threshold";
+/// Umbral por defecto (paridad estricta `> 80` con `core::matcher::AUTO_WRITE_THRESHOLD_PCT`).
+pub const DEFAULT_MATCH_THRESHOLD: i64 = 80;
+
+/// Lee el umbral de coincidencia de `app_settings` (default 80).
+pub fn load_match_threshold(db: &Database) -> Result<i64, String> {
+    Ok(get_setting(db, KEY_MATCH_THRESHOLD)
+        .map_err(|error| format!("no se pudo leer el umbral de coincidencia: {error}"))?
+        .map(|value| {
+            value
+                .trim()
+                .parse::<i64>()
+                .unwrap_or(DEFAULT_MATCH_THRESHOLD)
+                .clamp(0, 100)
+        })
+        .unwrap_or(DEFAULT_MATCH_THRESHOLD))
+}
+
+/// Guarda el umbral de coincidencia en `app_settings`.
+pub fn save_match_threshold(db: &mut Database, value: i64) -> Result<(), String> {
+    set_setting(db, KEY_MATCH_THRESHOLD, &value.clamp(0, 100).to_string())
+        .map_err(|error| format!("no se pudo guardar el umbral de coincidencia: {error}"))
+}
+
+/// Guarda la URL de YouTube de una playlist en `app_settings`.
+pub fn save_youtube_url(db_path: &Path, playlist_id: i64, url: &str) -> Result<(), String> {
+    let mut db = open_db(db_path)?;
+    set_setting(&mut db, &youtube_url_key(playlist_id), url.trim())
+        .map_err(|error| format!("no se pudo guardar la URL de YouTube: {error}"))
+}
+
+/// Normaliza un título para comparar entradas locales y remotas.
+fn normalize_title(text: &str) -> String {
+    text.to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Título de una entrada `.m3u`: `#EXTINF` si existe, si no el nombre de archivo.
+fn entry_title(entry: &M3uEntry) -> String {
+    match entry.title.as_deref().map(str::trim) {
+        Some(title) if !title.is_empty() => title.to_string(),
+        _ => entry
+            .path
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+    }
+}
+
+/// Extrae un `videoId` de un nombre de archivo con el patrón `Título [videoId]`.
+fn bracket_video_id(text: &str) -> Option<String> {
+    let start = text.rfind('[')?;
+    let end = text[start + 1..].find(']')? + start + 1;
+    let candidate = &text[start + 1..end];
+    if candidate.len() >= 6
+        && candidate
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+    {
+        Some(candidate.to_string())
+    } else {
+        None
+    }
+}
+
+/// Objetivo de resolución: una pista conocida (remota o local) con `videoId`.
+#[derive(Debug, Clone)]
+struct MatchTarget {
+    video_id: String,
+    title: String,
+    duration_ms: Option<i64>,
+}
+
+impl MatchTarget {
+    fn from_remote(track: &RemoteTrack) -> Self {
+        Self {
+            video_id: track.video_id.clone(),
+            title: track.title.clone(),
+            duration_ms: track.duration_ms,
+        }
+    }
+
+    fn from_local(track: &TrackRecord) -> Self {
+        Self {
+            video_id: track.video_id.clone(),
+            title: track.title.clone(),
+            duration_ms: (track.duration_ms > 0).then_some(track.duration_ms),
+        }
+    }
+}
+
+/// Similitud mínima de título para resolver una entrada local sin `[id]`.
+const RESOLVE_TITLE_THRESHOLD: f64 = 0.80;
+/// Diferencia máxima (ms) al comparar duraciones de entrada y pista.
+const RESOLVE_DURATION_TOLERANCE_MS: i64 = 5_000;
+/// Margen mínimo frente al segundo mejor candidato para aceptar un match ambiguo.
+const RESOLVE_AMBIGUITY_MARGIN: f64 = 0.03;
+
+/// Resuelve el `videoId` de cada entrada local contra los objetivos dados.
+///
+/// Primero usa el `[videoId]` del nombre de archivo; si no hay, compara el
+/// título normalizado (y la duración cuando ambas existen) exigiendo un mejor
+/// candidato claro. Cada objetivo se usa una sola vez.
+fn resolve_entries(entries: &[M3uEntry], targets: &[MatchTarget]) -> Vec<Option<String>> {
+    let mut used: HashSet<usize> = HashSet::new();
+    let mut resolved: Vec<Option<String>> = vec![None; entries.len()];
+
+    for (index, entry) in entries.iter().enumerate() {
+        if let Some(id) = bracket_video_id(&entry.path.to_string_lossy()) {
+            if let Some(pos) = targets
+                .iter()
+                .enumerate()
+                .find(|(pos, target)| target.video_id == id && !used.contains(pos))
+                .map(|(pos, _)| pos)
+            {
+                used.insert(pos);
+                resolved[index] = Some(id);
+            }
+        }
+    }
+
+    for (index, entry) in entries.iter().enumerate() {
+        if resolved[index].is_some() {
+            continue;
+        }
+        let title = normalize_title(&entry_title(entry));
+        if title.is_empty() {
+            continue;
+        }
+        let entry_ms = entry.duration_ms();
+        let mut candidates: Vec<(f64, usize)> = Vec::new();
+        for (pos, target) in targets.iter().enumerate() {
+            if used.contains(&pos) {
+                continue;
+            }
+            let target_title = normalize_title(&target.title);
+            if target_title.is_empty() {
+                continue;
+            }
+            if let (Some(a), Some(b)) = (entry_ms, target.duration_ms) {
+                if (a - b).abs() > RESOLVE_DURATION_TOLERANCE_MS {
+                    continue;
+                }
+            }
+            let score = soniq_core::string_similarity(&title, &target_title);
+            if score >= RESOLVE_TITLE_THRESHOLD {
+                candidates.push((score, pos));
+            }
+        }
+        if candidates.is_empty() {
+            continue;
+        }
+        candidates.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        let (best_score, best_pos) = candidates[0];
+        let ambiguous = candidates
+            .get(1)
+            .is_some_and(|(second, _)| best_score - second < RESOLVE_AMBIGUITY_MARGIN);
+        if ambiguous {
+            continue;
+        }
+        used.insert(best_pos);
+        resolved[index] = Some(targets[best_pos].video_id.clone());
+    }
+
+    resolved
 }
 
 /// Parseo del array JSON usado como estado remoto de YouTube.
@@ -256,6 +442,281 @@ pub fn parse_remote_tracks(remote_json: &str) -> Result<Vec<RemoteTrack>, String
 fn open_db(db_path: &Path) -> Result<Database, String> {
     Database::open(db_path)
         .map_err(|error| format!("no se pudo abrir {}: {error}", db_path.display()))
+}
+
+/// Extrae las pistas de una playlist de YouTube con `yt-dlp --flat-playlist`.
+///
+/// Usa cookies si hay un `cookies.txt` configurado y existente. Todo proceso es
+/// silencioso (`CREATE_NO_WINDOW` en Windows vía `run_silent`).
+fn fetch_remote_tracks(
+    yt_dlp: &str,
+    youtube_url: &str,
+    cookies: Option<&str>,
+) -> Result<Vec<RemoteTrack>, String> {
+    let mut args: Vec<String> = vec![
+        "--flat-playlist".to_string(),
+        "--dump-json".to_string(),
+        "--no-warnings".to_string(),
+    ];
+    if let Some(cookies) = cookies.map(str::trim).filter(|c| !c.is_empty()) {
+        if Path::new(cookies).is_file() {
+            args.push("--cookies".to_string());
+            args.push(cookies.to_string());
+        }
+    }
+    args.push(youtube_url.trim().to_string());
+
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let output =
+        soniq_downloader::process::run_silent(yt_dlp, &arg_refs, Some(Duration::from_secs(180)))
+            .map_err(|error| format!("no se pudo ejecutar yt-dlp: {error}"))?;
+    if !output.success {
+        return Err(format!(
+            "yt-dlp falló al extraer la playlist: {}",
+            output.stderr.trim()
+        ));
+    }
+    parse_yt_dump(&output.stdout)
+}
+
+/// Convierte la salida `--dump-json` (una línea por pista) en `RemoteTrack`.
+fn parse_yt_dump(stdout: &str) -> Result<Vec<RemoteTrack>, String> {
+    let mut tracks = Vec::new();
+    for (position, line) in stdout
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .enumerate()
+    {
+        let value: serde_json::Value = serde_json::from_str(line)
+            .map_err(|error| format!("JSON de yt-dlp inválido: {error}"))?;
+        let video_id = value
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        if video_id.is_empty() {
+            continue;
+        }
+        let title = value
+            .get("title")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let artist = value
+            .get("uploader")
+            .and_then(|v| v.as_str())
+            .or_else(|| value.get("channel").and_then(|v| v.as_str()))
+            .map(str::to_string);
+        let duration_ms = value
+            .get("duration")
+            .and_then(|v| v.as_f64())
+            .map(|seconds| (seconds * 1000.0) as i64);
+        tracks.push(RemoteTrack {
+            video_id,
+            title,
+            artist,
+            duration_ms,
+            yt_position: Some(position as i64),
+        });
+    }
+    if tracks.is_empty() {
+        return Err(
+            "yt-dlp no devolvió ninguna pista (¿URL privada o cookies faltantes?)".to_string(),
+        );
+    }
+    Ok(tracks)
+}
+
+/// Lanza el sync real contra YouTube (`dry-run` o normal) en un hilo de fondo.
+pub fn spawn_fetch_sync(
+    db_path: PathBuf,
+    playlist_id: i64,
+    youtube_url: String,
+    yt_dlp: String,
+    cookies: Option<String>,
+    dry_run: bool,
+    tx: Sender<BackgroundMessage>,
+) {
+    let operation = if dry_run {
+        Operation::DryRun
+    } else {
+        Operation::Sync
+    };
+    thread::spawn(move || {
+        let result = run_fetch_sync(
+            &db_path,
+            playlist_id,
+            &youtube_url,
+            &yt_dlp,
+            cookies.as_deref(),
+            dry_run,
+            &tx,
+        );
+        let _ = tx.send(BackgroundMessage::Finished { operation, result });
+    });
+}
+
+fn run_fetch_sync(
+    db_path: &Path,
+    playlist_id: i64,
+    youtube_url: &str,
+    yt_dlp: &str,
+    cookies: Option<&str>,
+    dry_run: bool,
+    tx: &Sender<BackgroundMessage>,
+) -> Result<String, String> {
+    if youtube_url.trim().is_empty() {
+        return Err("Configura una URL de YouTube para esta playlist en el Inspector.".to_string());
+    }
+    send_log(
+        tx,
+        LogLevel::Info,
+        format!("Descargando lista de YouTube con `{yt_dlp}`…"),
+    );
+    let remote = fetch_remote_tracks(yt_dlp, youtube_url, cookies)?;
+    send_log(
+        tx,
+        LogLevel::Info,
+        format!("YouTube devolvió {} pista(s).", remote.len()),
+    );
+
+    let mut db = open_db(db_path)?;
+    let playlist = db
+        .get_playlist(playlist_id)
+        .map_err(|error| format!("no se pudo leer la playlist: {error}"))?
+        .ok_or_else(|| format!("la playlist #{playlist_id} no existe"))?;
+
+    // Resolver el videoId de las entradas locales del .m3u.
+    let m3u_path = Path::new(&playlist.m3u_path);
+    let local_entries = if m3u_path.exists() {
+        soniq_m3u::parse_file(m3u_path)
+            .map_err(|error| format!("error al leer el .m3u: {error}"))?
+    } else {
+        Vec::new()
+    };
+    let targets: Vec<MatchTarget> = remote.iter().map(MatchTarget::from_remote).collect();
+    let resolved = resolve_entries(&local_entries, &targets);
+    let resolved_count = resolved.iter().filter(|id| id.is_some()).count();
+    send_log(
+        tx,
+        LogLevel::Info,
+        format!(
+            "{resolved_count}/{} entrada(s) del .m3u resueltas a un videoId.",
+            local_entries.len()
+        ),
+    );
+
+    if !dry_run {
+        let remote_positions: HashMap<&str, i64> = remote
+            .iter()
+            .map(|track| (track.video_id.as_str(), track.yt_position.unwrap_or(0)))
+            .collect();
+        for video_id in resolved.iter().flatten() {
+            let position = remote_positions.get(video_id.as_str()).copied();
+            db.upsert_playlist_track(playlist_id, video_id, position, true)
+                .map_err(|error| format!("no se pudo registrar la membresía: {error}"))?;
+        }
+    }
+
+    let mut engine = SyncEngine::new(&mut db).interval_ms(2_000);
+    if dry_run {
+        engine = engine.dry_run();
+    }
+    let result = engine
+        .sync_playlist(playlist_id, &remote)
+        .map_err(|error| format!("error del diff incremental: {error}"))?;
+    drop(engine);
+
+    let appended = if dry_run {
+        0
+    } else {
+        append_downloaded_to_m3u(&db, &playlist, &remote)?
+    };
+
+    let tag = if dry_run { "dry-run" } else { "sync" };
+    Ok(format!(
+        "[{tag}] '{}': aprobadas={}, nuevas={}, missing={}, fallidas={}, resueltas={resolved_count}, añadidas_al_m3u={appended}",
+        result.playlist_title,
+        result.already_approved_count,
+        result.new_pending_count,
+        result.missing_remote_count,
+        result.failed_count
+    ))
+}
+
+/// Anexa al `.m3u` las pistas descargadas que aún no están, preservando el orden
+/// existente. Si no hay nada que añadir no toca el archivo (ni su `mtime`).
+fn append_downloaded_to_m3u(
+    db: &Database,
+    playlist: &PlaylistRecord,
+    remote: &[RemoteTrack],
+) -> Result<usize, String> {
+    let m3u_path = Path::new(&playlist.m3u_path);
+    if !m3u_path.exists() {
+        return Ok(0);
+    }
+    let existing = soniq_m3u::parse_file(m3u_path)
+        .map_err(|error| format!("error al leer el .m3u: {error}"))?;
+    let mut write_entries: Vec<WriteEntry> = existing.iter().map(WriteEntry::from_entry).collect();
+    let mut seen_paths: Vec<PathBuf> = write_entries
+        .iter()
+        .map(|entry| entry.path.clone())
+        .collect();
+
+    let remote_position: HashMap<&str, i64> = remote
+        .iter()
+        .map(|track| (track.video_id.as_str(), track.yt_position.unwrap_or(0)))
+        .collect();
+    let remote_by_id: HashMap<&str, &RemoteTrack> = remote
+        .iter()
+        .map(|track| (track.video_id.as_str(), track))
+        .collect();
+
+    let mut downloaded: Vec<TrackRecord> = db
+        .list_playlist_tracks(playlist.id)
+        .map_err(|error| format!("no se pudieron leer las pistas: {error}"))?
+        .into_iter()
+        .filter(|track| track.status == TrackStatus::Downloaded)
+        .filter(|track| track.local_path.is_some())
+        .collect();
+    downloaded.sort_by_key(|track| {
+        remote_position
+            .get(track.video_id.as_str())
+            .copied()
+            .unwrap_or(i64::MAX)
+    });
+
+    let mut appended = 0usize;
+    for track in downloaded {
+        let Some(local_path) = &track.local_path else {
+            continue;
+        };
+        let path = PathBuf::from(local_path);
+        if seen_paths.iter().any(|seen| seen == &path) {
+            continue;
+        }
+        let remote_track = remote_by_id.get(track.video_id.as_str());
+        write_entries.push(WriteEntry {
+            path: path.clone(),
+            title: remote_track
+                .map(|remote| remote.title.clone())
+                .unwrap_or_else(|| track.title.clone()),
+            duration_ms: remote_track
+                .and_then(|remote| remote.duration_ms)
+                .unwrap_or(track.duration_ms),
+        });
+        seen_paths.push(path);
+        appended += 1;
+    }
+
+    if appended == 0 {
+        return Ok(0);
+    }
+
+    soniq_m3u::write_atomic(m3u_path, &write_entries, WriteOptions::default())
+        .map_err(|error| format!("error al escribir el .m3u: {error}"))?;
+    Ok(appended)
 }
 
 /// Lanza `sync` o `dry-run` en un hilo de fondo.
@@ -309,21 +770,80 @@ fn run_sync(
 }
 
 /// Aprueba el snapshot actual de la playlist en un hilo de fondo.
+///
+/// Resuelve el `videoId` de cada entrada del `.m3u` contra las pistas ya
+/// registradas en SQLite (pobladas por el sync), guarda el snapshot con las
+/// entradas bloqueadas (`is_locked = 1`) y registra la membresía resuelta.
 pub fn spawn_approve(db_path: PathBuf, playlist_id: i64, tx: Sender<BackgroundMessage>) {
     thread::spawn(move || {
-        let result = (|| -> Result<String, String> {
-            let mut db = open_db(&db_path)?;
-            let snapshot_id = soniq_sync::approve_snapshot(&mut db, playlist_id, None)
-                .map_err(|error| format!("error al aprobar snapshot: {error}"))?;
-            Ok(format!(
-                "Snapshot aprobado para la playlist #{playlist_id} (id={snapshot_id})."
-            ))
-        })();
+        let result = run_approve(&db_path, playlist_id);
         let _ = tx.send(BackgroundMessage::Finished {
             operation: Operation::Approve,
             result,
         });
     });
+}
+
+fn run_approve(db_path: &Path, playlist_id: i64) -> Result<String, String> {
+    let mut db = open_db(db_path)?;
+    let playlist = db
+        .get_playlist(playlist_id)
+        .map_err(|error| format!("no se pudo leer la playlist: {error}"))?
+        .ok_or_else(|| format!("la playlist #{playlist_id} no existe"))?;
+
+    let m3u_path = Path::new(&playlist.m3u_path);
+    let entries = if m3u_path.exists() {
+        soniq_m3u::parse_file(m3u_path)
+            .map_err(|error| format!("error al leer el .m3u: {error}"))?
+    } else {
+        Vec::new()
+    };
+
+    let playlist_tracks = db
+        .list_playlist_tracks(playlist_id)
+        .map_err(|error| format!("no se pudieron leer las pistas: {error}"))?;
+    let targets: Vec<MatchTarget> = playlist_tracks
+        .iter()
+        .map(MatchTarget::from_local)
+        .collect();
+    let resolved = resolve_entries(&entries, &targets);
+
+    let mut snapshot_entries: Vec<SnapshotEntry> = Vec::with_capacity(entries.len());
+    let mut resolved_count = 0usize;
+    for (position, entry) in entries.iter().enumerate() {
+        let video_id = resolved[position].clone();
+        if video_id.is_some() {
+            resolved_count += 1;
+        }
+        snapshot_entries.push(SnapshotEntry {
+            position: position as i64,
+            video_id,
+            entry_path: entry.path.to_string_lossy().into_owned(),
+            extinf_ms: entry.duration_ms().unwrap_or(0),
+            extinf_title: entry.title.clone().unwrap_or_default(),
+            is_locked: true,
+        });
+    }
+
+    let updated_at = now_unix_ms();
+    let snapshot_id = db
+        .create_snapshot(
+            playlist_id,
+            updated_at,
+            Some("aprobado desde la app"),
+            &snapshot_entries,
+        )
+        .map_err(|error| format!("error al crear el snapshot: {error}"))?;
+    for entry in &snapshot_entries {
+        if let Some(video_id) = &entry.video_id {
+            let _ = db.upsert_playlist_track(playlist_id, video_id, Some(entry.position), true);
+        }
+    }
+
+    Ok(format!(
+        "Snapshot aprobado para la playlist #{playlist_id} (id={snapshot_id}, {resolved_count}/{} entradas bloqueadas con videoId).",
+        snapshot_entries.len()
+    ))
 }
 
 /// Archivos que definen un directorio de estado heredado.
@@ -785,6 +1305,7 @@ mod tests {
             downloaded: 4,
             missing: 0,
             failed: 0,
+            youtube_url: String::new(),
         };
         assert_eq!(summary.sync_badge().0, "Aprobada");
         assert_eq!(summary.approval_status().0, "approved");

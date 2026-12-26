@@ -32,8 +32,9 @@ use soniq_storage::{load_app_settings, save_app_settings, AppSettingsDto, Databa
 
 use state::{
     label_for_track_status, load_playlist_summaries, load_tracks, now_clock, spawn_approve,
-    spawn_import, spawn_sync, spawn_update_deps, tone_for_log_level, tone_for_track_status,
-    BackgroundMessage, LogEntry, LogLevel, Operation, PlaylistSummary, Tone, View,
+    spawn_fetch_sync, spawn_import, spawn_sync, spawn_update_deps, tone_for_log_level,
+    tone_for_track_status, BackgroundMessage, LogEntry, LogLevel, Operation, PlaylistSummary, Tone,
+    View,
 };
 
 /// Registra los atajos de teclado globales de la app.
@@ -96,6 +97,8 @@ pub struct SoniqApp {
     spotify_input: Entity<TextInput>,
     import_dir_input: Entity<TextInput>,
     remote_input: Entity<TextInput>,
+    youtube_input: Entity<TextInput>,
+    match_threshold_input: Entity<TextInput>,
     remote_open: bool,
     busy: Option<Operation>,
     update_deps_result: Option<(bool, String)>,
@@ -127,6 +130,7 @@ impl SoniqApp {
         let mut playlists: Vec<PlaylistSummary> = Vec::new();
         let mut tracks: Vec<TrackRecord> = Vec::new();
         let mut selected_playlist_id: Option<i64> = None;
+        let mut match_threshold = state::DEFAULT_MATCH_THRESHOLD;
 
         match Database::open(&db_path) {
             Ok(db) => {
@@ -136,6 +140,10 @@ impl SoniqApp {
                         LogLevel::Error,
                         format!("No se pudieron cargar los ajustes: {error}"),
                     ),
+                }
+                match state::load_match_threshold(&db) {
+                    Ok(threshold) => match_threshold = threshold,
+                    Err(error) => startup_log(LogLevel::Warning, error),
                 }
                 match load_playlist_summaries(&db) {
                     Ok(summaries) => {
@@ -178,6 +186,13 @@ impl SoniqApp {
             cx.new(|cx| TextInput::new("ruta al archivo cookies.txt", cookies_initial, cx));
         let spotify_input =
             cx.new(|cx| TextInput::new("directorio del entorno uv/venv", spotify_initial, cx));
+        let match_threshold_input = cx.new(|cx| {
+            TextInput::new(
+                "umbral de coincidencia (0-100, default 80)",
+                match_threshold.to_string(),
+                cx,
+            )
+        });
         let import_dir_input = cx.new(|cx| {
             TextInput::new(
                 "directorio con config.json, recientes.json, metadata_cache.json y .m3u",
@@ -189,6 +204,18 @@ impl SoniqApp {
             TextInput::new(
                 r#"[]  ·  array JSON: [{"video_id":"...","title":"..."}]"#,
                 "",
+                cx,
+            )
+        });
+        let youtube_initial = playlists
+            .iter()
+            .find(|summary| Some(summary.record.id) == selected_playlist_id)
+            .map(|summary| summary.youtube_url.clone())
+            .unwrap_or_default();
+        let youtube_input = cx.new(|cx| {
+            TextInput::new(
+                "https://www.youtube.com/playlist?list=...",
+                youtube_initial,
                 cx,
             )
         });
@@ -212,6 +239,8 @@ impl SoniqApp {
             spotify_input,
             import_dir_input,
             remote_input,
+            youtube_input,
+            match_threshold_input,
             remote_open: false,
             busy: None,
             update_deps_result: None,
@@ -371,6 +400,7 @@ impl SoniqApp {
                 format!("No se pudo abrir {}: {error}", self.db_path.display()),
             ),
         }
+        self.sync_youtube_input(cx);
         self.tracks_scroll.scroll_to_top_of_item(0);
         cx.notify();
     }
@@ -411,6 +441,7 @@ impl SoniqApp {
                     }
                     Operation::DryRun | Operation::Sync | Operation::Approve => {
                         self.reload_data();
+                        self.sync_youtube_input(cx);
                     }
                 }
                 self.log_scroll.scroll_to_bottom();
@@ -448,6 +479,83 @@ impl SoniqApp {
             playlist_id,
             dry_run,
             remote_json,
+            self.tx.clone(),
+        );
+        cx.notify();
+    }
+
+    fn save_selected_youtube_url(&mut self, cx: &mut Context<Self>) {
+        let Some(playlist_id) = self.selected_playlist_id else {
+            return;
+        };
+        let url = self.youtube_input.read(cx).value();
+        if let Err(error) = state::save_youtube_url(&self.db_path, playlist_id, &url) {
+            self.push_log(LogLevel::Error, error);
+            return;
+        }
+        if let Some(summary) = self
+            .playlists
+            .iter_mut()
+            .find(|summary| summary.record.id == playlist_id)
+        {
+            summary.youtube_url = url.trim().to_string();
+        }
+    }
+
+    fn sync_youtube_input(&mut self, cx: &mut Context<Self>) {
+        let url = self
+            .selected_summary()
+            .map(|summary| summary.youtube_url.clone())
+            .unwrap_or_default();
+        self.youtube_input
+            .update(cx, |input, cx| input.set_value(url, cx));
+    }
+
+    fn start_fetch_sync(&mut self, dry_run: bool, cx: &mut Context<Self>) {
+        if self.busy.is_some() {
+            return;
+        }
+        let Some(playlist_id) = self.selected_playlist_id else {
+            self.push_log(LogLevel::Warning, "Selecciona una playlist primero.");
+            cx.notify();
+            return;
+        };
+        let youtube_url = self.youtube_input.read(cx).value();
+        if youtube_url.trim().is_empty() {
+            self.push_log(
+                LogLevel::Warning,
+                "Configura una URL de YouTube para esta playlist en el Inspector.",
+            );
+            cx.notify();
+            return;
+        }
+        self.save_selected_youtube_url(cx);
+        let yt_dlp = state::resolve_yt_dlp(&self.yt_dlp_input.read(cx).value());
+        let cookies = self.cookies_input.read(cx).value();
+        let title = self
+            .selected_summary()
+            .map(|summary| summary.record.title.clone())
+            .unwrap_or_else(|| format!("playlist #{playlist_id}"));
+        let operation = if dry_run {
+            Operation::DryRun
+        } else {
+            Operation::Sync
+        };
+        self.busy = Some(operation);
+        self.push_log(
+            LogLevel::Info,
+            format!(
+                "Iniciando {} desde YouTube para '{title}'…",
+                operation.label()
+            ),
+        );
+        spawn_fetch_sync(
+            self.db_path.clone(),
+            playlist_id,
+            youtube_url,
+            yt_dlp,
+            Some(cookies),
+            dry_run,
             self.tx.clone(),
         );
         cx.notify();
@@ -514,8 +622,22 @@ impl SoniqApp {
             cookies_txt: self.cookies_input.read(cx).value().trim().to_string(),
             spotify_venv: self.spotify_input.read(cx).value().trim().to_string(),
         };
-        let result =
-            Database::open(&self.db_path).and_then(|mut db| save_app_settings(&mut db, &dto));
+        let result = (|| -> Result<(), String> {
+            let mut db = Database::open(&self.db_path)
+                .map_err(|error| format!("no se pudo abrir la base de datos: {error}"))?;
+            save_app_settings(&mut db, &dto)
+                .map_err(|error| format!("no se pudieron guardar los ajustes: {error}"))?;
+            let threshold: i64 = self
+                .match_threshold_input
+                .read(cx)
+                .value()
+                .trim()
+                .parse()
+                .unwrap_or(state::DEFAULT_MATCH_THRESHOLD)
+                .clamp(0, 100);
+            state::save_match_threshold(&mut db, threshold)?;
+            Ok(())
+        })();
         match result {
             Ok(()) => {
                 self.settings = dto;
@@ -1550,6 +1672,10 @@ impl SoniqApp {
                                     .child(settings_row("ffmpeg", &self.ffmpeg_input))
                                     .child(settings_row("cookies.txt", &self.cookies_input))
                                     .child(settings_row("Spotify uv/venv", &self.spotify_input))
+                                    .child(settings_row(
+                                        "Umbral de coincidencia",
+                                        &self.match_threshold_input,
+                                    ))
                                     .child(divider())
                                     .child(
                                         div()
@@ -1684,6 +1810,69 @@ impl SoniqApp {
 
                 playlist_section = playlist_section.child(divider());
                 body = body.child(playlist_section);
+
+                // YouTube: URL remota + fetch real (panel JSON sigue siendo el modo manual).
+                let fetch_busy = self.busy.is_some();
+                let youtube_card = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .flex_shrink_0()
+                    .child(section_label("YOUTUBE"))
+                    .child(hint(
+                        "URL de la playlist remota. «Obtener y sincronizar» resuelve el videoId de las entradas locales del .m3u y aplica el diff.",
+                    ))
+                    .child(self.youtube_input.clone())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap(px(6.0))
+                            .child(button(
+                                "youtube-save",
+                                "Guardar URL",
+                                None,
+                                ButtonKind::Ghost,
+                                fetch_busy,
+                                cx.listener(
+                                    |this: &mut Self, _: &ClickEvent, _window, cx| {
+                                        this.save_selected_youtube_url(cx);
+                                        this.push_log(
+                                            LogLevel::Success,
+                                            "URL de YouTube guardada.",
+                                        );
+                                        cx.notify();
+                                    },
+                                ),
+                            ))
+                            .child(button(
+                                "youtube-fetch",
+                                "Obtener y sincronizar",
+                                Some(icons::SYNC),
+                                ButtonKind::Primary,
+                                fetch_busy,
+                                cx.listener(
+                                    |this: &mut Self, _: &ClickEvent, _window, cx| {
+                                        this.start_fetch_sync(false, cx);
+                                    },
+                                ),
+                            ))
+                            .child(button(
+                                "youtube-dry",
+                                "Dry-run",
+                                Some(icons::DRY_RUN),
+                                ButtonKind::Secondary,
+                                fetch_busy,
+                                cx.listener(
+                                    |this: &mut Self, _: &ClickEvent, _window, cx| {
+                                        this.start_fetch_sync(true, cx);
+                                    },
+                                ),
+                            )),
+                    );
+                body = body.child(youtube_card);
+                body = body.child(divider());
 
                 // Pista seleccionada.
                 let selected_track = self.selected_track().cloned();

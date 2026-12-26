@@ -5293,6 +5293,7 @@ dependencies = [
  "serde_json",
  "soniq-core",
  "soniq-downloader",
+ "soniq-m3u",
  "soniq-storage",
  "soniq-sync",
 ]
