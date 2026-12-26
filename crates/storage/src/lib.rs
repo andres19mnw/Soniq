@@ -17,6 +17,7 @@ mod models;
 mod paths;
 mod playlists;
 mod runs;
+mod settings;
 mod tracks;
 
 use std::fs;
@@ -26,16 +27,24 @@ use rusqlite::Connection;
 
 pub use importer::{import_legacy_state, ImportReport};
 pub use models::{
-    MetadataCacheEntry, PlaylistRecord, RecentPlaylist, Snapshot, SnapshotEntry, SnapshotRecord,
-    SyncRunRecord, TrackRecord,
+    AppSettingsDto, MetadataCacheEntry, PlaylistRecord, RecentPlaylist, Snapshot, SnapshotEntry,
+    SnapshotRecord, SyncRunRecord, TrackRecord,
 };
 pub use paths::{normalize_path_display, normalize_path_key, title_from_path};
+pub use settings::{
+    get_setting, load_app_settings, save_app_settings, set_setting, KEY_COOKIES_TXT, KEY_FFMPEG,
+    KEY_SPOTIFY_VENV, KEY_YT_DLP,
+};
 
-/// Versión del esquema aplicada por `migrations/001_init.sql`.
-pub const SCHEMA_VERSION: i64 = 1;
+/// Versión del esquema aplicada por `migrations/001_init.sql` y `002_app_settings.sql`.
+pub const SCHEMA_VERSION: i64 = 2;
 
-/// SQL de la migración inicial, embebido en el binario.
-pub const INIT_SQL: &str = include_str!("../migrations/001_init.sql");
+/// SQL de las migraciones iniciales, embebido en el binario.
+pub const INIT_SQL: &str = concat!(
+    include_str!("../migrations/001_init.sql"),
+    "\n",
+    include_str!("../migrations/002_app_settings.sql"),
+);
 
 /// Error del crate `soniq-storage`.
 #[derive(Debug, thiserror::Error)]
@@ -178,6 +187,7 @@ mod tests {
             "metadata_cache",
             "recent_playlists",
             "sync_runs",
+            "app_settings",
         ] {
             assert!(database.has_table(table).unwrap(), "falta la tabla {table}");
         }

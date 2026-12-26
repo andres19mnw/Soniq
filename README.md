@@ -2,7 +2,22 @@
 
 Aplicación nativa en **Rust** (CLI + GUI de escritorio, referencia Sonora/GPUI) para gestión de playlists `.m3u`/`.m3u8`, descarga incremental desde YouTube, metadatos y caché local en SQLite.
 
-Estado actual: **Etapa 0 — congelación y corpus de paridad** (documentación base + fixtures, pendiente de aprobación de commit).
+Estado actual: **Etapa 4 — CLI integrada y aplicación de escritorio oficial con GPUI** (núcleo, proveedores, descargas, sincronización y UI nativa).
+
+## Aplicación de escritorio
+
+`crates/app` es la interfaz oficial de Soniq: app nativa con **GPUI** (DirectX 11 en Windows, sin WebView, Chromium ni servidor HTTP local). Modo oscuro minimalista con paleta tipo Zed y cuatro vistas: `Playlists`, `Importar`, `Logs` y `Ajustes`, además de un `Inspector` colapsable y una barra de estado inferior con la ruta de `soniq.db`.
+
+```powershell
+# Desarrollo
+cargo run -p soniq-app
+
+# Release (sin consola en Windows)
+cargo build --release -p soniq-app
+.\target\release\soniq-app.exe
+```
+
+Por defecto usa `soniq.db` en el directorio de ejecución; la variable `SONIQ_DB` permite apuntar a otra base. Las rutas de `yt-dlp`, `ffmpeg`, `cookies.txt` y el entorno Spotify se guardan desde `Ajustes`.
 
 ## Documentación base
 

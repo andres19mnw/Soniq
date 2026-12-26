@@ -42,3 +42,6 @@ soniq-downloader = { path = "crates/downloader" }
 soniq-sync = { path = "crates/sync" }
 soniq-cli = { path = "crates/cli" }
 soniq-app = { path = "crates/app" }
+
+# Dependencias propias de crates de etapa 4 (no compartidas por todo el workspace).
+clap = { version = "4", features = ["derive"] }

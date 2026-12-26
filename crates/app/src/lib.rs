@@ -1,16 +1,2715 @@
-//! `soniq-app` — interfaz nativa de escritorio de Soniq.
+//! `soniq-app` — interfaz nativa de escritorio de Soniq sobre GPUI.
 //!
-//! Etapa 4 de `STAGES_RUST.md`: cinco zonas (barra superior minimalista,
-//! sidebar izquierda con `Fijados`, área central en cuadrícula, panel derecho
-//! `Letra`/Inspector y barra inferior fija), modo oscuro minimalista, sin
-//! React, WebView ni servidores HTTP locales.
+//! Sin WebView, sin backend HTTP local y sin ventanas de consola: la UI se
+//! dibuja directamente con GPUI (DirectX 11 en Windows) y las operaciones
+//! largas se ejecutan en hilos de sistema, reportando su salida a `Logs`.
 //!
-//! Este crate es un stub compilable de la Etapa 1.
+//! Zonas:
+//! - sidebar fija de 200 px con `Playlists`, `Importar`, `Logs` y `Ajustes`;
+//! - área central con las cuatro vistas;
+//! - inspector derecho colapsable con metadatos reales de playlist y pista;
+//! - barra de estado inferior de 26 px con la ruta de `soniq.db` y el estado.
 
-/// Nombre de la etapa en la que este crate se implementa.
-pub const STAGE: &str = "etapa-4";
+mod icons;
+mod input;
+mod state;
+mod theme;
 
-/// Zonas del layout principal definidas en `REQUIREMENTS_RUST.md`.
-pub fn layout_zones() -> [&'static str; 5] {
-    ["top_bar", "sidebar", "content", "lyrics_inspector", "now_playing_bar"]
+pub use icons::Assets;
+pub use input::TextInput;
+
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::{Duration, Instant};
+
+use gpui::{
+    div, prelude::*, px, svg, AnyElement, App, ClickEvent, Context, Div, Entity, FontWeight, Hsla,
+    InteractiveElement, IntoElement, ParentElement, Render, ScrollHandle, SharedString, Stateful,
+    Styled, Window,
+};
+use soniq_core::TrackStatus;
+use soniq_storage::{load_app_settings, save_app_settings, AppSettingsDto, Database, TrackRecord};
+
+use state::{
+    label_for_track_status, load_playlist_summaries, load_tracks, now_clock, spawn_approve,
+    spawn_import, spawn_sync, spawn_update_deps, tone_for_log_level, tone_for_track_status,
+    BackgroundMessage, LogEntry, LogLevel, Operation, PlaylistSummary, Tone, View,
+};
+
+/// Registra los atajos de teclado globales de la app.
+pub fn register_keybindings(cx: &mut App) {
+    input::register_keybindings(cx);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrackFilter {
+    All,
+    Pending,
+    Downloaded,
+    Missing,
+    Failed,
+}
+
+impl TrackFilter {
+    fn label(self) -> &'static str {
+        match self {
+            TrackFilter::All => "Todas",
+            TrackFilter::Pending => "Pendientes",
+            TrackFilter::Downloaded => "Descargadas",
+            TrackFilter::Missing => "Missing",
+            TrackFilter::Failed => "Fallidas",
+        }
+    }
+
+    fn matches(self, status: TrackStatus) -> bool {
+        match self {
+            TrackFilter::All => true,
+            TrackFilter::Pending => status == TrackStatus::Pending,
+            TrackFilter::Downloaded => status == TrackStatus::Downloaded,
+            TrackFilter::Missing => status == TrackStatus::Missing,
+            TrackFilter::Failed => status == TrackStatus::Failed,
+        }
+    }
+}
+
+struct SaveFeedback {
+    ok: bool,
+    message: String,
+    at: Instant,
+}
+
+/// Estado completo de la ventana de Soniq.
+pub struct SoniqApp {
+    db_path: PathBuf,
+    view: View,
+    playlists: Vec<PlaylistSummary>,
+    selected_playlist_id: Option<i64>,
+    tracks: Vec<TrackRecord>,
+    selected_track_id: Option<String>,
+    track_filter: TrackFilter,
+    inspector_open: bool,
+    logs: Vec<LogEntry>,
+    settings: AppSettingsDto,
+    yt_dlp_input: Entity<TextInput>,
+    ffmpeg_input: Entity<TextInput>,
+    cookies_input: Entity<TextInput>,
+    spotify_input: Entity<TextInput>,
+    import_dir_input: Entity<TextInput>,
+    remote_input: Entity<TextInput>,
+    remote_open: bool,
+    busy: Option<Operation>,
+    update_deps_result: Option<(bool, String)>,
+    save_feedback: Option<SaveFeedback>,
+    tx: Sender<BackgroundMessage>,
+    log_scroll: ScrollHandle,
+    inspector_scroll: ScrollHandle,
+    tracks_scroll: ScrollHandle,
+}
+
+impl SoniqApp {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        let db_path = AppSettingsDto::default().db_path();
+        let mut logs: Vec<LogEntry> = Vec::new();
+        let mut startup_log = |level: LogLevel, message: String| {
+            logs.push(LogEntry {
+                time: now_clock(),
+                level,
+                message,
+            });
+        };
+
+        startup_log(
+            LogLevel::Info,
+            format!("Soniq iniciado · DB: {}", db_path.display()),
+        );
+
+        let mut settings = AppSettingsDto::default();
+        let mut playlists: Vec<PlaylistSummary> = Vec::new();
+        let mut tracks: Vec<TrackRecord> = Vec::new();
+        let mut selected_playlist_id: Option<i64> = None;
+
+        match Database::open(&db_path) {
+            Ok(db) => {
+                match load_app_settings(&db) {
+                    Ok(loaded) => settings = loaded,
+                    Err(error) => startup_log(
+                        LogLevel::Error,
+                        format!("No se pudieron cargar los ajustes: {error}"),
+                    ),
+                }
+                match load_playlist_summaries(&db) {
+                    Ok(summaries) => {
+                        playlists = summaries;
+                        if let Some(first) = playlists.first() {
+                            selected_playlist_id = Some(first.record.id);
+                            match load_tracks(&db, first.record.id) {
+                                Ok(loaded_tracks) => tracks = loaded_tracks,
+                                Err(error) => startup_log(LogLevel::Error, error),
+                            }
+                        }
+                        startup_log(
+                            LogLevel::Info,
+                            format!("{} playlist(s) cargada(s) desde soniq.db.", playlists.len()),
+                        );
+                    }
+                    Err(error) => startup_log(LogLevel::Error, error),
+                }
+            }
+            Err(error) => startup_log(
+                LogLevel::Error,
+                format!("No se pudo abrir {}: {error}", db_path.display()),
+            ),
+        }
+
+        let yt_initial = settings.yt_dlp.clone();
+        let ffmpeg_initial = settings.ffmpeg.clone();
+        let cookies_initial = settings.cookies_txt.clone();
+        let spotify_initial = settings.spotify_venv.clone();
+        let current_dir = std::env::current_dir()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
+
+        let yt_dlp_input =
+            cx.new(|cx| TextInput::new("yt-dlp o ruta al ejecutable", yt_initial, cx));
+        let ffmpeg_input =
+            cx.new(|cx| TextInput::new("ffmpeg o ruta al ejecutable", ffmpeg_initial, cx));
+        let cookies_input =
+            cx.new(|cx| TextInput::new("ruta al archivo cookies.txt", cookies_initial, cx));
+        let spotify_input =
+            cx.new(|cx| TextInput::new("directorio del entorno uv/venv", spotify_initial, cx));
+        let import_dir_input = cx.new(|cx| {
+            TextInput::new(
+                "directorio con config.json, recientes.json, metadata_cache.json y .m3u",
+                current_dir,
+                cx,
+            )
+        });
+        let remote_input = cx.new(|cx| {
+            TextInput::new(
+                r#"[]  ·  array JSON: [{"video_id":"...","title":"..."}]"#,
+                "",
+                cx,
+            )
+        });
+
+        let (tx, rx) = mpsc::channel::<BackgroundMessage>();
+
+        let app = Self {
+            db_path,
+            view: View::Playlists,
+            playlists,
+            selected_playlist_id,
+            tracks,
+            selected_track_id: None,
+            track_filter: TrackFilter::All,
+            inspector_open: true,
+            logs,
+            settings,
+            yt_dlp_input,
+            ffmpeg_input,
+            cookies_input,
+            spotify_input,
+            import_dir_input,
+            remote_input,
+            remote_open: false,
+            busy: None,
+            update_deps_result: None,
+            save_feedback: None,
+            tx,
+            log_scroll: ScrollHandle::new(),
+            inspector_scroll: ScrollHandle::new(),
+            tracks_scroll: ScrollHandle::new(),
+        };
+        Self::spawn_message_pump(rx, cx);
+        app
+    }
+
+    fn spawn_message_pump(rx: Receiver<BackgroundMessage>, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(60))
+                .await;
+
+            let mut messages = Vec::new();
+            while let Ok(message) = rx.try_recv() {
+                messages.push(message);
+            }
+
+            let keep_going = this.update(cx, |app, cx| {
+                let mut changed = false;
+                for message in messages {
+                    app.handle_message(message, cx);
+                    changed = true;
+                }
+                if app.prune_feedback() {
+                    changed = true;
+                }
+                if changed {
+                    cx.notify();
+                }
+                app.save_feedback.is_some()
+            });
+
+            match keep_going {
+                Ok(true) => {}
+                Ok(false) => {
+                    // Sin feedback pendiente: el bucle sigue despierto para
+                    // recoger mensajes de los hilos de fondo.
+                }
+                Err(_) => break,
+            }
+        })
+        .detach();
+    }
+
+    // ---------------------------------------------------------------------
+    // Lógica de estado
+    // ---------------------------------------------------------------------
+
+    fn push_log(&mut self, level: LogLevel, message: impl Into<String>) {
+        self.logs.push(LogEntry {
+            time: now_clock(),
+            level,
+            message: message.into(),
+        });
+        if self.logs.len() > 800 {
+            let excess = self.logs.len() - 800;
+            self.logs.drain(0..excess);
+        }
+        self.log_scroll.scroll_to_bottom();
+    }
+
+    fn prune_feedback(&mut self) -> bool {
+        if let Some(feedback) = &self.save_feedback {
+            if feedback.at.elapsed() >= Duration::from_secs(3) {
+                self.save_feedback = None;
+                return true;
+            }
+        }
+        false
+    }
+
+    fn navigate(&mut self, view: View, cx: &mut Context<Self>) {
+        self.view = view;
+        if view == View::Logs {
+            self.log_scroll.scroll_to_bottom();
+        }
+        cx.notify();
+    }
+
+    fn selected_summary(&self) -> Option<&PlaylistSummary> {
+        let selected = self.selected_playlist_id?;
+        self.playlists
+            .iter()
+            .find(|summary| summary.record.id == selected)
+    }
+
+    fn selected_track(&self) -> Option<&TrackRecord> {
+        let selected = self.selected_track_id.as_deref()?;
+        self.tracks.iter().find(|track| track.video_id == selected)
+    }
+
+    fn reload_tracks_in(&mut self, db: &Database) {
+        match self.selected_playlist_id {
+            Some(playlist_id) => match load_tracks(db, playlist_id) {
+                Ok(tracks) => {
+                    if let Some(selected) = &self.selected_track_id {
+                        if !tracks.iter().any(|track| &track.video_id == selected) {
+                            self.selected_track_id = None;
+                        }
+                    }
+                    self.tracks = tracks;
+                }
+                Err(error) => self.push_log(LogLevel::Error, error),
+            },
+            None => {
+                self.tracks.clear();
+                self.selected_track_id = None;
+            }
+        }
+    }
+
+    fn reload_data(&mut self) {
+        match Database::open(&self.db_path) {
+            Ok(db) => match load_playlist_summaries(&db) {
+                Ok(summaries) => {
+                    self.playlists = summaries;
+                    let selection_still_exists = self
+                        .selected_playlist_id
+                        .map(|id| self.playlists.iter().any(|item| item.record.id == id))
+                        .unwrap_or(false);
+                    if !selection_still_exists {
+                        self.selected_playlist_id =
+                            self.playlists.first().map(|item| item.record.id);
+                        self.selected_track_id = None;
+                        self.track_filter = TrackFilter::All;
+                    }
+                    self.reload_tracks_in(&db);
+                }
+                Err(error) => self.push_log(LogLevel::Error, error),
+            },
+            Err(error) => self.push_log(
+                LogLevel::Error,
+                format!("No se pudo abrir {}: {error}", self.db_path.display()),
+            ),
+        }
+    }
+
+    fn select_playlist(&mut self, playlist_id: i64, cx: &mut Context<Self>) {
+        if self.selected_playlist_id != Some(playlist_id) {
+            self.selected_playlist_id = Some(playlist_id);
+            self.selected_track_id = None;
+            self.track_filter = TrackFilter::All;
+            self.remote_open = false;
+            self.tracks.clear();
+        }
+        match Database::open(&self.db_path) {
+            Ok(db) => self.reload_tracks_in(&db),
+            Err(error) => self.push_log(
+                LogLevel::Error,
+                format!("No se pudo abrir {}: {error}", self.db_path.display()),
+            ),
+        }
+        self.tracks_scroll.scroll_to_top_of_item(0);
+        cx.notify();
+    }
+
+    fn select_track(&mut self, video_id: String, cx: &mut Context<Self>) {
+        self.selected_track_id = Some(video_id);
+        cx.notify();
+    }
+
+    fn handle_message(&mut self, message: BackgroundMessage, cx: &mut Context<Self>) {
+        match message {
+            BackgroundMessage::Log(level, text) => {
+                self.push_log(level, text);
+            }
+            BackgroundMessage::Finished { operation, result } => {
+                self.busy = None;
+                let ok = result.is_ok();
+                match &result {
+                    Ok(text) => self.push_log(LogLevel::Success, text.clone()),
+                    Err(text) => self.push_log(LogLevel::Error, text.clone()),
+                }
+                match operation {
+                    Operation::Import => {
+                        if ok {
+                            self.view = View::Playlists;
+                            self.reload_data();
+                        }
+                    }
+                    Operation::UpdateDeps => {
+                        self.update_deps_result = Some((
+                            ok,
+                            if ok {
+                                "Dependencias actualizadas. El detalle está en Logs.".to_string()
+                            } else {
+                                "La actualización terminó con errores. Revisa Logs.".to_string()
+                            },
+                        ));
+                    }
+                    Operation::DryRun | Operation::Sync | Operation::Approve => {
+                        self.reload_data();
+                    }
+                }
+                self.log_scroll.scroll_to_bottom();
+                cx.notify();
+            }
+        }
+    }
+
+    fn start_sync(&mut self, dry_run: bool, cx: &mut Context<Self>) {
+        if self.busy.is_some() {
+            return;
+        }
+        let Some(playlist_id) = self.selected_playlist_id else {
+            self.push_log(LogLevel::Warning, "Selecciona una playlist primero.");
+            cx.notify();
+            return;
+        };
+        let title = self
+            .selected_summary()
+            .map(|summary| summary.record.title.clone())
+            .unwrap_or_else(|| format!("playlist #{playlist_id}"));
+        let remote_json = self.remote_input.read(cx).value();
+        let operation = if dry_run {
+            Operation::DryRun
+        } else {
+            Operation::Sync
+        };
+        self.busy = Some(operation);
+        self.push_log(
+            LogLevel::Info,
+            format!("Iniciando {} para '{title}'…", operation.label()),
+        );
+        spawn_sync(
+            self.db_path.clone(),
+            playlist_id,
+            dry_run,
+            remote_json,
+            self.tx.clone(),
+        );
+        cx.notify();
+    }
+
+    fn start_approve(&mut self, cx: &mut Context<Self>) {
+        if self.busy.is_some() {
+            return;
+        }
+        let Some(playlist_id) = self.selected_playlist_id else {
+            self.push_log(LogLevel::Warning, "Selecciona una playlist primero.");
+            cx.notify();
+            return;
+        };
+        let title = self
+            .selected_summary()
+            .map(|summary| summary.record.title.clone())
+            .unwrap_or_else(|| format!("playlist #{playlist_id}"));
+        self.busy = Some(Operation::Approve);
+        self.push_log(LogLevel::Info, format!("Aprobando snapshot de '{title}'…"));
+        spawn_approve(self.db_path.clone(), playlist_id, self.tx.clone());
+        cx.notify();
+    }
+
+    fn start_import(&mut self, cx: &mut Context<Self>) {
+        if self.busy.is_some() {
+            return;
+        }
+        let typed = self.import_dir_input.read(cx).value();
+        let trimmed = typed.trim();
+        let directory = if trimmed.is_empty() {
+            std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+        } else {
+            PathBuf::from(trimmed)
+        };
+        self.busy = Some(Operation::Import);
+        self.push_log(
+            LogLevel::Info,
+            format!("Iniciando importación desde {}…", directory.display()),
+        );
+        spawn_import(self.db_path.clone(), directory, self.tx.clone());
+        cx.notify();
+    }
+
+    fn start_update_deps(&mut self, cx: &mut Context<Self>) {
+        if self.busy.is_some() {
+            return;
+        }
+        let yt_dlp = self.yt_dlp_input.read(cx).value();
+        let spotify_venv = self.spotify_input.read(cx).value();
+        self.busy = Some(Operation::UpdateDeps);
+        self.update_deps_result = None;
+        self.push_log(LogLevel::Info, "Iniciando actualización de dependencias…");
+        spawn_update_deps(yt_dlp, spotify_venv, self.tx.clone());
+        cx.notify();
+    }
+
+    fn save_settings(&mut self, cx: &mut Context<Self>) {
+        let dto = AppSettingsDto {
+            yt_dlp: self.yt_dlp_input.read(cx).value().trim().to_string(),
+            ffmpeg: self.ffmpeg_input.read(cx).value().trim().to_string(),
+            cookies_txt: self.cookies_input.read(cx).value().trim().to_string(),
+            spotify_venv: self.spotify_input.read(cx).value().trim().to_string(),
+        };
+        let result =
+            Database::open(&self.db_path).and_then(|mut db| save_app_settings(&mut db, &dto));
+        match result {
+            Ok(()) => {
+                self.settings = dto;
+                self.save_feedback = Some(SaveFeedback {
+                    ok: true,
+                    message: "Guardado en soniq.db".to_string(),
+                    at: Instant::now(),
+                });
+                self.push_log(LogLevel::Success, "Ajustes guardados en soniq.db.");
+            }
+            Err(error) => {
+                let message = format!("No se pudieron guardar los ajustes: {error}");
+                self.save_feedback = Some(SaveFeedback {
+                    ok: false,
+                    message: "No se pudo guardar".to_string(),
+                    at: Instant::now(),
+                });
+                self.push_log(LogLevel::Error, message);
+            }
+        }
+        cx.notify();
+    }
+
+    fn status_text(&self) -> &'static str {
+        match self.busy {
+            Some(operation) => operation.status_text(),
+            None => "Listo",
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Render
+    // ---------------------------------------------------------------------
+
+    fn render_sidebar(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .w(px(theme::SIDEBAR_WIDTH))
+            .h_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .bg(theme::surface())
+            .border_r_1()
+            .border_color(theme::border())
+            // Marca
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(10.0))
+                    .px(px(18.0))
+                    .pt(px(18.0))
+                    .pb(px(18.0))
+                    .child(
+                        div()
+                            .size(px(28.0))
+                            .rounded(px(7.0))
+                            .bg(theme::accent_soft())
+                            .border_1()
+                            .border_color(theme::accent().opacity(0.28))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(svg_icon(icons::MUSIC, 15.0, theme::accent())),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.0))
+                            .child(
+                                div()
+                                    .text_size(px(16.0))
+                                    .line_height(px(20.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::text())
+                                    .child("Soniq"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(9.5))
+                                    .line_height(px(12.0))
+                                    .text_color(theme::text_disabled())
+                                    .child("playlists locales"),
+                            ),
+                    ),
+            )
+            // Navegación superior: solo 3 vistas.
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .px(px(10.0))
+                    .child(nav_item(
+                        View::Playlists,
+                        icons::PLAYLISTS,
+                        self.view == View::Playlists,
+                        cx,
+                    ))
+                    .child(nav_item(
+                        View::Import,
+                        icons::IMPORT,
+                        self.view == View::Import,
+                        cx,
+                    ))
+                    .child(nav_item(
+                        View::Logs,
+                        icons::LOGS,
+                        self.view == View::Logs,
+                        cx,
+                    )),
+            )
+            .child(div().flex_1())
+            // Ajustes anclado al pie de la sidebar.
+            .child(
+                div()
+                    .mx(px(10.0))
+                    .pt(px(8.0))
+                    .border_t_1()
+                    .border_color(theme::border())
+                    .child(nav_item(
+                        View::Settings,
+                        icons::SETTINGS,
+                        self.view == View::Settings,
+                        cx,
+                    )),
+            )
+            .child(div().h(px(10.0)))
+            .into_any_element()
+    }
+
+    fn view_header(&self, title: &'static str, subtitle: String, cx: &mut Context<Self>) -> Div {
+        div()
+            .flex()
+            .flex_row()
+            .items_start()
+            .justify_between()
+            .gap(px(16.0))
+            .px(px(24.0))
+            .pt(px(20.0))
+            .pb(px(14.0))
+            .flex_shrink_0()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.0))
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .child(
+                        div()
+                            .text_size(px(21.0))
+                            .line_height(px(26.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text())
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .line_height(px(16.0))
+                            .text_color(theme::text_secondary())
+                            .child(subtitle),
+                    ),
+            )
+            .child(self.inspector_toggle(cx))
+    }
+
+    fn inspector_toggle(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let open = self.inspector_open;
+        button(
+            "toggle-inspector",
+            "Inspector",
+            Some(icons::INSPECTOR),
+            if open {
+                ButtonKind::Tonal
+            } else {
+                ButtonKind::Ghost
+            },
+            false,
+            cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                this.inspector_open = !this.inspector_open;
+                cx.notify();
+            }),
+        )
+    }
+
+    fn render_view(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        match self.view {
+            View::Playlists => self.render_playlists(cx),
+            View::Import => self.render_import(cx),
+            View::Logs => self.render_logs(cx),
+            View::Settings => self.render_settings(cx),
+        }
+    }
+
+    fn render_playlists(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let count = self.playlists.len();
+        let subtitle = if count == 0 {
+            "Gestiona tus playlists locales y su sincronización".to_string()
+        } else if count == 1 {
+            "1 playlist · Dry-run, Sync y aprobación de snapshots".to_string()
+        } else {
+            format!("{count} playlists · Dry-run, Sync y aprobación de snapshots")
+        };
+
+        let header = self.view_header("Playlists", subtitle, cx);
+
+        if self.playlists.is_empty() {
+            return div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h(px(0.0))
+                .w_full()
+                .child(header)
+                .child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .px(px(24.0))
+                        .pb(px(32.0))
+                        .child(
+                            div()
+                                .w_full()
+                                .max_w(px(440.0))
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap(px(10.0))
+                                .p(px(28.0))
+                                .rounded(px(theme::CONTAINER_RADIUS))
+                                .bg(theme::surface())
+                                .border_1()
+                                .border_color(theme::border())
+                                .child(
+                                    div()
+                                        .size(px(48.0))
+                                        .rounded(px(10.0))
+                                        .bg(theme::elevated())
+                                        .border_1()
+                                        .border_color(theme::border())
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(svg_icon(
+                                            icons::PLAYLISTS,
+                                            23.0,
+                                            theme::text_secondary(),
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(15.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::text())
+                                        .child("Sin playlists"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .line_height(px(18.0))
+                                        .text_color(theme::text_secondary())
+                                        .text_center()
+                                        .child(
+                                            "Importa tu estado heredado (config.json, recientes.json, metadata_cache.json y .m3u) para comenzar.",
+                                        ),
+                                )
+                                .child(
+                                    div().mt(px(6.0)).child(button(
+                                        "go-import",
+                                        "Ir a Importar",
+                                        Some(icons::IMPORT),
+                                        ButtonKind::Primary,
+                                        false,
+                                        cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                                            this.navigate(View::Import, cx);
+                                        }),
+                                    )),
+                                ),
+                        ),
+                )
+                .into_any_element();
+        }
+
+        let selected_id = self.selected_playlist_id;
+        let playlist_rows: Vec<AnyElement> = self
+            .playlists
+            .iter()
+            .map(|summary| {
+                let is_selected = selected_id == Some(summary.record.id);
+                playlist_row(summary, is_selected, cx).into_any_element()
+            })
+            .collect();
+
+        let selected_summary = self.selected_summary().cloned();
+        let detail = self.render_selected_playlist(selected_summary, cx);
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.0))
+            .w_full()
+            .child(header)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .px(px(24.0))
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .id("playlists-scroll")
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .max_h(px(212.0))
+                            .flex_shrink_0()
+                            .overflow_y_scroll()
+                            .children(playlist_rows),
+                    )
+                    .child(
+                        div()
+                            .h(px(1.0))
+                            .w_full()
+                            .flex_shrink_0()
+                            .bg(theme::border()),
+                    )
+                    .child(detail),
+            )
+            .into_any_element()
+    }
+
+    fn render_selected_playlist(
+        &mut self,
+        selected: Option<PlaylistSummary>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(summary) = selected else {
+            return div()
+                .flex_1()
+                .min_h(px(0.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(theme::text_secondary())
+                        .child("Selecciona una playlist para ver sus pistas."),
+                )
+                .into_any_element();
+        };
+
+        let busy = self.busy.is_some();
+        let dry_busy = self.busy == Some(Operation::DryRun);
+        let sync_busy = self.busy == Some(Operation::Sync);
+        let approve_busy = self.busy == Some(Operation::Approve);
+
+        let header = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(14.0))
+            .flex_shrink_0()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .child(
+                        div()
+                            .text_size(px(15.0))
+                            .line_height(px(20.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text())
+                            .truncate()
+                            .child(summary.record.title.clone()),
+                    )
+                    .child(
+                        div()
+                            .font_family("Consolas")
+                            .text_size(px(10.5))
+                            .line_height(px(14.0))
+                            .text_color(theme::text_disabled())
+                            .truncate()
+                            .child(summary.record.m3u_path.clone()),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .flex_shrink_0()
+                    .child(button(
+                        "dry-run-btn",
+                        if dry_busy { "Dry-run…" } else { "Dry-run" },
+                        Some(icons::DRY_RUN),
+                        ButtonKind::Secondary,
+                        busy,
+                        cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                            this.start_sync(true, cx);
+                        }),
+                    ))
+                    .child(button(
+                        "sync-btn",
+                        if sync_busy {
+                            "Sincronizando…"
+                        } else {
+                            "Sync"
+                        },
+                        Some(icons::SYNC),
+                        ButtonKind::Primary,
+                        busy,
+                        cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                            this.start_sync(false, cx);
+                        }),
+                    ))
+                    .child(button(
+                        "approve-btn",
+                        if approve_busy {
+                            "Aprobando…"
+                        } else {
+                            "Aprobar snapshot"
+                        },
+                        Some(icons::APPROVE),
+                        ButtonKind::Secondary,
+                        busy,
+                        cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                            this.start_approve(cx);
+                        }),
+                    )),
+            );
+
+        // Filtros de pistas.
+        let active_filter = self.track_filter;
+        let count_all = self.tracks.len();
+        let count_pending = self
+            .tracks
+            .iter()
+            .filter(|track| track.status == TrackStatus::Pending)
+            .count();
+        let count_downloaded = self
+            .tracks
+            .iter()
+            .filter(|track| track.status == TrackStatus::Downloaded)
+            .count();
+        let count_missing = self
+            .tracks
+            .iter()
+            .filter(|track| track.status == TrackStatus::Missing)
+            .count();
+        let count_failed = self
+            .tracks
+            .iter()
+            .filter(|track| track.status == TrackStatus::Failed)
+            .count();
+
+        let filter_row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .flex_wrap()
+            .flex_shrink_0()
+            .child(
+                div()
+                    .text_size(px(9.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::text_disabled())
+                    .mr(px(2.0))
+                    .child("ESTADO"),
+            )
+            .child(filter_chip(
+                TrackFilter::All,
+                count_all,
+                active_filter == TrackFilter::All,
+                cx,
+            ))
+            .child(filter_chip(
+                TrackFilter::Pending,
+                count_pending,
+                active_filter == TrackFilter::Pending,
+                cx,
+            ))
+            .child(filter_chip(
+                TrackFilter::Downloaded,
+                count_downloaded,
+                active_filter == TrackFilter::Downloaded,
+                cx,
+            ))
+            .child(filter_chip(
+                TrackFilter::Missing,
+                count_missing,
+                active_filter == TrackFilter::Missing,
+                cx,
+            ))
+            .child(filter_chip(
+                TrackFilter::Failed,
+                count_failed,
+                active_filter == TrackFilter::Failed,
+                cx,
+            ));
+
+        // Pistas filtradas.
+        let filtered: Vec<TrackRecord> = self
+            .tracks
+            .iter()
+            .filter(|track| active_filter.matches(track.status))
+            .cloned()
+            .collect();
+        let selected_track = self.selected_track_id.clone();
+
+        let track_rows: Vec<AnyElement> = filtered
+            .iter()
+            .map(|track| {
+                let is_selected = selected_track.as_deref() == Some(track.video_id.as_str());
+                track_row(track, is_selected, cx).into_any_element()
+            })
+            .collect();
+
+        let empty_text = if self.tracks.is_empty() {
+            "Esta playlist todavía no tiene pistas en soniq.db."
+        } else {
+            "No hay pistas con el filtro seleccionado."
+        };
+
+        let mut tracks_list = div()
+            .id("tracks-scroll")
+            .track_scroll(&self.tracks_scroll)
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .flex_1()
+            .min_h(px(0.0))
+            .overflow_y_scroll()
+            .pr(px(4.0));
+        if track_rows.is_empty() {
+            tracks_list = tracks_list.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .py(px(28.0))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(theme::text_secondary())
+                            .child(empty_text),
+                    ),
+            );
+        } else {
+            tracks_list = tracks_list.children(track_rows);
+        }
+
+        // Panel colapsable de pistas remotas (JSON) usado por Dry-run/Sync.
+        let remote_open = self.remote_open;
+        let mut remote_panel = div().flex().flex_col().gap(px(8.0)).flex_shrink_0().child(
+            div()
+                .id("remote-toggle")
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .cursor_pointer()
+                .text_size(px(11.0))
+                .text_color(theme::text_secondary())
+                .hover(|style| style.text_color(theme::text()))
+                .on_click(cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                    this.remote_open = !this.remote_open;
+                    cx.notify();
+                }))
+                .child(svg_icon(
+                    if remote_open {
+                        icons::CHEVRON_UP
+                    } else {
+                        icons::CHEVRON_DOWN
+                    },
+                    13.0,
+                    theme::text_secondary(),
+                ))
+                .child("Pistas remotas (JSON)")
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .text_color(theme::text_disabled())
+                        .child("· usado por Dry-run / Sync"),
+                ),
+        );
+        if remote_open {
+            remote_panel = remote_panel.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(7.0))
+                    .p(px(12.0))
+                    .rounded(px(theme::CONTAINER_RADIUS))
+                    .bg(theme::surface())
+                    .border_1()
+                    .border_color(theme::border())
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .line_height(px(15.0))
+                            .text_color(theme::text_secondary())
+                            .child(
+                                "Array JSON de objetos { video_id, title, artist, duration_ms, yt_position }. Vacío equivale a []; la salida y los errores van a Logs.",
+                            ),
+                    )
+                    .child(self.remote_input.clone()),
+            );
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.0))
+            .gap(px(10.0))
+            .pb(px(12.0))
+            .child(header)
+            .child(filter_row)
+            .child(tracks_list)
+            .child(remote_panel)
+            .into_any_element()
+    }
+
+    fn render_import(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let header = self.view_header(
+            "Importar",
+            "Migrar estado heredado a soniq.db".to_string(),
+            cx,
+        );
+        let busy = self.busy.is_some();
+        let importing = self.busy == Some(Operation::Import);
+        let import_button = button(
+            "import-btn",
+            if importing {
+                "Importando…"
+            } else {
+                "Importar a soniq.db"
+            },
+            Some(icons::IMPORT),
+            ButtonKind::Primary,
+            busy,
+            cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                this.start_import(cx);
+            }),
+        );
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.0))
+            .w_full()
+            .child(header)
+            .child(
+                div()
+                    .id("import-scroll")
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .overflow_y_scroll()
+                    .px(px(24.0))
+                    .pb(px(24.0))
+                    .child(
+                        div()
+                            .w_full()
+                            .max_w(px(780.0))
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(14.0))
+                            .p(px(20.0))
+                            .rounded(px(theme::CONTAINER_RADIUS))
+                            .bg(theme::surface())
+                            .border_1()
+                            .border_color(theme::border())
+                            .child(section_label("DIRECTORIO DE ORIGEN"))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(6.0))
+                                    .child(self.import_dir_input.clone())
+                                    .child(hint(
+                                        "Se leen config.json, recientes.json, metadata_cache.json y los .m3u/.m3u8 del directorio.",
+                                    )),
+                            )
+                            .child(divider())
+                            .child(section_label("ARCHIVOS QUE SE IMPORTAN"))
+                            .child(file_row(
+                                icons::FILE,
+                                "config.json",
+                                "Playlists registradas y carpetas vinculadas",
+                            ))
+                            .child(file_row(
+                                icons::FILE,
+                                "recientes.json",
+                                "Playlists recientes",
+                            ))
+                            .child(file_row(
+                                icons::FILE,
+                                "metadata_cache.json",
+                                "Caché de metadatos: título, artista, álbum y duración",
+                            ))
+                            .child(file_row(
+                                icons::MUSIC,
+                                "*.m3u / *.m3u8",
+                                "Playlists locales referenciadas",
+                            ))
+                            .child(divider())
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(16.0))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .text_size(px(10.5))
+                                            .line_height(px(15.0))
+                                            .text_color(theme::text_disabled())
+                                            .child(
+                                                "Los archivos locales y las entradas ya aprobadas se conservan; solo se reportan missing/failed.",
+                                            ),
+                                    )
+                                    .child(import_button),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_logs(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let subtitle = if self.logs.is_empty() {
+            "Salida en tiempo real de las operaciones".to_string()
+        } else {
+            format!(
+                "{} entrada(s) · salida en tiempo real de las operaciones",
+                self.logs.len()
+            )
+        };
+        let header = self.view_header("Logs", subtitle, cx);
+        let clear_disabled = self.logs.is_empty();
+        let clear_button = button(
+            "clear-logs",
+            "Limpiar",
+            Some(icons::TRASH),
+            ButtonKind::DangerGhost,
+            clear_disabled,
+            cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                this.logs.clear();
+                cx.notify();
+            }),
+        );
+
+        let mut console = div()
+            .id("logs-scroll")
+            .track_scroll(&self.log_scroll)
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.0))
+            .w_full()
+            .overflow_y_scroll()
+            .rounded(px(theme::CONTAINER_RADIUS))
+            .bg(theme::bg())
+            .border_1()
+            .border_color(theme::border())
+            .p(px(8.0));
+
+        if self.logs.is_empty() {
+            console = console.child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(8.0))
+                    .py(px(40.0))
+                    .child(svg_icon(icons::LOGS, 24.0, theme::text_disabled()))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::text_secondary())
+                            .child("Sin registros todavía"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(theme::text_disabled())
+                            .child("Las operaciones de playlists, importación y dependencias aparecerán aquí."),
+                    ),
+            );
+        } else {
+            for entry in &self.logs {
+                console = console.child(log_row(entry));
+            }
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.0))
+            .w_full()
+            .child(header)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .px(px(24.0))
+                    .pb(px(10.0))
+                    .flex_shrink_0()
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text_disabled())
+                            .child("CONSOLA"),
+                    )
+                    .child(clear_button),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .px(px(24.0))
+                    .pb(px(20.0))
+                    .child(console),
+            )
+            .into_any_element()
+    }
+
+    fn render_settings(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let header = self.view_header(
+            "Ajustes",
+            "Rutas de herramientas y mantenimiento".to_string(),
+            cx,
+        );
+        let busy = self.busy.is_some();
+        let updating = self.busy == Some(Operation::UpdateDeps);
+
+        let feedback_element = if let Some(feedback) = &self.save_feedback {
+            let color = if feedback.ok {
+                theme::positive()
+            } else {
+                theme::error()
+            };
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(svg_icon(
+                    if feedback.ok {
+                        icons::CHECK
+                    } else {
+                        icons::WARNING
+                    },
+                    13.0,
+                    color,
+                ))
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(color)
+                        .child(feedback.message.clone()),
+                )
+                .into_any_element()
+        } else {
+            hint("Se guardan en soniq.db y se recargan al iniciar.").into_any_element()
+        };
+
+        let save_button = button(
+            "save-settings",
+            "Guardar ajustes",
+            Some(icons::CHECK),
+            ButtonKind::Primary,
+            false,
+            cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                this.save_settings(cx);
+            }),
+        );
+
+        let mut maintenance_card = div()
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            .p(px(20.0))
+            .rounded(px(theme::CONTAINER_RADIUS))
+            .bg(theme::surface())
+            .border_1()
+            .border_color(theme::border())
+            .child(section_label("MANTENIMIENTO"))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(16.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .line_height(px(17.0))
+                                    .text_color(theme::text())
+                                    .child("Actualizar dependencias"),
+                            )
+                            .child(hint(
+                                "Ejecuta yt-dlp -U y pip install -U spotifyscraper en el entorno Spotify. Corre en segundo plano, sin ventanas de consola; la salida va a Logs.",
+                            )),
+                    )
+                    .child(button(
+                        "update-deps-btn",
+                        if updating {
+                            "Actualizando…"
+                        } else {
+                            "update-deps"
+                        },
+                        Some(icons::SYNC),
+                        ButtonKind::Secondary,
+                        busy,
+                        cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                            this.start_update_deps(cx);
+                        }),
+                    )),
+            );
+
+        if let Some((ok, message)) = &self.update_deps_result {
+            let color = if *ok {
+                theme::positive()
+            } else {
+                theme::error()
+            };
+            maintenance_card = maintenance_card.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(7.0))
+                    .child(svg_icon(
+                        if *ok { icons::CHECK } else { icons::WARNING },
+                        14.0,
+                        color,
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_size(px(11.0))
+                            .line_height(px(15.0))
+                            .text_color(color)
+                            .child(message.clone()),
+                    ),
+            );
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.0))
+            .w_full()
+            .child(header)
+            .child(
+                div()
+                    .id("settings-scroll")
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .overflow_y_scroll()
+                    .px(px(24.0))
+                    .pb(px(24.0))
+                    .child(
+                        div()
+                            .w_full()
+                            .max_w(px(820.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(16.0))
+                            // Tarjeta de rutas
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(12.0))
+                                    .p(px(20.0))
+                                    .rounded(px(theme::CONTAINER_RADIUS))
+                                    .bg(theme::surface())
+                                    .border_1()
+                                    .border_color(theme::border())
+                                    .child(section_label("RUTAS DE HERRAMIENTAS"))
+                                    .child(settings_row("yt-dlp", &self.yt_dlp_input))
+                                    .child(settings_row("ffmpeg", &self.ffmpeg_input))
+                                    .child(settings_row("cookies.txt", &self.cookies_input))
+                                    .child(settings_row("Spotify uv/venv", &self.spotify_input))
+                                    .child(divider())
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(14.0))
+                                            .min_h(px(32.0))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w(px(0.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .child(feedback_element),
+                                            )
+                                            .child(save_button),
+                                    ),
+                            )
+                            .child(maintenance_card),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_inspector(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let close_button = icon_button(
+            "close-inspector",
+            icons::CLOSE,
+            false,
+            false,
+            cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                this.inspector_open = false;
+                cx.notify();
+            }),
+        );
+
+        let mut body = div()
+            .id("inspector-scroll")
+            .track_scroll(&self.inspector_scroll)
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            .flex_1()
+            .min_h(px(0.0))
+            .overflow_y_scroll()
+            .px(px(16.0))
+            .py(px(14.0));
+
+        match self.selected_summary().cloned() {
+            Some(summary) => {
+                let (approval_label, approval_tone) = summary.approval_status();
+
+                let mut playlist_section = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .flex_shrink_0()
+                    .child(section_label("PLAYLIST"))
+                    .child(
+                        div()
+                            .text_size(px(14.0))
+                            .line_height(px(19.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text())
+                            .whitespace_normal()
+                            .child(summary.record.title.clone()),
+                    )
+                    .child(
+                        div()
+                            .font_family("Consolas")
+                            .text_size(px(10.5))
+                            .line_height(px(15.0))
+                            .text_color(theme::text_secondary())
+                            .whitespace_normal()
+                            .child(summary.record.m3u_path.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(inspector_label("Estado"))
+                            .child(badge(approval_label, approval_tone)),
+                    )
+                    .child(inspector_field(
+                        "Snapshot aprobado",
+                        &summary
+                            .snapshot_version
+                            .map(|version| format!("v{version}"))
+                            .unwrap_or_else(|| "Sin snapshot".to_string()),
+                        if summary.is_approved() {
+                            theme::text()
+                        } else {
+                            theme::text_secondary()
+                        },
+                        false,
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap(px(6.0))
+                            .child(stat_pill("Pendientes", summary.pending, Tone::Warning))
+                            .child(stat_pill("Descargadas", summary.downloaded, Tone::Success))
+                            .child(stat_pill("Missing", summary.missing, Tone::Warning))
+                            .child(stat_pill("Fallidas", summary.failed, Tone::Error)),
+                    )
+                    .child(inspector_field(
+                        "Carpeta vinculada",
+                        summary
+                            .record
+                            .linked_folder
+                            .as_deref()
+                            .unwrap_or("Sin carpeta vinculada"),
+                        if summary.record.linked_folder.is_some() {
+                            theme::text()
+                        } else {
+                            theme::text_secondary()
+                        },
+                        false,
+                    ))
+                    .child(inspector_field(
+                        "source_key",
+                        &summary.record.source_key,
+                        theme::text_secondary(),
+                        true,
+                    ));
+
+                playlist_section = playlist_section.child(divider());
+                body = body.child(playlist_section);
+
+                // Pista seleccionada.
+                let selected_track = self.selected_track().cloned();
+                body = body.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(9.0))
+                        .flex_shrink_0()
+                        .child(section_label("PISTA SELECCIONADA"))
+                        .when_some(selected_track, |el, track| {
+                            let tone = tone_for_track_status(track.status);
+                            let status_label = label_for_track_status(track.status);
+                            el.child(
+                                div()
+                                    .text_size(px(13.5))
+                                    .line_height(px(18.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme::text())
+                                    .whitespace_normal()
+                                    .child(if track.title.is_empty() {
+                                        "(sin título)".to_string()
+                                    } else {
+                                        track.title.clone()
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .flex_wrap()
+                                    .child(badge(status_label, tone))
+                                    .child(
+                                        div()
+                                            .font_family("Consolas")
+                                            .text_size(px(10.0))
+                                            .text_color(theme::text_secondary())
+                                            .child(track.video_id.clone()),
+                                    ),
+                            )
+                            .child(inspector_field(
+                                "Artista",
+                                if track.artist.is_empty() {
+                                    "Sin artista"
+                                } else {
+                                    track.artist.as_str()
+                                },
+                                if track.artist.is_empty() {
+                                    theme::text_secondary()
+                                } else {
+                                    theme::text()
+                                },
+                                false,
+                            ))
+                            .when(!track.album.is_empty(), |el| {
+                                el.child(inspector_field(
+                                    "Álbum",
+                                    &track.album,
+                                    theme::text(),
+                                    false,
+                                ))
+                            })
+                            .child(inspector_field(
+                                "Proveedor de match",
+                                "No registrado",
+                                theme::text_secondary(),
+                                false,
+                            ))
+                            .child(inspector_field(
+                                "Ruta local",
+                                track.local_path.as_deref().unwrap_or("Sin ruta local"),
+                                if track.local_path.is_some() {
+                                    theme::text()
+                                } else {
+                                    theme::text_secondary()
+                                },
+                                true,
+                            ))
+                            .child(match &track.last_error {
+                                Some(error) => {
+                                    inspector_field("Último error", error, theme::error(), false)
+                                }
+                                None => inspector_field(
+                                    "Último error",
+                                    "Ninguno",
+                                    theme::text_secondary(),
+                                    false,
+                                ),
+                            })
+                            .when_some(track.metadata_score, |el, score| {
+                                el.child(inspector_field(
+                                    "Calidad de match",
+                                    &format!("{:.0}%", (score * 100.0).clamp(0.0, 100.0)),
+                                    theme::text(),
+                                    false,
+                                ))
+                            })
+                        })
+                        .when(self.selected_track().is_none(), |el| {
+                            el.child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.0))
+                                    .p(px(12.0))
+                                    .rounded(px(theme::CONTAINER_RADIUS))
+                                    .bg(theme::bg())
+                                    .border_1()
+                                    .border_color(theme::border())
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(theme::text_secondary())
+                                            .child("Ninguna pista seleccionada"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .line_height(px(15.0))
+                                            .text_color(theme::text_disabled())
+                                            .child(
+                                                "Selecciona una pista en la lista para ver su estado, proveedor, ruta local y último error.",
+                                            ),
+                                    ),
+                            )
+                        }),
+                );
+            }
+            None => {
+                body = body.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .p(px(14.0))
+                        .rounded(px(theme::CONTAINER_RADIUS))
+                        .bg(theme::bg())
+                        .border_1()
+                        .border_color(theme::border())
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::text_secondary())
+                                .child("Sin playlist seleccionada"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .line_height(px(15.0))
+                                .text_color(theme::text_disabled())
+                                .child(
+                                    "Importa tu estado heredado o elige una playlist para inspeccionar su snapshot y sus pistas.",
+                                ),
+                        ),
+                );
+            }
+        }
+
+        div()
+            .w(px(theme::INSPECTOR_WIDTH))
+            .h_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .bg(theme::surface())
+            .border_l_1()
+            .border_color(theme::border())
+            .child(
+                div()
+                    .h(px(58.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .px(px(16.0))
+                    .border_b_1()
+                    .border_color(theme::border())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(svg_icon(icons::INSPECTOR, 15.0, theme::text_secondary()))
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::text())
+                                    .child("Inspector"),
+                            ),
+                    )
+                    .child(close_button),
+            )
+            .child(body)
+            .into_any_element()
+    }
+
+    fn render_status_bar(&self, _cx: &mut Context<Self>) -> AnyElement {
+        let busy = self.busy.is_some();
+        let state = self.status_text();
+        let state_color = if busy {
+            theme::accent()
+        } else {
+            theme::positive()
+        };
+
+        let mut state_group = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .flex_shrink_0()
+            .child(div().size(px(6.0)).rounded(px(999.0)).bg(state_color));
+        if busy {
+            state_group = state_group.child(svg_icon(icons::SYNC, 11.0, theme::accent()));
+        }
+        state_group = state_group.child(
+            div()
+                .text_size(px(10.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if busy {
+                    theme::accent()
+                } else {
+                    theme::text_secondary()
+                })
+                .child(state),
+        );
+
+        div()
+            .h(px(theme::STATUS_BAR_HEIGHT))
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .px(px(12.0))
+            .bg(theme::surface())
+            .border_t_1()
+            .border_color(theme::border())
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .child(svg_icon(icons::DATABASE, 12.0, theme::text_disabled()))
+                    .child(
+                        div()
+                            .text_size(px(9.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text_disabled())
+                            .child("DB"),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .font_family("Consolas")
+                            .text_size(px(10.0))
+                            .text_color(theme::text_secondary())
+                            .truncate()
+                            .child(self.db_path.display().to_string()),
+                    ),
+            )
+            .child(state_group)
+            .into_any_element()
+    }
+}
+
+impl Render for SoniqApp {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let view = self.render_view(cx);
+        let sidebar = self.render_sidebar(cx);
+        let status_bar = self.render_status_bar(cx);
+        let inspector = if self.inspector_open {
+            Some(self.render_inspector(cx))
+        } else {
+            None
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .overflow_hidden()
+            .bg(theme::bg())
+            .text_color(theme::text())
+            .font_family("Segoe UI")
+            .text_size(px(12.5))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .w_full()
+                    .child(sidebar)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .h_full()
+                            .overflow_hidden()
+                            .child(view),
+                    )
+                    .when_some(inspector, |el, inspector| el.child(inspector)),
+            )
+            .child(status_bar)
+    }
+}
+
+// -------------------------------------------------------------------------
+// Helpers visuales
+// -------------------------------------------------------------------------
+
+fn tone_color(tone: Tone) -> Hsla {
+    match tone {
+        Tone::Neutral => theme::text_secondary(),
+        Tone::Success => theme::positive(),
+        Tone::Warning => theme::warning(),
+        Tone::Error => theme::error(),
+    }
+}
+
+fn svg_icon(data: &'static [u8], size: f32, color: Hsla) -> impl IntoElement {
+    svg()
+        .path(icons::icon_path(data))
+        .size(px(size))
+        .text_color(color)
+        .flex_shrink_0()
+}
+
+#[derive(Clone, Copy)]
+enum ButtonKind {
+    Primary,
+    Secondary,
+    Ghost,
+    Tonal,
+    DangerGhost,
+}
+
+fn button(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    icon: Option<&'static [u8]>,
+    kind: ButtonKind,
+    disabled: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let (bg_color, fg_color, border_color, hover_bg, hover_border): (Hsla, Hsla, Hsla, Hsla, Hsla) =
+        match kind {
+            ButtonKind::Primary => (
+                theme::accent(),
+                theme::bg(),
+                theme::accent(),
+                theme::accent_hover(),
+                theme::accent_hover(),
+            ),
+            ButtonKind::Secondary => (
+                theme::elevated(),
+                theme::text(),
+                theme::border(),
+                theme::color(0x24282D),
+                theme::color(0x3A3F46),
+            ),
+            ButtonKind::Ghost => (
+                theme::bg().opacity(0.0),
+                theme::text_secondary(),
+                theme::bg().opacity(0.0),
+                theme::elevated(),
+                theme::border(),
+            ),
+            ButtonKind::Tonal => (
+                theme::accent_soft(),
+                theme::accent(),
+                theme::accent().opacity(0.30),
+                theme::accent_tint(),
+                theme::accent().opacity(0.45),
+            ),
+            ButtonKind::DangerGhost => (
+                theme::bg().opacity(0.0),
+                theme::error(),
+                theme::bg().opacity(0.0),
+                theme::error().opacity(0.10),
+                theme::error().opacity(0.25),
+            ),
+        };
+    let fg: Hsla = fg_color;
+    let icon_fg: Hsla = if disabled { theme::text_disabled() } else { fg };
+    let hover_bg: Hsla = hover_bg;
+    let hover_border: Hsla = hover_border;
+
+    let mut element = div()
+        .id(id.into())
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap(px(6.0))
+        .h(px(32.0))
+        .px(px(12.0))
+        .rounded(px(theme::CONTROL_RADIUS))
+        .border_1()
+        .border_color(if disabled {
+            border_color.opacity(0.5)
+        } else {
+            border_color
+        })
+        .bg(bg_color)
+        .text_size(px(12.0))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(if disabled { theme::text_disabled() } else { fg })
+        .whitespace_nowrap()
+        .flex_shrink_0();
+    if let Some(icon_data) = icon {
+        element = element.child(svg_icon(icon_data, 14.0, icon_fg));
+    }
+    element = element.child(label.into());
+    if disabled {
+        element.opacity(0.55)
+    } else {
+        element
+            .cursor_pointer()
+            .hover(move |style| style.bg(hover_bg).border_color(hover_border))
+            .active(|style| style.opacity(0.86))
+            .on_click(on_click)
+    }
+}
+
+fn icon_button(
+    id: impl Into<SharedString>,
+    icon: &'static [u8],
+    active: bool,
+    disabled: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let icon_color = if active {
+        theme::accent()
+    } else {
+        theme::text_secondary()
+    };
+    let element = div()
+        .id(id.into())
+        .size(px(28.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(theme::CONTROL_RADIUS))
+        .bg(if active {
+            theme::accent_soft()
+        } else {
+            theme::bg().opacity(0.0)
+        })
+        .child(svg_icon(icon, 16.0, icon_color))
+        .flex_shrink_0();
+    if disabled {
+        element.opacity(0.5)
+    } else {
+        element
+            .cursor_pointer()
+            .hover(|style| style.bg(theme::elevated()))
+            .active(|style| style.opacity(0.85))
+            .on_click(on_click)
+    }
+}
+
+fn nav_item(
+    view: View,
+    icon_data: &'static [u8],
+    active: bool,
+    cx: &mut Context<SoniqApp>,
+) -> Stateful<Div> {
+    let text_color = if active {
+        theme::text()
+    } else {
+        theme::text_secondary()
+    };
+    let icon_color = if active {
+        theme::accent()
+    } else {
+        theme::text_secondary()
+    };
+    let element = div()
+        .id(SharedString::from(format!("nav-{}", view.key())))
+        .w_full()
+        .h(px(36.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(9.0))
+        .px(px(10.0))
+        .rounded(px(theme::CONTROL_RADIUS))
+        .bg(if active {
+            theme::accent_soft()
+        } else {
+            theme::bg().opacity(0.0)
+        })
+        .text_size(px(12.5))
+        .font_weight(if active {
+            FontWeight::MEDIUM
+        } else {
+            FontWeight::NORMAL
+        })
+        .text_color(text_color)
+        .cursor_pointer()
+        .active(|style| style.opacity(0.85))
+        .on_click(
+            cx.listener(move |this: &mut SoniqApp, _: &ClickEvent, _window, cx| {
+                this.navigate(view, cx);
+            }),
+        )
+        .child(div().w(px(2.0)).h(px(16.0)).rounded(px(1.0)).bg(if active {
+            theme::accent()
+        } else {
+            theme::accent().opacity(0.0)
+        }))
+        .child(svg_icon(icon_data, 16.0, icon_color))
+        .child(view.label());
+    if active {
+        element
+    } else {
+        element.hover(|style| style.bg(theme::elevated()).text_color(theme::text()))
+    }
+}
+
+fn badge(label: impl Into<SharedString>, tone: Tone) -> Div {
+    let color = tone_color(tone);
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(5.0))
+        .h(px(22.0))
+        .px(px(8.0))
+        .rounded(px(999.0))
+        .bg(color.opacity(0.12))
+        .border_1()
+        .border_color(color.opacity(0.22))
+        .text_color(color)
+        .text_size(px(10.5))
+        .font_weight(FontWeight::MEDIUM)
+        .whitespace_nowrap()
+        .flex_shrink_0()
+        .child(div().size(px(5.0)).rounded(px(999.0)).bg(color))
+        .child(label.into())
+}
+
+fn stat_pill(label: &'static str, count: usize, tone: Tone) -> Div {
+    let color = tone_color(tone);
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(5.0))
+        .h(px(23.0))
+        .px(px(8.0))
+        .rounded(px(5.0))
+        .bg(color.opacity(0.09))
+        .border_1()
+        .border_color(color.opacity(0.18))
+        .text_size(px(10.0))
+        .text_color(theme::text_secondary())
+        .whitespace_nowrap()
+        .child(label)
+        .child(
+            div()
+                .text_size(px(11.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(color)
+                .child(count.to_string()),
+        )
+}
+
+fn playlist_row(
+    summary: &PlaylistSummary,
+    selected: bool,
+    cx: &mut Context<SoniqApp>,
+) -> Stateful<Div> {
+    let (badge_label, badge_tone) = summary.sync_badge();
+    let playlist_id = summary.record.id;
+    let track_label = if summary.track_count == 1 {
+        "1 pista".to_string()
+    } else {
+        format!("{} pistas", summary.track_count)
+    };
+    let title_color = theme::text();
+
+    div()
+        .id(SharedString::from(format!("playlist-row-{playlist_id}")))
+        .w_full()
+        .h(px(54.0))
+        .flex_shrink_0()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(12.0))
+        .px(px(14.0))
+        .rounded(px(theme::CONTAINER_RADIUS))
+        .border_1()
+        .border_color(if selected {
+            theme::accent().opacity(0.55)
+        } else {
+            theme::border()
+        })
+        .bg(if selected {
+            theme::elevated()
+        } else {
+            theme::surface()
+        })
+        .cursor_pointer()
+        .hover(|style| {
+            style
+                .bg(theme::elevated())
+                .border_color(theme::color(0x353A41))
+        })
+        .active(|style| style.opacity(0.9))
+        .on_click(
+            cx.listener(move |this: &mut SoniqApp, _: &ClickEvent, _window, cx| {
+                this.select_playlist(playlist_id, cx);
+            }),
+        )
+        .child(
+            div()
+                .size(px(32.0))
+                .flex_shrink_0()
+                .rounded(px(theme::CONTROL_RADIUS))
+                .border_1()
+                .border_color(if selected {
+                    theme::accent().opacity(0.25)
+                } else {
+                    theme::border()
+                })
+                .bg(if selected {
+                    theme::accent_soft()
+                } else {
+                    theme::bg()
+                })
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(svg_icon(
+                    icons::PLAYLISTS,
+                    16.0,
+                    if selected {
+                        theme::accent()
+                    } else {
+                        theme::text_secondary()
+                    },
+                )),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .flex_1()
+                .min_w(px(0.0))
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .line_height(px(17.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(title_color)
+                        .truncate()
+                        .child(summary.record.title.clone()),
+                )
+                .child(
+                    div()
+                        .font_family("Consolas")
+                        .text_size(px(10.0))
+                        .line_height(px(14.0))
+                        .text_color(theme::text_secondary())
+                        .truncate()
+                        .child(summary.record.m3u_path.clone()),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(10.0))
+                .flex_shrink_0()
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(theme::text_secondary())
+                        .whitespace_nowrap()
+                        .child(track_label),
+                )
+                .child(badge(badge_label, badge_tone)),
+        )
+}
+
+fn track_row(track: &TrackRecord, selected: bool, cx: &mut Context<SoniqApp>) -> Stateful<Div> {
+    let tone = tone_for_track_status(track.status);
+    let status_label = label_for_track_status(track.status);
+    let video_id = track.video_id.clone();
+    let click_id = video_id.clone();
+    let title = if track.title.is_empty() {
+        "(sin título)".to_string()
+    } else {
+        track.title.clone()
+    };
+    let subtitle = if track.artist.is_empty() {
+        "Sin artista".to_string()
+    } else {
+        track.artist.clone()
+    };
+
+    div()
+        .id(SharedString::from(format!("track-row-{video_id}")))
+        .w_full()
+        .min_h(px(44.0))
+        .flex_shrink_0()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(10.0))
+        .px(px(10.0))
+        .py(px(6.0))
+        .rounded(px(theme::CONTROL_RADIUS))
+        .border_1()
+        .border_color(if selected {
+            theme::accent().opacity(0.40)
+        } else {
+            theme::bg().opacity(0.0)
+        })
+        .bg(if selected {
+            theme::elevated()
+        } else {
+            theme::bg().opacity(0.0)
+        })
+        .cursor_pointer()
+        .hover(|style| style.bg(theme::surface()))
+        .active(|style| style.opacity(0.9))
+        .on_click(
+            cx.listener(move |this: &mut SoniqApp, _: &ClickEvent, _window, cx| {
+                this.select_track(click_id.clone(), cx);
+            }),
+        )
+        .child(
+            div()
+                .size(px(26.0))
+                .flex_shrink_0()
+                .rounded(px(5.0))
+                .bg(if selected {
+                    theme::accent_soft()
+                } else {
+                    theme::surface()
+                })
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(svg_icon(
+                    icons::MUSIC,
+                    13.0,
+                    if selected {
+                        theme::accent()
+                    } else {
+                        tone_color(tone)
+                    },
+                )),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(1.0))
+                .flex_1()
+                .min_w(px(0.0))
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .line_height(px(16.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::text())
+                        .truncate()
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .line_height(px(14.0))
+                        .text_color(theme::text_secondary())
+                        .truncate()
+                        .child(subtitle),
+                ),
+        )
+        .child(
+            div()
+                .font_family("Consolas")
+                .text_size(px(9.5))
+                .text_color(theme::text_disabled())
+                .whitespace_nowrap()
+                .flex_shrink_0()
+                .child(video_id),
+        )
+        .child(badge(status_label, tone))
+}
+
+fn filter_chip(
+    filter: TrackFilter,
+    count: usize,
+    active: bool,
+    cx: &mut Context<SoniqApp>,
+) -> Stateful<Div> {
+    div()
+        .id(SharedString::from(format!("filter-{}", filter.label())))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(5.0))
+        .h(px(26.0))
+        .px(px(9.0))
+        .rounded(px(theme::CONTROL_RADIUS))
+        .border_1()
+        .border_color(if active {
+            theme::accent().opacity(0.30)
+        } else {
+            theme::bg().opacity(0.0)
+        })
+        .bg(if active {
+            theme::accent_soft()
+        } else {
+            theme::bg().opacity(0.0)
+        })
+        .text_size(px(11.0))
+        .font_weight(if active {
+            FontWeight::MEDIUM
+        } else {
+            FontWeight::NORMAL
+        })
+        .text_color(if active {
+            theme::accent()
+        } else {
+            theme::text_secondary()
+        })
+        .cursor_pointer()
+        .hover(|style| style.bg(theme::elevated()).text_color(theme::text()))
+        .active(|style| style.opacity(0.85))
+        .on_click(
+            cx.listener(move |this: &mut SoniqApp, _: &ClickEvent, _window, cx| {
+                this.track_filter = filter;
+                cx.notify();
+            }),
+        )
+        .child(filter.label())
+        .child(
+            div()
+                .text_size(px(10.0))
+                .text_color(if active {
+                    theme::accent()
+                } else {
+                    theme::text_disabled()
+                })
+                .child(count.to_string()),
+        )
+}
+
+fn log_row(entry: &LogEntry) -> Div {
+    let tone = tone_for_log_level(entry.level);
+    let (level_label, message_color) = match entry.level {
+        LogLevel::Info => ("INFO", theme::text()),
+        LogLevel::Success => ("OK", theme::positive()),
+        LogLevel::Warning => ("AVISO", theme::warning()),
+        LogLevel::Error => ("ERROR", theme::error()),
+    };
+    let level_color = match entry.level {
+        LogLevel::Info => theme::text_secondary(),
+        _ => tone_color(tone),
+    };
+
+    div()
+        .w_full()
+        .flex_shrink_0()
+        .flex()
+        .flex_row()
+        .items_start()
+        .gap(px(10.0))
+        .px(px(10.0))
+        .py(px(5.0))
+        .rounded(px(4.0))
+        .hover(|style| style.bg(theme::surface()))
+        .child(
+            div()
+                .flex_shrink_0()
+                .font_family("Consolas")
+                .text_size(px(10.0))
+                .line_height(px(16.0))
+                .text_color(theme::text_disabled())
+                .child(entry.time.clone()),
+        )
+        .child(
+            div()
+                .w(px(46.0))
+                .flex_shrink_0()
+                .text_size(px(9.5))
+                .line_height(px(16.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(level_color)
+                .child(level_label),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .text_size(px(11.5))
+                .line_height(px(16.0))
+                .text_color(message_color)
+                .whitespace_normal()
+                .child(entry.message.clone()),
+        )
+}
+
+fn section_label(label: &'static str) -> Div {
+    div()
+        .text_size(px(9.5))
+        .line_height(px(12.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(theme::text_disabled())
+        .child(label)
+}
+
+fn hint(text: &'static str) -> Div {
+    div()
+        .text_size(px(10.5))
+        .line_height(px(15.0))
+        .text_color(theme::text_disabled())
+        .whitespace_normal()
+        .child(text)
+}
+
+fn divider() -> Div {
+    div().h(px(1.0)).w_full().bg(theme::border())
+}
+
+fn file_row(icon_data: &'static [u8], filename: &'static str, description: &'static str) -> Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(10.0))
+        .py(px(3.0))
+        .child(svg_icon(icon_data, 15.0, theme::text_secondary()))
+        .child(
+            div()
+                .w(px(170.0))
+                .flex_shrink_0()
+                .font_family("Consolas")
+                .text_size(px(11.5))
+                .text_color(theme::text())
+                .child(filename),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .text_size(px(11.5))
+                .text_color(theme::text_secondary())
+                .whitespace_normal()
+                .child(description),
+        )
+}
+
+fn settings_row(label: &'static str, input: &Entity<TextInput>) -> Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(16.0))
+        .child(
+            div()
+                .w(px(140.0))
+                .flex_shrink_0()
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme::text())
+                .child(label),
+        )
+        .child(div().flex_1().min_w(px(0.0)).child(input.clone()))
+}
+
+fn inspector_label(label: &'static str) -> Div {
+    div()
+        .text_size(px(10.5))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(theme::text_secondary())
+        .child(label)
+}
+
+fn inspector_field(label: &'static str, value: &str, color: Hsla, mono: bool) -> Div {
+    let mut value_element = div()
+        .w_full()
+        .text_size(px(11.5))
+        .line_height(px(16.0))
+        .text_color(color)
+        .whitespace_normal()
+        .child(value.to_string());
+    if mono {
+        value_element = value_element
+            .font_family("Consolas")
+            .text_size(px(10.5))
+            .line_height(px(15.0));
+    }
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+        .w_full()
+        .child(
+            div()
+                .text_size(px(9.5))
+                .line_height(px(12.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme::text_disabled())
+                .child(label.to_uppercase()),
+        )
+        .child(value_element)
 }

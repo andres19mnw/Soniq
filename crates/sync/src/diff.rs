@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use soniq_storage::TrackRecord;
 
 /// Información de una pista remota obtenida de YouTube.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteTrack {
     pub video_id: String,
     pub title: String,

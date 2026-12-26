@@ -186,4 +186,22 @@ impl Database {
             .connection()
             .query_row("SELECT COUNT(*) FROM tracks", [], |row| row.get(0))?)
     }
+
+    /// Lista las pistas miembro de una playlist con sus datos de manifiesto,
+    /// ordenadas por posición de `playlist_tracks`.
+    pub fn list_playlist_tracks(&self, playlist_id: i64) -> Result<Vec<TrackRecord>> {
+        let sql = format!(
+            "SELECT t.{COLUMNS} FROM playlist_tracks pt \
+             JOIN tracks t ON t.video_id = pt.video_id \
+             WHERE pt.playlist_id = ?1 \
+             ORDER BY pt.yt_position NULLS LAST, t.updated_at DESC"
+        );
+        let mut statement = self.connection().prepare(&sql)?;
+        let rows = statement.query_map([playlist_id], from_row)?;
+        let mut tracks = Vec::new();
+        for row in rows {
+            tracks.push(row?);
+        }
+        Ok(tracks)
+    }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "soniq-app"
-description = "Interfaz nativa de escritorio de Soniq (modo oscuro minimalista). Etapa 4."
+description = "Interfaz nativa de escritorio de Soniq (GPUI, modo oscuro minimalista). Etapa 4."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,4 +8,17 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
+# GPUI 0.2.2 es la última versión publicada que compila con Rust estable
+# (las 0.3.x dependen de APIs de `std` aún inestables). En Windows usa
+# DirectX 11 directamente, sin WebView ni servidor local.
+gpui = "=0.2.2"
 soniq-core.workspace = true
+soniq-storage.workspace = true
+soniq-downloader.workspace = true
+soniq-sync.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[[bin]]
+name = "soniq-app"
+path = "src/main.rs"

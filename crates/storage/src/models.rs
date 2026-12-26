@@ -1,6 +1,8 @@
 //! Modelos persistidos en SQLite.
 
 use soniq_core::{LyricsStatus, SyncRunStatus, TrackStatus};
+use std::env;
+use std::path::PathBuf;
 
 /// Fila de la tabla `tracks` (manifiesto local).
 #[derive(Debug, Clone, PartialEq)]
@@ -125,4 +127,23 @@ pub struct SyncRunRecord {
     pub dry_run: bool,
     pub status: SyncRunStatus,
     pub summary_json: Option<String>,
+}
+
+/// Configuración de la app de escritorio (rutas de herramientas, etc.).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AppSettingsDto {
+    pub yt_dlp: String,
+    pub ffmpeg: String,
+    pub cookies_txt: String,
+    pub spotify_venv: String,
+}
+
+impl AppSettingsDto {
+    /// Ruta a la base de datos SQLite (`SONIQ_DB` o `./soniq.db`).
+    pub fn db_path(&self) -> PathBuf {
+        match env::var("SONIQ_DB") {
+            Ok(v) if !v.is_empty() => PathBuf::from(v),
+            _ => PathBuf::from("soniq.db"),
+        }
+    }
 }
