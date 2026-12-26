@@ -477,11 +477,13 @@ impl SoniqApp {
             return;
         }
         let typed = self.import_dir_input.read(cx).value();
-        let trimmed = typed.trim();
-        let directory = if trimmed.is_empty() {
-            std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
-        } else {
-            PathBuf::from(trimmed)
+        let directory = match state::resolve_import_dir(&typed) {
+            Ok(directory) => directory,
+            Err(error) => {
+                self.push_log(LogLevel::Error, error);
+                cx.notify();
+                return;
+            }
         };
         self.busy = Some(Operation::Import);
         self.push_log(
@@ -1214,7 +1216,7 @@ impl SoniqApp {
                                     .gap(px(6.0))
                                     .child(self.import_dir_input.clone())
                                     .child(hint(
-                                        "Se leen config.json, recientes.json, metadata_cache.json y los .m3u/.m3u8 del directorio.",
+                                        "Se leen config.json, recientes.json, metadata_cache.json y los .m3u/.m3u8 del directorio. Puedes pegar la carpeta o cualquiera de esos archivos; si pegas un archivo se usa su carpeta.",
                                     )),
                             )
                             .child(divider())
@@ -1458,7 +1460,7 @@ impl SoniqApp {
                                     .child("Actualizar dependencias"),
                             )
                             .child(hint(
-                                "Ejecuta yt-dlp -U y pip install -U spotifyscraper en el entorno Spotify. Corre en segundo plano, sin ventanas de consola; la salida va a Logs.",
+                                "Actualiza yt-dlp con `pip install --upgrade yt-dlp` usando el Python de su entorno, y spotifyscraper en el entorno Spotify. Corre en segundo plano, sin ventanas de consola; la salida va a Logs.",
                             )),
                     )
                     .child(button(

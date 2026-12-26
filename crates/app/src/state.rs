@@ -326,13 +326,48 @@ pub fn spawn_approve(db_path: PathBuf, playlist_id: i64, tx: Sender<BackgroundMe
     });
 }
 
+/// Archivos que definen un directorio de estado heredado.
+const LEGACY_FILES: [&str; 3] = ["config.json", "recientes.json", "metadata_cache.json"];
+
+/// Convierte una ruta escrita o pegada en el directorio de estado heredado.
+///
+/// Acepta la carpeta (`playlist-manager`) o cualquiera de sus archivos: al
+/// pegar una ruta desde el explorador es habitual terminar en
+/// `...\playlist-manager\config.json`, así que en ese caso se usa su carpeta.
+pub fn import_dir_from_path(raw: &Path) -> Result<PathBuf, String> {
+    if raw.is_dir() {
+        return Ok(raw.to_path_buf());
+    }
+    if raw.is_file() {
+        if let Some(parent) = raw.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+            return Ok(parent.to_path_buf());
+        }
+    }
+    Err(format!("la ruta de origen no existe: {}", raw.display()))
+}
+
+/// Resuelve el texto del campo `Importar` (vacío = directorio actual).
+pub fn resolve_import_dir(input: &str) -> Result<PathBuf, String> {
+    // "Copiar como ruta" del explorador agrega comillas alrededor de la ruta.
+    let trimmed = input.trim().trim_matches('"').trim();
+    if trimmed.is_empty() {
+        return std::env::current_dir()
+            .map_err(|error| format!("no se pudo obtener el directorio actual: {error}"));
+    }
+    import_dir_from_path(Path::new(trimmed))
+}
+
 /// Importa el estado heredado desde `directory` en un hilo de fondo.
 pub fn spawn_import(db_path: PathBuf, directory: PathBuf, tx: Sender<BackgroundMessage>) {
     thread::spawn(move || {
         let result = (|| -> Result<String, String> {
-            if !directory.is_dir() {
+            let directory = import_dir_from_path(&directory)?;
+            if !LEGACY_FILES
+                .iter()
+                .any(|name| directory.join(name).is_file())
+            {
                 return Err(format!(
-                    "el directorio de origen no existe: {}",
+                    "no se encontró estado heredado en {}: faltan config.json, recientes.json y metadata_cache.json",
                     directory.display()
                 ));
             }
@@ -420,6 +455,34 @@ pub fn resolve_yt_dlp(configured: &str) -> String {
     }
 }
 
+/// Deriva el `python.exe` hermano de `Scripts` a partir del `yt-dlp` configurado.
+///
+/// Si la ruta apunta a `<python>\Scripts\yt-dlp.exe`, devuelve
+/// `<python>\python.exe` cuando ese archivo existe. En cualquier otro caso
+/// (ruta no estándar o ejecutable ausente) cae a `python` del `PATH`.
+pub fn python_for_yt_dlp(yt_dlp: &str) -> String {
+    let path = Path::new(yt_dlp.trim());
+    if let Some(dir) = path.parent() {
+        let is_scripts = dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case("Scripts"));
+        if is_scripts {
+            if let Some(root) = dir.parent() {
+                let candidate = if cfg!(windows) {
+                    root.join("python.exe")
+                } else {
+                    root.join("bin").join("python")
+                };
+                if candidate.is_file() {
+                    return candidate.to_string_lossy().into_owned();
+                }
+            }
+        }
+    }
+    "python".to_string()
+}
+
 /// Intérprete Python dentro de un entorno virtual `uv`/`venv`.
 pub fn python_in_venv(venv: &Path) -> PathBuf {
     if cfg!(windows) {
@@ -442,11 +505,19 @@ pub fn spawn_update_deps(
         send_log(&tx, LogLevel::Info, "update-deps: iniciando actualización…");
 
         // --- yt-dlp ---------------------------------------------------------
+        // El `yt-dlp` instalado por pip no se actualiza con `-U`: se usa el
+        // Python que lo contiene (`<python>\Scripts\yt-dlp.exe` -> `<python>\python.exe`).
         let yt_dlp = resolve_yt_dlp(&yt_dlp_configured);
-        send_log(&tx, LogLevel::Info, format!("Ejecutando `{yt_dlp} -U`…"));
+        let python = python_for_yt_dlp(&yt_dlp);
+        let yt_dlp_command = format!("{python} -m pip install --upgrade yt-dlp");
+        send_log(
+            &tx,
+            LogLevel::Info,
+            format!("Ejecutando `{yt_dlp_command}`…"),
+        );
         match soniq_downloader::process::run_silent(
-            &yt_dlp,
-            &["-U"],
+            &python,
+            &["-m", "pip", "install", "--upgrade", "yt-dlp"],
             Some(Duration::from_secs(180)),
         ) {
             Ok(output) if output.success => {
@@ -473,7 +544,7 @@ pub fn spawn_update_deps(
                 send_log(
                     &tx,
                     LogLevel::Error,
-                    format!("No se pudo ejecutar yt-dlp (`{yt_dlp}`): {error}"),
+                    format!("No se pudo ejecutar `{yt_dlp_command}`: {error}"),
                 );
                 had_error = true;
             }
@@ -607,6 +678,92 @@ mod tests {
             "C:/tools/yt-dlp.exe"
         );
         assert!(!resolve_yt_dlp("").is_empty());
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "soniq-{tag}-{}-{}",
+            std::process::id(),
+            soniq_core::now_unix_ms()
+        ))
+    }
+
+    #[test]
+    fn import_dir_accepts_directory() {
+        let root = temp_dir("import-dir");
+        std::fs::create_dir_all(&root).unwrap();
+
+        assert_eq!(resolve_import_dir(root.to_str().unwrap()).unwrap(), root);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn import_dir_uses_parent_of_pasted_file() {
+        let root = temp_dir("import-file");
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("metadata_cache.json");
+        std::fs::write(&file, b"{}").unwrap();
+
+        let quoted = format!("\"{}\"", file.display());
+        assert_eq!(resolve_import_dir(&quoted).unwrap(), root);
+        assert_eq!(resolve_import_dir(file.to_str().unwrap()).unwrap(), root);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn import_dir_reports_missing_path() {
+        let missing = temp_dir("import-missing").join("playlist-manager");
+        let error = resolve_import_dir(missing.to_str().unwrap()).unwrap_err();
+        assert!(error.starts_with("la ruta de origen no existe:"), "{error}");
+    }
+
+    #[test]
+    fn python_for_yt_dlp_falls_back_to_path() {
+        assert_eq!(python_for_yt_dlp("yt-dlp"), "python");
+        assert_eq!(python_for_yt_dlp("C:/tools/yt-dlp.exe"), "python");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn python_for_yt_dlp_derives_sibling_of_scripts() {
+        let root = std::env::temp_dir().join(format!(
+            "soniq-ytdlp-{}-{}",
+            std::process::id(),
+            soniq_core::now_unix_ms()
+        ));
+        let scripts = root.join("Scripts");
+        std::fs::create_dir_all(&scripts).unwrap();
+        let python = root.join("python.exe");
+        std::fs::write(&python, b"").unwrap();
+        let yt_dlp = scripts.join("yt-dlp.exe");
+        std::fs::write(&yt_dlp, b"").unwrap();
+
+        assert_eq!(
+            python_for_yt_dlp(yt_dlp.to_str().unwrap()),
+            python.to_string_lossy().as_ref()
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn python_for_yt_dlp_missing_python_uses_path() {
+        let root = std::env::temp_dir().join(format!(
+            "soniq-ytdlp-missing-{}-{}",
+            std::process::id(),
+            soniq_core::now_unix_ms()
+        ));
+        let scripts = root.join("Scripts");
+        std::fs::create_dir_all(&scripts).unwrap();
+        let yt_dlp = scripts.join("yt-dlp.exe");
+        std::fs::write(&yt_dlp, b"").unwrap();
+
+        assert_eq!(python_for_yt_dlp(yt_dlp.to_str().unwrap()), "python");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
