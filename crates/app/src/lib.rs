@@ -27,14 +27,14 @@ use gpui::{
     InteractiveElement, IntoElement, ParentElement, Render, ScrollHandle, SharedString, Stateful,
     Styled, Window,
 };
-use soniq_core::TrackStatus;
+use soniq_core::{MatchCandidate, TrackStatus};
 use soniq_storage::{load_app_settings, save_app_settings, AppSettingsDto, Database, TrackRecord};
 
 use state::{
-    label_for_track_status, load_playlist_summaries, load_tracks, now_clock, spawn_approve,
-    spawn_fetch_sync, spawn_import, spawn_sync, spawn_update_deps, tone_for_log_level,
-    tone_for_track_status, BackgroundMessage, LogEntry, LogLevel, Operation, PlaylistSummary, Tone,
-    View,
+    label_for_track_status, load_playlist_summaries, load_tracks, now_clock, spawn_apply_candidate,
+    spawn_approve, spawn_fetch_sync, spawn_import, spawn_rescan_metadata, spawn_sync,
+    spawn_update_deps, tone_for_log_level, tone_for_track_status, BackgroundMessage, LogEntry,
+    LogLevel, Operation, PlaylistSummary, Tone, View,
 };
 
 /// Registra los atajos de teclado globales de la app.
@@ -107,6 +107,13 @@ pub struct SoniqApp {
     log_scroll: ScrollHandle,
     inspector_scroll: ScrollHandle,
     tracks_scroll: ScrollHandle,
+    /// Campos de edición manual de la pista seleccionada (Inspector).
+    inspector_edit_title: Entity<TextInput>,
+    inspector_edit_artist: Entity<TextInput>,
+    inspector_edit_album: Entity<TextInput>,
+    /// Candidatos del último re-escaneo (top-5) y a qué pista pertenecen.
+    inspector_candidates: Option<Vec<MatchCandidate>>,
+    inspector_candidate_video_id: Option<String>,
 }
 
 impl SoniqApp {
@@ -193,6 +200,9 @@ impl SoniqApp {
                 cx,
             )
         });
+        let inspector_edit_title = cx.new(|cx| TextInput::new("título", String::new(), cx));
+        let inspector_edit_artist = cx.new(|cx| TextInput::new("artista", String::new(), cx));
+        let inspector_edit_album = cx.new(|cx| TextInput::new("álbum", String::new(), cx));
         let import_dir_input = cx.new(|cx| {
             TextInput::new(
                 "directorio con config.json, recientes.json, metadata_cache.json y .m3u",
@@ -249,6 +259,11 @@ impl SoniqApp {
             log_scroll: ScrollHandle::new(),
             inspector_scroll: ScrollHandle::new(),
             tracks_scroll: ScrollHandle::new(),
+            inspector_edit_title,
+            inspector_edit_artist,
+            inspector_edit_album,
+            inspector_candidates: None,
+            inspector_candidate_video_id: None,
         };
         Self::spawn_message_pump(rx, cx);
         app
@@ -393,6 +408,7 @@ impl SoniqApp {
             self.remote_open = false;
             self.tracks.clear();
         }
+        self.clear_inspector_edit_fields(cx);
         match Database::open(&self.db_path) {
             Ok(db) => self.reload_tracks_in(&db),
             Err(error) => self.push_log(
@@ -407,6 +423,9 @@ impl SoniqApp {
 
     fn select_track(&mut self, video_id: String, cx: &mut Context<Self>) {
         self.selected_track_id = Some(video_id);
+        if let Some(track) = self.selected_track().cloned() {
+            self.set_inspector_edit_fields(&track, cx);
+        }
         cx.notify();
     }
 
@@ -445,6 +464,41 @@ impl SoniqApp {
                     }
                 }
                 self.log_scroll.scroll_to_bottom();
+                cx.notify();
+            }
+            BackgroundMessage::MetadataCandidates { video_id, result } => {
+                self.busy = None;
+                match result {
+                    Ok(candidates) => {
+                        self.inspector_candidates = Some(candidates);
+                        self.inspector_candidate_video_id = Some(video_id);
+                        self.push_log(
+                            LogLevel::Success,
+                            "Re-escaneo completado. Selecciona un candidato para aplicar."
+                                .to_string(),
+                        );
+                    }
+                    Err(error) => {
+                        self.inspector_candidates = None;
+                        self.inspector_candidate_video_id = None;
+                        self.push_log(LogLevel::Error, format!("Re-escaneo falló: {error}"));
+                    }
+                }
+                cx.notify();
+            }
+            BackgroundMessage::MetadataApplied { video_id, result } => {
+                self.busy = None;
+                self.inspector_candidates = None;
+                self.inspector_candidate_video_id = None;
+                match result {
+                    Ok(text) => {
+                        self.push_log(LogLevel::Success, text);
+                        self.reload_data();
+                    }
+                    Err(error) => {
+                        self.push_log(LogLevel::Error, format!("No se pudo aplicar: {error}"));
+                    }
+                }
                 cx.notify();
             }
         }
@@ -578,6 +632,161 @@ impl SoniqApp {
         self.push_log(LogLevel::Info, format!("Aprobando snapshot de '{title}'…"));
         spawn_approve(self.db_path.clone(), playlist_id, self.tx.clone());
         cx.notify();
+    }
+
+    fn start_rescan_metadata(&mut self, cx: &mut Context<Self>) {
+        if self.busy.is_some() {
+            return;
+        }
+        let Some(track) = self.selected_track().cloned() else {
+            self.push_log(LogLevel::Warning, "Selecciona una pista primero.");
+            cx.notify();
+            return;
+        };
+        let title = self
+            .inspector_edit_title
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let artist = self
+            .inspector_edit_artist
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if title.is_empty() && artist.is_empty() {
+            self.push_log(
+                LogLevel::Warning,
+                "Escribe al menos un título o artista para re-escanear.".to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        if title.is_empty() {
+            self.inspector_edit_title
+                .update(cx, |input, cx| input.set_value(track.title.clone(), cx));
+        }
+        if artist.is_empty() {
+            self.inspector_edit_artist
+                .update(cx, |input, cx| input.set_value(track.artist.clone(), cx));
+        }
+        let title = self.inspector_edit_title.read(cx).value();
+        let artist = self.inspector_edit_artist.read(cx).value();
+        let video_id = track.video_id.clone();
+        self.busy = Some(Operation::Sync); // reusa el busy para bloquear UI
+        self.push_log(
+            LogLevel::Info,
+            format!("Re-escanando metadatos de '{title}' / '{artist}'…"),
+        );
+        spawn_rescan_metadata(
+            self.db_path.clone(),
+            video_id,
+            title,
+            artist,
+            self.tx.clone(),
+        );
+        cx.notify();
+    }
+
+    fn start_apply_candidate(&mut self, cx: &mut Context<Self>, pick: MatchCandidate) {
+        if self.busy.is_some() {
+            return;
+        }
+        let Some(track) = self.selected_track() else {
+            self.push_log(LogLevel::Warning, "Selecciona una pista primero.");
+            cx.notify();
+            return;
+        };
+        let video_id = track.video_id.clone();
+        self.busy = Some(Operation::Sync);
+        self.push_log(
+            LogLevel::Info,
+            format!(
+                "Aplicando candidato '{} - {}' ({})…",
+                pick.artist, pick.title, pick.source
+            ),
+        );
+        spawn_apply_candidate(self.db_path.clone(), video_id, pick, self.tx.clone());
+        cx.notify();
+    }
+
+    fn save_manual_edit(&mut self, cx: &mut Context<Self>) {
+        let Some(track) = self.selected_track().cloned() else {
+            self.push_log(LogLevel::Warning, "Selecciona una pista primero.");
+            cx.notify();
+            return;
+        };
+        let title = self
+            .inspector_edit_title
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let artist = self
+            .inspector_edit_artist
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let album = self
+            .inspector_edit_album
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if title.is_empty() {
+            self.push_log(
+                LogLevel::Warning,
+                "El título no puede estar vacío.".to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        let db_path = self.db_path.clone();
+        let video_id = track.video_id.clone();
+        let result = (|| -> Result<String, String> {
+            let db = Database::open(&db_path)
+                .map_err(|error| format!("no se pudo abrir la base de datos: {error}"))?;
+            let track = db
+                .get_track(&video_id)
+                .map_err(|error| format!("no se pudo leer la pista: {error}"))?
+                .ok_or_else(|| format!("la pista {video_id} no existe"))?;
+            state::apply_manual_edit(&db, &track, title, artist, album)
+                .map(|_| format!("Edición manual guardada para '{video_id}'."))
+        })();
+        match result {
+            Ok(text) => {
+                self.push_log(LogLevel::Success, text);
+                self.reload_data();
+            }
+            Err(error) => {
+                self.push_log(LogLevel::Error, error);
+            }
+        }
+        cx.notify();
+    }
+
+    fn set_inspector_edit_fields(&mut self, track: &TrackRecord, cx: &mut Context<Self>) {
+        self.inspector_edit_title
+            .update(cx, |input, cx| input.set_value(track.title.clone(), cx));
+        self.inspector_edit_artist
+            .update(cx, |input, cx| input.set_value(track.artist.clone(), cx));
+        self.inspector_edit_album
+            .update(cx, |input, cx| input.set_value(track.album.clone(), cx));
+        self.inspector_candidates = None;
+        self.inspector_candidate_video_id = None;
+    }
+
+    fn clear_inspector_edit_fields(&mut self, cx: &mut Context<Self>) {
+        self.inspector_edit_title
+            .update(cx, |input, cx| input.set_value(String::new(), cx));
+        self.inspector_edit_artist
+            .update(cx, |input, cx| input.set_value(String::new(), cx));
+        self.inspector_edit_album
+            .update(cx, |input, cx| input.set_value(String::new(), cx));
+        self.inspector_candidates = None;
+        self.inspector_candidate_video_id = None;
     }
 
     fn start_import(&mut self, cx: &mut Context<Self>) {
@@ -1937,6 +2146,131 @@ impl SoniqApp {
                                     false,
                                 ))
                             })
+                            // ------------------------------------------------------------------
+                            // Edición manual de metadatos (Etapa 7)
+                            // ------------------------------------------------------------------
+                            .child(divider())
+                            .child(section_label("EDICIÓN MANUAL"))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(8.0))
+                                    .flex_shrink_0()
+                                    .child(
+                                        div()
+                                            .text_size(px(9.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme::text_disabled())
+                                            .child("TÍTULO"),
+                                    )
+                                    .child(self.inspector_edit_title.clone())
+                                    .child(
+                                        div()
+                                            .text_size(px(9.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme::text_disabled())
+                                            .child("ARTISTA"),
+                                    )
+                                    .child(self.inspector_edit_artist.clone())
+                                    .child(
+                                        div()
+                                            .text_size(px(9.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme::text_disabled())
+                                            .child("ÁLBUM"),
+                                    )
+                                    .child(self.inspector_edit_album.clone())
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .gap(px(6.0))
+                                    .flex_shrink_0()
+                                    .child(button(
+                                        "inspector-save-manual",
+                                        "Guardar edición manual",
+                                        None,
+                                        ButtonKind::Ghost,
+                                        self.busy.is_some(),
+                                        cx.listener(
+                                            |this: &mut Self, _: &ClickEvent, _window, cx| {
+                                                this.save_manual_edit(cx);
+                                            },
+                                        ),
+                                    ))
+                                    .when(track.status == TrackStatus::Pending, |el| {
+                                        el.child(button(
+                                            "inspector-rescan",
+                                            "Re-escaneo",
+                                            Some(icons::SYNC),
+                                            ButtonKind::Secondary,
+                                            self.busy.is_some(),
+                                            cx.listener(
+                                                |this: &mut Self, _: &ClickEvent, _window, cx| {
+                                                    this.start_rescan_metadata(cx);
+                                                },
+                                            ),
+                                        ))
+                                    })
+                            )
+                            // Candidatos del re-escaneo (top-5).
+                            .when(
+                                self.inspector_candidates.is_some()
+                                    && self
+                                        .inspector_candidate_video_id
+                                        .as_deref()
+                                        == Some(track.video_id.as_str()),
+                                |el| {
+                                    let candidates = self
+                                        .inspector_candidates
+                                        .as_ref()
+                                        .map(Vec::as_slice)
+                                        .unwrap_or(&[]);
+                                    if !candidates.is_empty() {
+                                        let candidate_buttons: Vec<AnyElement> = candidates
+                                            .iter()
+                                            .enumerate()
+                                            .map(|(idx, pick)| {
+                                                let provider = pick.source.as_str();
+                                                let score = pick.confidence_or_zero() * 100.0;
+                                                let label = format!(
+                                                    "{provider} · {score:.0}%  |  {} - {}",
+                                                    pick.artist, pick.title
+                                                );
+                                                let pick_for_click = pick.clone();
+                                                button(
+                                                    format!("inspector-apply-{idx}"),
+                                                    label,
+                                                    None,
+                                                    ButtonKind::Ghost,
+                                                    self.busy.is_some(),
+                                                    cx.listener(
+                                                        move |this: &mut Self, _: &ClickEvent, _window, cx| {
+                                                            this.start_apply_candidate(cx, pick_for_click.clone());
+                                                        },
+                                                    ),
+                                                )
+                                                .into_any_element()
+                                            })
+                                            .collect();
+                                        el.child(divider())
+                                            .child(section_label("CANDIDATOS (TOP-5)"))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(5.0))
+                                                    .flex_shrink_0()
+                                                    .children(candidate_buttons),
+                                            )
+                                    } else {
+                                        el
+                                    }
+                                },
+                            )
                             .child(inspector_field(
                                 "Proveedor de match",
                                 "No registrado",

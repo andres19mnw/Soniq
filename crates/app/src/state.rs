@@ -14,7 +14,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use soniq_core::{
     auto_write_pick, capture_file_times, now_unix_ms, score_and_sort, FileInfo, LyricsStatus,
-    TrackStatus,
+    MatchCandidate, Provider, TrackStatus,
 };
 use soniq_downloader::{TrackDownloadStatus, YtDlpOptions, YtDlpRunner};
 use soniq_m3u::{M3uEntry, WriteEntry, WriteOptions};
@@ -165,6 +165,16 @@ pub enum BackgroundMessage {
     Log(LogLevel, String),
     Finished {
         operation: Operation,
+        result: Result<String, String>,
+    },
+    /// Resultado de un re-escaneo de metadatos (top-5 candidatos).
+    MetadataCandidates {
+        video_id: String,
+        result: Result<Vec<MatchCandidate>, String>,
+    },
+    /// Resultado de aplicar un candidato o una edición manual.
+    MetadataApplied {
+        video_id: String,
         result: Result<String, String>,
     },
 }
@@ -1174,6 +1184,116 @@ pub fn spawn_update_deps(
     });
 }
 
+/// Aplica un candidato sobre una pista ya descargada: escribe tags, portada,
+/// letras, renombra a `Artista - Título.m4a` y actualiza el registro como
+/// `Downloaded`. Los `cover_bytes` y `lyrics` ya deben estar resueltos.
+fn apply_candidate_to_track(
+    db: &Database,
+    track: &TrackRecord,
+    pick: &MatchCandidate,
+    cover_bytes: Option<Vec<u8>>,
+    lyrics: Option<String>,
+    tx: &Sender<BackgroundMessage>,
+    updated_at: i64,
+) -> Result<(), String> {
+    let local_path = track
+        .local_path
+        .as_deref()
+        .ok_or_else(|| format!("la pista {} no tiene ruta local", track.video_id))?;
+    let output_dir = Path::new(local_path)
+        .parent()
+        .ok_or_else(|| format!("no se pudo obtener la carpeta de {}", local_path))?;
+
+    let new_name = format!(
+        "{} - {}.m4a",
+        sanitize_filename(&pick.artist),
+        sanitize_filename(&pick.title)
+    );
+    let new_path = output_dir.join(&new_name);
+
+    let has_lyrics = lyrics.is_some();
+    let tag_update = TagUpdate {
+        title: Some(pick.title.clone()),
+        artist: Some(pick.artist.clone()),
+        album: if pick.album.is_empty() {
+            None
+        } else {
+            Some(pick.album.clone())
+        },
+        track_number: pick.track_number,
+        cover: cover_bytes,
+        lyrics,
+        ..TagUpdate::default()
+    };
+    if let Err(error) = write_tags(
+        Path::new(local_path),
+        &tag_update,
+        WriteTagOptions::default(),
+    ) {
+        send_log(
+            tx,
+            LogLevel::Warning,
+            format!("no se pudieron escribir tags para {}: {error}", track.title),
+        );
+    }
+
+    if let Err(error) = fs::rename(local_path, &new_path) {
+        send_log(
+            tx,
+            LogLevel::Error,
+            format!("no se pudo renombrar {}: {error}", track.title),
+        );
+    }
+
+    let final_path = new_path.to_string_lossy().into_owned();
+    let times = capture_file_times(Path::new(&final_path))
+        .ok()
+        .map(|t| t.mtime_ns as i64);
+    let file_size = std::fs::metadata(&final_path)
+        .ok()
+        .map(|m| m.len() as i64)
+        .unwrap_or(0);
+
+    let track_record = TrackRecord {
+        video_id: track.video_id.clone(),
+        yt_url: track.yt_url.clone(),
+        title: pick.title.clone(),
+        artist: pick.artist.clone(),
+        album: if pick.album.is_empty() {
+            String::new()
+        } else {
+            pick.album.clone()
+        },
+        duration_ms: track.duration_ms,
+        local_path: Some(final_path.clone()),
+        file_size: Some(file_size),
+        file_mtime_ns: times,
+        status: TrackStatus::Downloaded,
+        metadata_score: Some(pick.confidence_or_zero()),
+        lyrics_status: if has_lyrics {
+            LyricsStatus::Plain
+        } else {
+            LyricsStatus::None
+        },
+        last_seen_yt_at: Some(updated_at),
+        last_error: None,
+        updated_at,
+    };
+    db.upsert_track(&track_record)
+        .map_err(|error| format!("no se pudo actualizar la pista: {error}"))?;
+
+    send_log(
+        tx,
+        LogLevel::Success,
+        format!(
+            "Etiquetado y renombrado: {} (score {:.0}%)",
+            new_name,
+            pick.confidence_or_zero() * 100.0
+        ),
+    );
+    Ok(())
+}
+
 /// Descarga y etiqueta las pistas `new_pending` (status `Pending` sin `local_path`)
 /// en orden remoto, escribiendo metadatos cuando superan el umbral de auto-escritura.
 fn process_new_pending_downloads(
@@ -1318,8 +1438,6 @@ fn process_new_pending_downloads(
         match auto_pick {
             Some(pick) => {
                 // Umbral superado (> 80): escribir tags, portada, letras y renombrar.
-                let confidence = pick.confidence_or_zero();
-
                 let cover_bytes = pick
                     .cover_url
                     .as_deref()
@@ -1337,95 +1455,15 @@ fn process_new_pending_downloads(
                         }
                     });
 
-                let new_name = format!(
-                    "{} - {}.m4a",
-                    sanitize_filename(&pick.artist),
-                    sanitize_filename(&pick.title)
-                );
-                let new_path = output_dir.join(&new_name);
-
-                let has_lyrics = lyrics.is_some();
-                let tag_update = TagUpdate {
-                    title: Some(pick.title.clone()),
-                    artist: Some(pick.artist.clone()),
-                    album: if pick.album.is_empty() {
-                        None
-                    } else {
-                        Some(pick.album.clone())
-                    },
-                    track_number: pick.track_number,
-                    cover: cover_bytes,
-                    lyrics,
-                    ..TagUpdate::default()
-                };
-                if let Err(error) = write_tags(
-                    Path::new(&local_path),
-                    &tag_update,
-                    WriteTagOptions::default(),
-                ) {
-                    send_log(
-                        tx,
-                        LogLevel::Warning,
-                        format!("no se pudieron escribir tags para {}: {error}", track.title),
-                    );
-                }
-
-                if let Err(error) = fs::rename(&local_path, &new_path) {
+                if let Err(error) =
+                    apply_candidate_to_track(db, &track, pick, cover_bytes, lyrics, tx, updated_at)
+                {
                     send_log(
                         tx,
                         LogLevel::Error,
-                        format!("no se pudo renombrar {}: {error}", track.title),
+                        format!("no se pudo aplicar el candidato a {}: {error}", track.title),
                     );
                 }
-
-                let final_path = new_path.to_string_lossy().into_owned();
-                let times = capture_file_times(Path::new(&final_path))
-                    .ok()
-                    .map(|t| t.mtime_ns as i64);
-                let file_size = std::fs::metadata(&final_path)
-                    .ok()
-                    .map(|m| m.len() as i64)
-                    .unwrap_or(0);
-
-                let track_record = TrackRecord {
-                    video_id: track.video_id.clone(),
-                    yt_url: Some(format!(
-                        "https://www.youtube.com/watch?v={}",
-                        track.video_id
-                    )),
-                    title: pick.title.clone(),
-                    artist: pick.artist.clone(),
-                    album: if pick.album.is_empty() {
-                        String::new()
-                    } else {
-                        pick.album.clone()
-                    },
-                    duration_ms: track.duration_ms,
-                    local_path: Some(final_path.clone()),
-                    file_size: Some(file_size),
-                    file_mtime_ns: times,
-                    status: TrackStatus::Downloaded,
-                    metadata_score: Some(confidence),
-                    lyrics_status: if has_lyrics {
-                        LyricsStatus::Plain
-                    } else {
-                        LyricsStatus::None
-                    },
-                    last_seen_yt_at: Some(updated_at),
-                    last_error: None,
-                    updated_at,
-                };
-                let _ = db.upsert_track(&track_record);
-
-                send_log(
-                    tx,
-                    LogLevel::Success,
-                    format!(
-                        "Etiquetado y renombrado: {} (score {:.0}%)",
-                        new_name,
-                        confidence * 100.0
-                    ),
-                );
             }
             None => {
                 // Bajo umbral: no escribir tags, conservar `Título [videoId].m4a`,
@@ -1504,6 +1542,142 @@ fn sanitize_filename(text: &str) -> String {
             _ => c,
         })
         .collect()
+}
+
+/// Re-escanea metadatos para una pista usando solo título y artista (sin
+/// duración ni álbum), puntuando y ordenando los candidatos. Devuelve hasta 5.
+pub fn rescan_metadata(
+    db: &Database,
+    title: &str,
+    artist: &str,
+    tx: &Sender<BackgroundMessage>,
+) -> Result<Vec<MatchCandidate>, String> {
+    let rt =
+        Runtime::new().map_err(|error| format!("no se pudo iniciar el runtime async: {error}"))?;
+
+    let http = HttpClient::with_timeout(Duration::from_secs(10));
+    let mut registry = ProviderRegistry::with_all_providers(http);
+    let spotify_venv = get_setting(db, KEY_SPOTIFY_VENV)
+        .map_err(|error| format!("no se pudo leer la configuración de Spotify: {error}"))?
+        .unwrap_or_default();
+    if !spotify_venv.is_empty() {
+        let python = python_in_venv(Path::new(&spotify_venv));
+        if python.is_file() {
+            registry = registry.with_spotify(python.to_string_lossy().into_owned(), "");
+        }
+    }
+
+    let mut candidates = rt.block_on(registry.search_all(artist, title));
+    let file_info = FileInfo::new(title, artist, "", 0);
+    score_and_sort(&file_info, &mut candidates);
+
+    Ok(candidates.into_iter().take(5).collect())
+}
+
+/// Guarda una edición manual de título/artista/álbum sin tocar el archivo de
+/// audio. La pista se mantiene en `Pending` (needs_review).
+pub fn apply_manual_edit(
+    db: &Database,
+    track: &TrackRecord,
+    title: String,
+    artist: String,
+    album: String,
+) -> Result<(), String> {
+    let mut record = track.clone();
+    record.title = title;
+    record.artist = artist;
+    record.album = album;
+    record.updated_at = now_unix_ms();
+    db.upsert_track(&record)
+        .map_err(|error| format!("no se pudo guardar la edición manual: {error}"))
+}
+
+/// Aplica un candidato elegido en la revisión manual: descarga portada, obtiene
+/// letras, escribe tags, renombra a `Artista - Título.m4a` y marca `Downloaded`.
+pub fn apply_manual_candidate(
+    db: &Database,
+    track: &TrackRecord,
+    pick: &MatchCandidate,
+    tx: &Sender<BackgroundMessage>,
+) -> Result<(), String> {
+    let local_path = track
+        .local_path
+        .as_deref()
+        .ok_or_else(|| format!("la pista {} no tiene ruta local", track.video_id))?;
+    let output_dir = Path::new(local_path)
+        .parent()
+        .ok_or_else(|| format!("no se pudo obtener la carpeta de {}", local_path))?;
+
+    let blocking_client = reqwest::blocking::Client::new();
+    let cover_bytes = pick
+        .cover_url
+        .as_deref()
+        .filter(|url| !url.is_empty())
+        .and_then(|url| download_cover_bytes(&blocking_client, url).ok());
+
+    let rt =
+        Runtime::new().map_err(|error| format!("no se pudo iniciar el runtime async: {error}"))?;
+    let http_bl = HttpClient::with_timeout(Duration::from_secs(10));
+    let mut betterlyrics = BetterLyricsClient::new(RateLimitedClient::new(
+        "betterlyrics",
+        http_bl,
+        Duration::from_secs(1),
+    ));
+    let lyrics = rt
+        .block_on(betterlyrics.search(&pick.title, &pick.artist))
+        .ok()
+        .and_then(|lr| {
+            if lr.status != LyricsStatus::Missing && !lr.lyrics.is_empty() {
+                Some(lr.lyrics)
+            } else {
+                None
+            }
+        });
+
+    let updated_at = now_unix_ms();
+    apply_candidate_to_track(db, track, pick, cover_bytes, lyrics, tx, updated_at)
+}
+
+/// Lanza un re-escaneo de metadatos en un hilo de fondo.
+pub fn spawn_rescan_metadata(
+    db_path: PathBuf,
+    video_id: String,
+    title: String,
+    artist: String,
+    tx: Sender<BackgroundMessage>,
+) {
+    thread::spawn(move || {
+        let result = (|| -> Result<Vec<MatchCandidate>, String> {
+            let db = open_db(&db_path)?;
+            let _track = db
+                .get_track(&video_id)
+                .map_err(|error| format!("no se pudo leer la pista: {error}"))?
+                .ok_or_else(|| format!("la pista {video_id} no existe"))?;
+            rescan_metadata(&db, &title, &artist, &tx)
+        })();
+        let _ = tx.send(BackgroundMessage::MetadataCandidates { video_id, result });
+    });
+}
+
+/// Lanza la aplicación de un candidato elegido en un hilo de fondo.
+pub fn spawn_apply_candidate(
+    db_path: PathBuf,
+    video_id: String,
+    pick: MatchCandidate,
+    tx: Sender<BackgroundMessage>,
+) {
+    thread::spawn(move || {
+        let result = (|| -> Result<String, String> {
+            let db = open_db(&db_path)?;
+            let track = db
+                .get_track(&video_id)
+                .map_err(|error| format!("no se pudo leer la pista: {error}"))?
+                .ok_or_else(|| format!("la pista {video_id} no existe"))?;
+            apply_manual_candidate(&db, &track, &pick, &tx)
+                .map(|_| format!("Metadatos aplicados a '{video_id}'."))
+        })();
+        let _ = tx.send(BackgroundMessage::MetadataApplied { video_id, result });
+    });
 }
 
 /// Entrada JSON de referencia para el cuadro de pistas remotas.
@@ -1845,5 +2019,64 @@ mod tests {
         // No hay DB real aquí; se valida la constante y el clamp.
         assert_eq!(crate::state::DEFAULT_MATCH_THRESHOLD, 80);
         assert_eq!(crate::state::KEY_MATCH_THRESHOLD, "app.match_threshold");
+    }
+
+    // ------------------------------------------------------------------
+    // Etapa 7: revisión manual de metadatos
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn apply_manual_edit_updates_fields_without_changing_status() {
+        let db = Database::open_in_memory().unwrap();
+        let track = TrackRecord::pending("vid1", "Título original");
+        db.upsert_track(&track).unwrap();
+
+        let result = apply_manual_edit(
+            &db,
+            &track,
+            "Nuevo Título".into(),
+            "Nuevo Artista".into(),
+            "Nuevo Álbum".into(),
+        );
+        assert!(result.is_ok());
+
+        let updated = db.get_track("vid1").unwrap().unwrap();
+        assert_eq!(updated.title, "Nuevo Título");
+        assert_eq!(updated.artist, "Nuevo Artista");
+        assert_eq!(updated.album, "Nuevo Álbum");
+        // Sigue en Pending (needs_review): no se escribe ni se renombra nada.
+        assert_eq!(updated.status, TrackStatus::Pending);
+    }
+
+    #[test]
+    fn rescan_top5_limits_candidates_and_keeps_order() {
+        use soniq_core::{score_and_sort, FileInfo, MatchCandidate, Provider};
+
+        let file = FileInfo::new("Song", "Artist", "", 0);
+        let mut candidates: Vec<MatchCandidate> = (0..10)
+            .map(|i| MatchCandidate {
+                source: Provider::Apple,
+                title: format!("Song {i}"),
+                artist: "Artist".into(),
+                album: "".into(),
+                cover_url: Some(format!("https://example.test/{i}.jpg")),
+                confidence: Some(0.95 - (i as f64) * 0.05),
+                ..MatchCandidate::default()
+            })
+            .collect();
+
+        score_and_sort(&file, &mut candidates);
+        let top5: Vec<_> = candidates.into_iter().take(5).collect();
+
+        assert_eq!(top5.len(), 5);
+        // Orden descendente de confianza.
+        for pair in top5.windows(2) {
+            assert!(
+                pair[0].confidence_or_zero() >= pair[1].confidence_or_zero(),
+                "candidatos no ordenados"
+            );
+        }
+        // El mejor es el primero (score 0.95).
+        assert_eq!(top5[0].title, "Song 0");
     }
 }
