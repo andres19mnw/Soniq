@@ -12,6 +12,7 @@
 //!   de usuario.
 
 mod cache;
+mod downloads;
 mod importer;
 mod models;
 mod paths;
@@ -25,25 +26,33 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::Connection;
 
+pub use downloads::MAX_DOWNLOAD_HISTORY;
 pub use importer::{import_legacy_state, ImportReport};
 pub use models::{
-    AppSettingsDto, MetadataCacheEntry, PlaylistRecord, RecentPlaylist, Snapshot, SnapshotEntry,
-    SnapshotRecord, SyncRunRecord, TrackRecord,
+    AppHistoryEntry, AppSettingsDto, DownloadHistoryEntry, DownloadHistoryStatus,
+    MetadataCacheEntry, PlaylistRecord, RecentPlaylist, Snapshot, SnapshotEntry, SnapshotRecord,
+    SyncRunRecord, TrackRecord,
 };
 pub use paths::{normalize_path_display, normalize_path_key, title_from_path};
 pub use settings::{
-    get_setting, load_app_settings, save_app_settings, set_setting, KEY_COOKIES_TXT, KEY_FFMPEG,
-    KEY_SPOTIFY_VENV, KEY_YT_DLP,
+    get_setting, load_app_settings, load_download_settings, load_metadata_settings,
+    load_playlist_settings, save_app_settings, save_download_settings, save_metadata_settings,
+    save_playlist_settings, set_setting, DownloadSettings, MetadataSettings, PlaylistSettings,
+    DEFAULT_MATCH_THRESHOLD, KEY_COOKIES_TXT, KEY_DOWNLOAD_SETTINGS, KEY_FFMPEG,
+    KEY_MATCH_THRESHOLD, KEY_METADATA_SETTINGS, KEY_PLAYLIST_SETTINGS, KEY_SPOTIFY_VENV,
+    KEY_YT_DLP,
 };
 
-/// Versión del esquema aplicada por `migrations/001_init.sql` y `002_app_settings.sql`.
-pub const SCHEMA_VERSION: i64 = 2;
+/// Versión del esquema aplicada por las migraciones iniciales.
+pub const SCHEMA_VERSION: i64 = 3;
 
 /// SQL de las migraciones iniciales, embebido en el binario.
 pub const INIT_SQL: &str = concat!(
     include_str!("../migrations/001_init.sql"),
     "\n",
     include_str!("../migrations/002_app_settings.sql"),
+    "\n",
+    include_str!("../migrations/003_downloads.sql"),
 );
 
 /// Error del crate `soniq-storage`.
@@ -163,11 +172,7 @@ impl Database {
 
 /// Convierte un error de conversión de estado en un error SQLite legible.
 pub(crate) fn invalid_value(column: &str, value: &str) -> rusqlite::Error {
-    rusqlite::Error::InvalidColumnType(
-        0,
-        format!("{column}={value}"),
-        rusqlite::types::Type::Text,
-    )
+    rusqlite::Error::InvalidColumnType(0, format!("{column}={value}"), rusqlite::types::Type::Text)
 }
 
 #[cfg(test)]
@@ -188,6 +193,8 @@ mod tests {
             "recent_playlists",
             "sync_runs",
             "app_settings",
+            "download_history",
+            "app_history",
         ] {
             assert!(database.has_table(table).unwrap(), "falta la tabla {table}");
         }

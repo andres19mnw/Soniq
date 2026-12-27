@@ -9,6 +9,7 @@
 
 pub mod error;
 pub mod ffmpeg;
+pub mod jobs;
 pub mod process;
 pub mod progress;
 pub mod queue;
@@ -16,7 +17,14 @@ pub mod yt_dlp;
 
 pub use error::{DownloadError, DownloadResult, ErrorClass, TrackDownloadStatus};
 pub use ffmpeg::FfmpegRunner;
-pub use process::{run_silent, run_silent_lines, run_streaming_silent, ProcessOutput};
+pub use jobs::{
+    DownloadJobKind, DownloadJobManager, DownloadJobOptions, DownloadJobOutcome,
+    DownloadJobSnapshot, JobContext, JobSpec, JobState, JobTrackInfo,
+};
+pub use process::{
+    run_silent, run_silent_lines, run_streaming_silent, run_streaming_silent_controlled,
+    ProcessOutput,
+};
 pub use progress::{DownloadProgress, ProgressStatus};
 pub use queue::{DownloadQueue, QueueEntry};
 pub use yt_dlp::{

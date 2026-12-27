@@ -48,6 +48,22 @@ pub fn run_streaming_silent<F>(
     args: &[&str],
     timeout: Option<Duration>,
     cancelled: Option<&AtomicBool>,
+    on_stdout_line: F,
+) -> Result<ProcessOutput, DownloadError>
+where
+    F: FnMut(&str),
+{
+    run_streaming_silent_controlled(program, args, timeout, cancelled, None, on_stdout_line)
+}
+
+/// Variante de [`run_streaming_silent`] que además puede pausar/reanudar el
+/// proceso hijo (suspensión/reanudación del proceso en Windows).
+pub fn run_streaming_silent_controlled<F>(
+    program: &str,
+    args: &[&str],
+    timeout: Option<Duration>,
+    cancelled: Option<&AtomicBool>,
+    paused: Option<&AtomicBool>,
     mut on_stdout_line: F,
 ) -> Result<ProcessOutput, DownloadError>
 where
@@ -105,6 +121,7 @@ where
     let mut last_status = None;
     let mut cancelled_hit = false;
     let mut timed_out = false;
+    let mut suspended = false;
 
     loop {
         while let Ok(line) = line_rx.try_recv() {
@@ -122,6 +139,22 @@ where
             cancelled_hit = true;
             kill_child_tree(&mut child);
             break;
+        }
+
+        let is_paused = paused
+            .map(|flag| flag.load(Ordering::Relaxed))
+            .unwrap_or(false);
+        if is_paused {
+            if !suspended {
+                suspend_process(child.id());
+                suspended = true;
+            }
+            thread::sleep(Duration::from_millis(50));
+            continue;
+        }
+        if suspended {
+            resume_process(child.id());
+            suspended = false;
         }
 
         if let Some(deadline) = deadline {
@@ -148,6 +181,10 @@ where
                 });
             }
         }
+    }
+
+    if suspended {
+        resume_process(child.id());
     }
 
     let _ = stdout_handle.join();
@@ -195,6 +232,48 @@ pub fn run_silent_lines(
         .map(|l| l.to_string())
         .filter(|l| !l.is_empty())
         .collect())
+}
+
+/// Suspende el proceso hijo (solo Windows; en otros sistemas es no-op).
+fn suspend_process(pid: u32) {
+    #[cfg(windows)]
+    unsafe {
+        let handle = OpenProcess(0x0800, 0, pid); // PROCESS_SUSPEND_RESUME
+        if !handle.is_null() {
+            NtSuspendProcess(handle);
+            CloseHandle(handle);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = pid;
+}
+
+/// Reanuda el proceso hijo (solo Windows; en otros sistemas es no-op).
+fn resume_process(pid: u32) {
+    #[cfg(windows)]
+    unsafe {
+        let handle = OpenProcess(0x0800, 0, pid);
+        if !handle.is_null() {
+            NtResumeProcess(handle);
+            CloseHandle(handle);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = pid;
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut std::ffi::c_void;
+    fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+}
+
+#[cfg(windows)]
+#[link(name = "ntdll")]
+extern "system" {
+    fn NtSuspendProcess(process_handle: *mut std::ffi::c_void) -> i32;
+    fn NtResumeProcess(process_handle: *mut std::ffi::c_void) -> i32;
 }
 
 /// Mata el proceso hijo y sus descendientes (p. ej. `ffmpeg` de yt-dlp).
@@ -324,6 +403,35 @@ mod tests {
         assert!(output.cancelled);
         assert!(!output.success);
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn streaming_silent_pauses_and_resumes_process() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let flag = Arc::new(AtomicBool::new(false));
+        let toggle_flag = Arc::clone(&flag);
+        let toggler = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(150));
+            toggle_flag.store(true, Ordering::Relaxed);
+            thread::sleep(Duration::from_millis(500));
+            toggle_flag.store(false, Ordering::Relaxed);
+        });
+        let started = Instant::now();
+        let output = run_streaming_silent_controlled(
+            "cmd",
+            &["/c", "ping", "-n", "2", "127.0.0.1"],
+            Some(Duration::from_secs(10)),
+            None,
+            Some(&flag),
+            |_| {},
+        )
+        .unwrap();
+        toggler.join().unwrap();
+        assert!(output.success);
+        assert!(started.elapsed() >= Duration::from_millis(450));
     }
 
     #[test]

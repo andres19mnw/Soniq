@@ -19,7 +19,9 @@ use soniq_core::{
     score_and_sort, FileInfo, LyricsStatus, MatchCandidate, Provider, TrackStatus,
     AUTO_WRITE_THRESHOLD_PCT,
 };
-use soniq_downloader::{DownloadResult, TrackDownloadStatus, YtDlpOptions, YtDlpRunner};
+use soniq_downloader::{
+    DownloadJobSnapshot, DownloadResult, TrackDownloadStatus, YtDlpOptions, YtDlpRunner,
+};
 use soniq_m3u::{path_key, M3uEntry, WriteEntry, WriteOptions};
 use soniq_providers::http_client::{HttpClient, RateLimitedClient};
 use soniq_providers::{BetterLyricsClient, ProviderRegistry};
@@ -183,6 +185,8 @@ pub enum BackgroundMessage {
         video_id: String,
         result: Result<String, String>,
     },
+    /// Actualización de progreso/estado de un job de descarga.
+    DownloadJob(DownloadJobSnapshot),
 }
 
 pub fn tone_for_track_status(status: TrackStatus) -> Tone {

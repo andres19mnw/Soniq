@@ -14,7 +14,7 @@ use serde::de::DeserializeOwned;
 use serde::Deserialize;
 
 use crate::error::{DownloadError, DownloadResult, ErrorClass, TrackDownloadStatus};
-use crate::process::{run_silent, run_streaming_silent, ProcessOutput};
+use crate::process::{run_silent, run_streaming_silent_controlled, ProcessOutput};
 use crate::progress::{parse_yt_dlp_progress, DownloadProgress};
 
 /// Configuración de descarga de `yt-dlp`.
@@ -462,7 +462,7 @@ impl YtDlpRunner {
         progress_callback: Option<&mut dyn FnMut(DownloadProgress)>,
     ) -> DownloadResult {
         let url = format!("https://www.youtube.com/watch?v={video_id}");
-        self.download_target(&url, video_id, title, progress_callback, None)
+        self.download_target(&url, video_id, title, progress_callback, None, None)
     }
 
     /// Descarga una URL o `video_id` con control opcional de cancelación.
@@ -474,13 +474,33 @@ impl YtDlpRunner {
         progress_callback: Option<&mut dyn FnMut(DownloadProgress)>,
         cancelled: Option<&AtomicBool>,
     ) -> DownloadResult {
+        self.download_url_controlled(url, video_id, title, progress_callback, cancelled, None)
+    }
+
+    /// Descarga una URL permitiendo pausar/reanudar el proceso hijo.
+    pub fn download_url_controlled(
+        &self,
+        url: &str,
+        video_id: Option<&str>,
+        title: &str,
+        progress_callback: Option<&mut dyn FnMut(DownloadProgress)>,
+        cancelled: Option<&AtomicBool>,
+        paused: Option<&AtomicBool>,
+    ) -> DownloadResult {
         let resolved_id = video_id
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(str::to_string)
             .or_else(|| extract_video_id(url))
             .unwrap_or_else(|| "unknown".to_string());
-        self.download_target(url, &resolved_id, title, progress_callback, cancelled)
+        self.download_target(
+            url,
+            &resolved_id,
+            title,
+            progress_callback,
+            cancelled,
+            paused,
+        )
     }
 
     fn download_target(
@@ -490,6 +510,7 @@ impl YtDlpRunner {
         title: &str,
         progress_callback: Option<&mut dyn FnMut(DownloadProgress)>,
         cancelled: Option<&AtomicBool>,
+        paused: Option<&AtomicBool>,
     ) -> DownloadResult {
         let mut result = DownloadResult {
             video_id: video_id.to_string(),
@@ -536,14 +557,20 @@ impl YtDlpRunner {
             }
 
             let before = self.snapshot_files();
-            let output =
-                run_streaming_silent(&executable, &args_refs, timeout, cancelled, |line| {
+            let output = run_streaming_silent_controlled(
+                &executable,
+                &args_refs,
+                timeout,
+                cancelled,
+                paused,
+                |line| {
                     if let Some(progress) = parse_yt_dlp_progress(line) {
                         if let Some(callback) = progress_callback.as_mut() {
                             (**callback)(progress);
                         }
                     }
-                });
+                },
+            );
 
             match output {
                 Ok(output) => {

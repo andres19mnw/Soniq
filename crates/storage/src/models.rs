@@ -129,6 +129,86 @@ pub struct SyncRunRecord {
     pub summary_json: Option<String>,
 }
 
+/// Estado de una entrada del historial de descargas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownloadHistoryStatus {
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl DownloadHistoryStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+impl std::str::FromStr for DownloadHistoryStatus {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "completed" => Ok(Self::Completed),
+            "failed" => Ok(Self::Failed),
+            "cancelled" => Ok(Self::Cancelled),
+            other => Err(format!("estado de descarga desconocido: {other}")),
+        }
+    }
+}
+
+/// Fila del historial persistente de descargas (`download_history`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DownloadHistoryEntry {
+    pub id: i64,
+    pub url: String,
+    pub video_id: Option<String>,
+    pub title: String,
+    pub artist: Option<String>,
+    pub thumbnail_url: Option<String>,
+    pub duration_ms: Option<i64>,
+    pub output_dir: String,
+    pub filepath: Option<String>,
+    pub status: DownloadHistoryStatus,
+    pub error: Option<String>,
+    pub options_json: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+impl DownloadHistoryEntry {
+    /// Crea una entrada vacía (id 0) lista para insertar.
+    pub fn new(title: impl Into<String>) -> Self {
+        Self {
+            id: 0,
+            url: String::new(),
+            video_id: None,
+            title: title.into(),
+            artist: None,
+            thumbnail_url: None,
+            duration_ms: None,
+            output_dir: String::new(),
+            filepath: None,
+            status: DownloadHistoryStatus::Completed,
+            error: None,
+            options_json: "{}".to_string(),
+            created_at: 0,
+            updated_at: 0,
+        }
+    }
+}
+
+/// Entrada genérica del historial de navegación (`app_history`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppHistoryEntry {
+    pub namespace: String,
+    pub value: String,
+    pub used_at: i64,
+}
+
 /// Configuración de la app de escritorio (rutas de herramientas, etc.).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct AppSettingsDto {

@@ -10,6 +10,7 @@
 //! - inspector derecho colapsable con metadatos reales de playlist y pista;
 //! - barra de estado inferior de 26 px con la ruta de `soniq.db` y el estado.
 
+pub mod downloads;
 mod icons;
 mod input;
 mod state;
@@ -18,6 +19,7 @@ mod theme;
 pub use icons::Assets;
 pub use input::TextInput;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -30,7 +32,11 @@ use gpui::{
     ScrollHandle, SharedString, Stateful, Styled, Window,
 };
 use soniq_core::{MatchCandidate, TrackStatus};
-use soniq_storage::{load_app_settings, save_app_settings, AppSettingsDto, Database, TrackRecord};
+use soniq_downloader::{DownloadJobManager, DownloadJobSnapshot};
+use soniq_storage::{
+    load_app_settings, save_app_settings, AppSettingsDto, Database, DownloadHistoryEntry,
+    TrackRecord,
+};
 
 use state::{
     label_for_track_status, load_playlist_summaries, load_tracks, now_clock, spawn_apply_candidate,
@@ -139,6 +145,13 @@ pub struct SoniqApp {
     pending_modal_scroll: ScrollHandle,
     /// Señal de cancelación para la descarga en curso (una sola corrida a la vez).
     download_cancelled: Option<Arc<AtomicBool>>,
+    /// Gestor compartido de jobs de descarga (Buscar/Playlist/Descargas).
+    #[allow(dead_code)]
+    download_manager: Arc<DownloadJobManager>,
+    /// Últimas instantáneas de jobs de descarga recibidas del gestor.
+    download_jobs_snapshots: HashMap<String, DownloadJobSnapshot>,
+    /// Historial persistente de descargas (más reciente primero).
+    download_history: Vec<DownloadHistoryEntry>,
 }
 
 impl SoniqApp {
@@ -283,6 +296,14 @@ impl SoniqApp {
 
         let (tx, rx) = mpsc::channel::<BackgroundMessage>();
 
+        let job_tx = tx.clone();
+        let download_manager = Arc::new(DownloadJobManager::new(move |snapshot| {
+            let _ = job_tx.send(BackgroundMessage::DownloadJob(snapshot));
+        }));
+        let download_history = downloads::load_history(&db_path)
+            .map_err(|error| startup_log(LogLevel::Warning, error))
+            .unwrap_or_default();
+
         // Escape cierra el diálogo de metadatos pendientes. Se registra como
         // listener global de la app para que funcione aunque no haya foco.
         let weak_self = cx.weak_entity();
@@ -344,6 +365,9 @@ impl SoniqApp {
             pending_modal_error: None,
             pending_modal_scroll: ScrollHandle::new(),
             download_cancelled: None,
+            download_manager,
+            download_jobs_snapshots: HashMap::new(),
+            download_history,
         };
         Self::spawn_message_pump(rx, cx);
         app
@@ -824,6 +848,19 @@ impl SoniqApp {
                             self.pending_modal_error = Some(format!("No se pudo guardar: {error}"));
                         }
                         self.push_log(LogLevel::Error, format!("No se pudo aplicar: {error}"));
+                    }
+                }
+                cx.notify();
+            }
+            BackgroundMessage::DownloadJob(snapshot) => {
+                let terminal = snapshot.state.is_terminal();
+                let job_id = snapshot.id.clone();
+                self.download_jobs_snapshots
+                    .insert(job_id.clone(), snapshot);
+                if terminal {
+                    match downloads::load_history(&self.db_path) {
+                        Ok(history) => self.download_history = history,
+                        Err(error) => self.push_log(LogLevel::Warning, error),
                     }
                 }
                 cx.notify();
