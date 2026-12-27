@@ -7,22 +7,24 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
+use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use serde::Deserialize;
 use soniq_core::{
     auto_write_pick, capture_file_times, now_unix_ms, score_and_sort, FileInfo, LyricsStatus,
     MatchCandidate, Provider, TrackStatus,
 };
-use soniq_downloader::{TrackDownloadStatus, YtDlpOptions, YtDlpRunner};
+use soniq_downloader::{DownloadResult, TrackDownloadStatus, YtDlpOptions, YtDlpRunner};
 use soniq_m3u::{M3uEntry, WriteEntry, WriteOptions};
 use soniq_providers::http_client::{HttpClient, RateLimitedClient};
 use soniq_providers::{BetterLyricsClient, ProviderRegistry};
 use soniq_storage::{
     get_setting, set_setting, Database, PlaylistRecord, SnapshotEntry, TrackRecord,
-    KEY_SPOTIFY_VENV,
+    KEY_SPOTIFY_VENV, KEY_YT_DLP,
 };
 use soniq_sync::{RemoteTrack, SyncEngine};
 use soniq_tags::{write_tags, TagUpdate, WriteTagOptions};
@@ -65,6 +67,7 @@ pub enum Operation {
     Approve,
     Import,
     UpdateDeps,
+    Download,
 }
 
 impl Operation {
@@ -75,6 +78,7 @@ impl Operation {
             Operation::Approve => "Aprobando snapshot...",
             Operation::Import => "Importando...",
             Operation::UpdateDeps => "Actualizando dependencias...",
+            Operation::Download => "Descargando...",
         }
     }
 
@@ -85,6 +89,7 @@ impl Operation {
             Operation::Approve => "aprobar snapshot",
             Operation::Import => "importar",
             Operation::UpdateDeps => "update-deps",
+            Operation::Download => "descarga",
         }
     }
 }
@@ -555,6 +560,7 @@ pub fn spawn_fetch_sync(
     youtube_url: String,
     yt_dlp: String,
     cookies: Option<String>,
+    cancelled: Arc<AtomicBool>,
     dry_run: bool,
     tx: Sender<BackgroundMessage>,
 ) {
@@ -570,6 +576,7 @@ pub fn spawn_fetch_sync(
             &youtube_url,
             &yt_dlp,
             cookies.as_deref(),
+            &cancelled,
             dry_run,
             &tx,
         );
@@ -583,6 +590,7 @@ fn run_fetch_sync(
     youtube_url: &str,
     yt_dlp: &str,
     cookies: Option<&str>,
+    cancelled: &AtomicBool,
     dry_run: bool,
     tx: &Sender<BackgroundMessage>,
 ) -> Result<String, String> {
@@ -651,7 +659,7 @@ fn run_fetch_sync(
     let downloaded_count = if dry_run {
         0
     } else {
-        process_new_pending_downloads(&db, &playlist, &remote, yt_dlp, tx)?
+        process_new_pending_downloads(&db, &playlist, &remote, yt_dlp, cancelled, tx)?
     };
 
     let appended = if dry_run {
@@ -1294,13 +1302,117 @@ fn apply_candidate_to_track(
     Ok(())
 }
 
+/// Devuelve un valor de jitter pseudoaleatorio (0..500 ms) basado en el
+/// reloj del sistema, sin depender de la crate `rand`.
+fn jitter_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64 % 500)
+        .unwrap_or(0)
+}
+
+/// Determina si un mensaje de error de descarga es transitorio (reintentar)
+/// en lugar de permanente (no sirve de nada reintentar).
+///
+/// Sigue la misma convención que `ErrorClass::Unknown`: un error no
+/// reconocido se trata como retryable hasta agotar los intentos.
+fn is_retryable_download_error(error: &str) -> bool {
+    let msg = error.to_lowercase();
+    let permanent_patterns = [
+        "video unavailable",
+        "private",
+        "removed",
+        "copyright",
+        "401",
+        "403",
+        "unauthorized",
+        "forbidden",
+        "geo-blocked",
+        "cookies",
+        "sign in to confirm",
+        "members only",
+    ];
+    // Si coincide con un patrón permanente, no se reintenta. Cualquier otro
+    // error (transitorio o desconocido) se trata como retryable, siguiendo
+    // la convención de ErrorClass::Unknown.
+    !permanent_patterns.iter().any(|p| msg.contains(p))
+}
+
+/// Ejecuta `runner.download` con reintentos con backoff exponencial y jitter.
+///
+/// - Máximo `max_attempts` intentos (tope 3 por la Etapa 8).
+/// - Backoff: 1 s, 2 s, 4 s + jitter (0..500 ms) entre intentos.
+/// - Solo reintenta si el error es transitorio (`is_retryable_download_error`).
+/// - Respeta la señal de cancelación entre intentos.
+fn download_with_retry(
+    runner: &YtDlpRunner,
+    video_id: &str,
+    title: &str,
+    max_attempts: u32,
+    cancelled: &AtomicBool,
+    tx: &Sender<BackgroundMessage>,
+) -> DownloadResult {
+    let mut last_result = DownloadResult {
+        video_id: video_id.to_string(),
+        title: title.to_string(),
+        local_path: None,
+        file_size: None,
+        status: TrackDownloadStatus::Pending,
+        last_error: None,
+    };
+
+    for attempt in 1..=max_attempts {
+        if cancelled.load(Ordering::Relaxed) {
+            last_result.status = TrackDownloadStatus::Failed;
+            last_result.last_error = Some("cancelado por el usuario".to_string());
+            send_log(
+                tx,
+                LogLevel::Warning,
+                format!("Descarga cancelada para {video_id} (intento {attempt})."),
+            );
+            break;
+        }
+
+        last_result = runner.download(video_id, title, None);
+
+        match last_result.status {
+            TrackDownloadStatus::Downloaded => return last_result,
+            TrackDownloadStatus::Failed => {
+                let is_retryable = last_result
+                    .last_error
+                    .as_deref()
+                    .map(is_retryable_download_error)
+                    .unwrap_or(false);
+                if !is_retryable || attempt == max_attempts {
+                    return last_result;
+                }
+                let backoff_ms = (1000u64 * 2u64.pow(attempt - 1)) + jitter_ms();
+                send_log(
+                    tx,
+                    LogLevel::Warning,
+                    format!(
+                        "Reintento {attempt}/{max_attempts} para {video_id} en {backoff_ms} ms: {}",
+                        last_result.last_error.clone().unwrap_or_default()
+                    ),
+                );
+                std::thread::sleep(Duration::from_millis(backoff_ms));
+            }
+            _ => return last_result,
+        }
+    }
+    last_result
+}
+
 /// Descarga y etiqueta las pistas `new_pending` (status `Pending` sin `local_path`)
 /// en orden remoto, escribiendo metadatos cuando superan el umbral de auto-escritura.
+///
+/// `cancelled` permite abortar la corrida entre pistas (una sola corrida a la vez).
 fn process_new_pending_downloads(
     db: &Database,
     playlist: &PlaylistRecord,
     remote: &[RemoteTrack],
     yt_dlp: &str,
+    cancelled: &AtomicBool,
     tx: &Sender<BackgroundMessage>,
 ) -> Result<usize, String> {
     let output_dir = match &playlist.linked_folder {
@@ -1327,6 +1439,7 @@ fn process_new_pending_downloads(
         container: "m4a".to_string(),
         embed_metadata: false,
         embed_thumbnail: false,
+        retries: 0, // la app gestiona los reintentos con backoff/jitter (Etapa 8)
         ..YtDlpOptions::default()
     };
     let runner = YtDlpRunner::new(options);
@@ -1379,6 +1492,15 @@ fn process_new_pending_downloads(
     let mut processed = 0usize;
 
     for track in pending {
+        if cancelled.load(Ordering::Relaxed) {
+            send_log(
+                tx,
+                LogLevel::Warning,
+                "Descarga cancelada por el usuario; deteniendo entre pistas.".to_string(),
+            );
+            break;
+        }
+
         let remote_track = remote
             .iter()
             .find(|r| r.video_id == track.video_id)
@@ -1394,7 +1516,14 @@ fn process_new_pending_downloads(
             format!("Descargando {} ({})…", track.title, track.video_id),
         );
 
-        let result = runner.download(&track.video_id, title_for_download, None);
+        let result = download_with_retry(
+            &runner,
+            &track.video_id,
+            title_for_download,
+            3, // tope de 3 reintentos (Etapa 8)
+            cancelled,
+            tx,
+        );
         match result.status {
             TrackDownloadStatus::Failed => {
                 let _ =
@@ -1517,6 +1646,88 @@ fn process_new_pending_downloads(
     }
 
     Ok(processed)
+}
+
+/// Reintenta las pistas con status `failed` de la playlist: las resetea a
+/// `Pending` (sin borrar nada) y vuelve a ejecutar la descarga + metadatos.
+/// Respeta la señal de cancelación entre pistas.
+pub fn retry_failed_downloads(
+    db: &Database,
+    playlist: &PlaylistRecord,
+    remote: &[RemoteTrack],
+    yt_dlp: &str,
+    cancelled: &AtomicBool,
+    tx: &Sender<BackgroundMessage>,
+) -> Result<usize, String> {
+    let failed: Vec<TrackRecord> = db
+        .list_playlist_tracks(playlist.id)
+        .map_err(|error| format!("no se pudieron leer las pistas: {error}"))?
+        .into_iter()
+        .filter(|track| track.status == TrackStatus::Failed)
+        .collect();
+
+    if failed.is_empty() {
+        send_log(
+            tx,
+            LogLevel::Info,
+            "No hay pistas fallidas para reintentar.".to_string(),
+        );
+        return Ok(0);
+    }
+
+    send_log(
+        tx,
+        LogLevel::Info,
+        format!("Reintentando {} pista(s) fallida(s)…", failed.len()),
+    );
+
+    // Resetear a Pending para que `process_new_pending_downloads` las recoja.
+    let updated_at = now_unix_ms();
+    for track in &failed {
+        let mut record = track.clone();
+        record.status = TrackStatus::Pending;
+        record.last_error = None;
+        record.updated_at = updated_at;
+        db.upsert_track(&record)
+            .map_err(|error| format!("no se pudo resetear la pista {}: {error}", track.video_id))?;
+    }
+
+    process_new_pending_downloads(db, playlist, remote, yt_dlp, cancelled, tx)
+}
+
+/// Lanza `retry_failed_downloads` en un hilo de fondo.
+pub fn spawn_download(
+    db_path: PathBuf,
+    playlist_id: i64,
+    cancelled: Arc<AtomicBool>,
+    tx: Sender<BackgroundMessage>,
+) {
+    thread::spawn(move || {
+        let result = (|| -> Result<String, String> {
+            let mut db = open_db(&db_path)?;
+            let playlist = db
+                .get_playlist(playlist_id)
+                .map_err(|error| format!("no se pudo leer la playlist: {error}"))?
+                .ok_or_else(|| format!("la playlist #{playlist_id} no existe"))?;
+            let yt_dlp = get_setting(&db, KEY_YT_DLP)
+                .map_err(|error| format!("no se pudo leer la configuración: {error}"))?
+                .unwrap_or_default();
+            if yt_dlp.is_empty() {
+                return Err("yt-dlp no configurado en Ajustes.".to_string());
+            }
+            // Sin re-fetch de YouTube: se reintenta con los títulos almacenados
+            // en la DB (process_new_pending_downloads usa track.title como fallback).
+            let remote: Vec<RemoteTrack> = Vec::new();
+            let count = retry_failed_downloads(&db, &playlist, &remote, &yt_dlp, &cancelled, &tx)?;
+            Ok(format!(
+                "Reintento de fallidas completado: {count} pista(s) procesada(s)."
+            ))
+        })();
+        let _ = tx.send(BackgroundMessage::Finished {
+            operation: Operation::Download,
+            result,
+        });
+    });
 }
 
 /// Descarga los bytes de una imagen desde una URL (cliente bloqueante).
@@ -2078,5 +2289,49 @@ mod tests {
         }
         // El mejor es el primero (score 0.95).
         assert_eq!(top5[0].title, "Song 0");
+    }
+
+    // ------------------------------------------------------------------
+    // Etapa 8: reintentos con backoff/jitter
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn is_retryable_download_error_reconoce_errores_transitorios() {
+        assert!(is_retryable_download_error(
+            "timeout de yt-dlp después de 300 s"
+        ));
+        assert!(is_retryable_download_error(
+            "error de proceso yt-dlp: connection reset by peer"
+        ));
+        assert!(is_retryable_download_error(
+            "error de proceso yt-dlp: connection refused"
+        ));
+        assert!(is_retryable_download_error(
+            "error de proceso yt-dlp: network error"
+        ));
+        assert!(is_retryable_download_error("código de salida 503"));
+        assert!(is_retryable_download_error("código de salida 502"));
+        assert!(is_retryable_download_error("código de salida 504"));
+        assert!(is_retryable_download_error("etimedout"));
+        assert!(is_retryable_download_error("temporarily unavailable"));
+    }
+
+    #[test]
+    fn is_retryable_download_error_no_reintenta_errores_permanentes() {
+        assert!(!is_retryable_download_error("video unavailable"));
+        assert!(!is_retryable_download_error("video private"));
+        assert!(!is_retryable_download_error("video removed"));
+        assert!(!is_retryable_download_error("error 403 forbidden"));
+        assert!(!is_retryable_download_error("error 401 unauthorized"));
+        assert!(!is_retryable_download_error("copyright claim"));
+        assert!(!is_retryable_download_error("geo-blocked"));
+        assert!(!is_retryable_download_error("cookies required"));
+        assert!(!is_retryable_download_error("sign in to confirm"));
+    }
+
+    #[test]
+    fn is_retryable_download_error_desconocido_se_trata_como_retryable() {
+        assert!(is_retryable_download_error("error desconocido raro"));
+        assert!(is_retryable_download_error(""));
     }
 }

@@ -19,7 +19,9 @@ pub use icons::Assets;
 pub use input::TextInput;
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
@@ -32,9 +34,9 @@ use soniq_storage::{load_app_settings, save_app_settings, AppSettingsDto, Databa
 
 use state::{
     label_for_track_status, load_playlist_summaries, load_tracks, now_clock, spawn_apply_candidate,
-    spawn_approve, spawn_fetch_sync, spawn_import, spawn_rescan_metadata, spawn_sync,
-    spawn_update_deps, tone_for_log_level, tone_for_track_status, BackgroundMessage, LogEntry,
-    LogLevel, Operation, PlaylistSummary, Tone, View,
+    spawn_approve, spawn_download, spawn_fetch_sync, spawn_import, spawn_rescan_metadata,
+    spawn_sync, spawn_update_deps, tone_for_log_level, tone_for_track_status, BackgroundMessage,
+    LogEntry, LogLevel, Operation, PlaylistSummary, Tone, View,
 };
 
 /// Registra los atajos de teclado globales de la app.
@@ -114,6 +116,8 @@ pub struct SoniqApp {
     /// Candidatos del último re-escaneo (top-5) y a qué pista pertenecen.
     inspector_candidates: Option<Vec<MatchCandidate>>,
     inspector_candidate_video_id: Option<String>,
+    /// Señal de cancelación para la descarga en curso (una sola corrida a la vez).
+    download_cancelled: Option<Arc<AtomicBool>>,
 }
 
 impl SoniqApp {
@@ -264,6 +268,7 @@ impl SoniqApp {
             inspector_edit_album,
             inspector_candidates: None,
             inspector_candidate_video_id: None,
+            download_cancelled: None,
         };
         Self::spawn_message_pump(rx, cx);
         app
@@ -458,7 +463,10 @@ impl SoniqApp {
                             },
                         ));
                     }
-                    Operation::DryRun | Operation::Sync | Operation::Approve => {
+                    Operation::DryRun
+                    | Operation::Sync
+                    | Operation::Approve
+                    | Operation::Download => {
                         self.reload_data();
                         self.sync_youtube_input(cx);
                     }
@@ -603,13 +611,39 @@ impl SoniqApp {
                 operation.label()
             ),
         );
+        // Cancelación de la corrida en curso (una sola a la vez).
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.download_cancelled = Some(cancelled.clone());
         spawn_fetch_sync(
             self.db_path.clone(),
             playlist_id,
             youtube_url,
             yt_dlp,
             Some(cookies),
+            cancelled,
             dry_run,
+            self.tx.clone(),
+        );
+        cx.notify();
+    }
+
+    fn start_retry_failed(&mut self, cx: &mut Context<Self>) {
+        if self.busy.is_some() {
+            return;
+        }
+        let Some(playlist_id) = self.selected_playlist_id else {
+            self.push_log(LogLevel::Warning, "Selecciona una playlist primero.");
+            cx.notify();
+            return;
+        };
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.download_cancelled = Some(cancelled.clone());
+        self.busy = Some(Operation::Download);
+        self.push_log(LogLevel::Info, "Reintentando pistas fallidas…".to_string());
+        spawn_download(
+            self.db_path.clone(),
+            playlist_id,
+            cancelled,
             self.tx.clone(),
         );
         cx.notify();
@@ -1212,6 +1246,12 @@ impl SoniqApp {
         let dry_busy = self.busy == Some(Operation::DryRun);
         let sync_busy = self.busy == Some(Operation::Sync);
         let approve_busy = self.busy == Some(Operation::Approve);
+        let download_busy = self.busy == Some(Operation::Download);
+        let count_failed = self
+            .tracks
+            .iter()
+            .filter(|track| track.status == TrackStatus::Failed)
+            .count();
 
         let header = div()
             .flex()
@@ -1290,7 +1330,44 @@ impl SoniqApp {
                         cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
                             this.start_approve(cx);
                         }),
-                    )),
+                    ))
+                    .child(button(
+                        "retry-failed-btn",
+                        if download_busy {
+                            format!("Reintentar fallidas ({count_failed})…")
+                        } else if count_failed > 0 {
+                            format!("Reintentar fallidas ({count_failed})")
+                        } else {
+                            "Reintentar fallidas".to_string()
+                        },
+                        Some(icons::SYNC),
+                        ButtonKind::Secondary,
+                        busy || download_busy,
+                        cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                            this.start_retry_failed(cx);
+                        }),
+                    ))
+                    .child(if busy {
+                        button(
+                            "cancel-btn",
+                            "Cancelar",
+                            Some(icons::CLOSE),
+                            ButtonKind::DangerGhost,
+                            false,
+                            cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                                if let Some(cancelled) = &this.download_cancelled {
+                                    cancelled.store(true, Ordering::Relaxed);
+                                    this.push_log(
+                                        LogLevel::Warning,
+                                        "Cancelación solicitada…".to_string(),
+                                    );
+                                }
+                            }),
+                        )
+                        .into_any_element()
+                    } else {
+                        div().into_any_element()
+                    }),
             );
 
         // Filtros de pistas.
@@ -1310,11 +1387,6 @@ impl SoniqApp {
             .tracks
             .iter()
             .filter(|track| track.status == TrackStatus::Missing)
-            .count();
-        let count_failed = self
-            .tracks
-            .iter()
-            .filter(|track| track.status == TrackStatus::Failed)
             .count();
 
         let filter_row = div()
