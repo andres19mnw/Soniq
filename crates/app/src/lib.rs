@@ -441,6 +441,7 @@ impl SoniqApp {
             }
             BackgroundMessage::Finished { operation, result } => {
                 self.busy = None;
+                self.download_cancelled = None;
                 let ok = result.is_ok();
                 match &result {
                     Ok(text) => self.push_log(LogLevel::Success, text.clone()),
@@ -494,7 +495,10 @@ impl SoniqApp {
                 }
                 cx.notify();
             }
-            BackgroundMessage::MetadataApplied { video_id, result } => {
+            BackgroundMessage::MetadataApplied {
+                video_id: _video_id,
+                result,
+            } => {
                 self.busy = None;
                 self.inspector_candidates = None;
                 self.inspector_candidate_video_id = None;
@@ -526,6 +530,16 @@ impl SoniqApp {
             .map(|summary| summary.record.title.clone())
             .unwrap_or_else(|| format!("playlist #{playlist_id}"));
         let remote_json = self.remote_input.read(cx).value();
+        if remote_json.trim().is_empty() {
+            self.push_log(
+                LogLevel::Warning,
+                "El estado remoto está vacío: pega un JSON válido o usa «Obtener y sincronizar» \
+                 en el Inspector."
+                    .to_string(),
+            );
+            cx.notify();
+            return;
+        }
         let operation = if dry_run {
             Operation::DryRun
         } else {
@@ -798,6 +812,66 @@ impl SoniqApp {
                 self.push_log(LogLevel::Error, error);
             }
         }
+        cx.notify();
+    }
+
+    fn start_accept_metadata(&mut self, cx: &mut Context<Self>) {
+        if self.busy.is_some() {
+            return;
+        }
+        let Some(track) = self.selected_track().cloned() else {
+            self.push_log(LogLevel::Warning, "Selecciona una pista primero.");
+            cx.notify();
+            return;
+        };
+        if track.local_path.is_none() {
+            self.push_log(
+                LogLevel::Warning,
+                "La pista no tiene archivo local; no se pueden aceptar metadatos.",
+            );
+            cx.notify();
+            return;
+        }
+        let title = self
+            .inspector_edit_title
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let artist = self
+            .inspector_edit_artist
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let album = self
+            .inspector_edit_album
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if title.is_empty() {
+            self.push_log(
+                LogLevel::Warning,
+                "El título no puede estar vacío.".to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        let video_id = track.video_id.clone();
+        self.busy = Some(Operation::Sync);
+        self.push_log(
+            LogLevel::Info,
+            format!("Aceptando metadatos de '{title}' / '{artist}'…"),
+        );
+        state::spawn_accept_metadata(
+            self.db_path.clone(),
+            video_id,
+            title,
+            artist,
+            album,
+            self.tx.clone(),
+        );
         cx.notify();
     }
 
@@ -1347,14 +1421,14 @@ impl SoniqApp {
                             this.start_retry_failed(cx);
                         }),
                     ))
-                    .child(if busy {
+                    .child(if busy && self.download_cancelled.is_some() {
                         button(
                             "cancel-btn",
                             "Cancelar",
                             Some(icons::CLOSE),
                             ButtonKind::DangerGhost,
                             false,
-                            cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                            cx.listener(|this: &mut Self, _: &ClickEvent, _window, _cx| {
                                 if let Some(cancelled) = &this.download_cancelled {
                                     cancelled.store(true, Ordering::Relaxed);
                                     this.push_log(
@@ -2273,6 +2347,27 @@ impl SoniqApp {
                                             },
                                         ),
                                     ))
+                                    .when(
+                                        track.status == TrackStatus::Pending
+                                            && track.local_path.is_some(),
+                                        |el| {
+                                            el.child(button(
+                                                "inspector-accept-metadata",
+                                                "Aceptar metadatos",
+                                                Some(icons::APPROVE),
+                                                ButtonKind::Secondary,
+                                                self.busy.is_some(),
+                                                cx.listener(
+                                                    |this: &mut Self,
+                                                     _: &ClickEvent,
+                                                     _window,
+                                                     cx| {
+                                                        this.start_accept_metadata(cx);
+                                                    },
+                                                ),
+                                            ))
+                                        },
+                                    )
                                     .when(track.status == TrackStatus::Pending, |el| {
                                         el.child(button(
                                             "inspector-rescan",
