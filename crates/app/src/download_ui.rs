@@ -15,8 +15,8 @@ use soniq_downloader::{
 use soniq_storage::{DownloadHistoryEntry, DownloadHistoryStatus};
 
 use crate::downloads::{
-    self, DownloadTrackInput, FolderItem, SingleDownloadRequest, HISTORY_FOLDER_DOWNLOADS,
-    HISTORY_LIMIT_FOLDER, HISTORY_LIMIT_SEARCH, HISTORY_SEARCH,
+    self, DownloadTrackInput, FolderItem, PlaylistDownloadRequest, SingleDownloadRequest,
+    HISTORY_FOLDER_DOWNLOADS, HISTORY_LIMIT_FOLDER, HISTORY_LIMIT_SEARCH, HISTORY_SEARCH,
 };
 use crate::state::{BackgroundMessage, LogLevel};
 use crate::{
@@ -38,6 +38,14 @@ const CONTAINER_OPTIONS: [(&str, &str); 4] = [
     ("opus", "Opus"),
     ("original", "Original"),
 ];
+
+/// Datos pendientes para iniciar una descarga de playlist seleccionada.
+#[derive(Debug, Clone)]
+pub struct PlaylistDownloadPending {
+    pub playlist_title: String,
+    pub total_tracks: usize,
+    pub entries: Vec<DownloadTrackInput>,
+}
 
 impl SoniqApp {
     // ------------------------------------------------------------------
@@ -109,12 +117,14 @@ impl SoniqApp {
     }
 
     pub(crate) fn select_search_download(&mut self, result: SearchResult, cx: &mut Context<Self>) {
+        self.playlist_download_pending = None;
         self.search_download_target = Some(result);
         cx.notify();
     }
 
     pub(crate) fn close_search_download(&mut self, cx: &mut Context<Self>) {
         self.search_download_target = None;
+        self.playlist_download_pending = None;
         cx.notify();
     }
 
@@ -163,9 +173,6 @@ impl SoniqApp {
     }
 
     pub(crate) fn start_download_from_options(&mut self, cx: &mut Context<Self>) {
-        let Some(target) = self.search_download_target.clone() else {
-            return;
-        };
         let output_dir = self
             .download_output_dir_input
             .read(cx)
@@ -180,6 +187,66 @@ impl SoniqApp {
             cx.notify();
             return;
         }
+        let tool = downloads::load_tool_config(&self.db_path);
+
+        if let Some(pending) = self.playlist_download_pending.clone() {
+            if pending.entries.is_empty() {
+                self.push_log(
+                    LogLevel::Warning,
+                    "Selecciona al menos una pista para descargar.",
+                );
+                cx.notify();
+                return;
+            }
+            let options = DownloadJobOptions {
+                output_dir: output_dir.clone(),
+                quality: self.download_opt_quality.clone(),
+                container: self.download_opt_container.clone(),
+                embed_thumbnail: self.download_opt_embed_thumbnail,
+                embed_metadata: self.download_opt_embed_metadata,
+                skip_existing: self.playlist_settings.skip_existing,
+                overwrite: false,
+                retries: self.playlist_settings.retries,
+            };
+            let count = pending.entries.len();
+            let request = PlaylistDownloadRequest {
+                playlist_title: pending.playlist_title.clone(),
+                total_tracks: pending.total_tracks,
+                entries: pending.entries,
+                options,
+            };
+            match downloads::start_playlist_download(
+                self.db_path.clone(),
+                request,
+                tool.yt_dlp,
+                tool.cookies,
+                self.download_manager.clone(),
+                self.tx.clone(),
+            ) {
+                Ok(job_id) => {
+                    if let Some(snapshot) = self.download_manager.get_job(&job_id) {
+                        self.download_jobs_snapshots.insert(job_id, snapshot);
+                    }
+                    self.remember_download_folder(&output_dir);
+                    self.push_log(
+                        LogLevel::Info,
+                        format!(
+                            "Descarga de playlist encolada para '{}' ({count} pista(s)).",
+                            pending.playlist_title
+                        ),
+                    );
+                    self.playlist_download_pending = None;
+                    self.search_download_target = None;
+                }
+                Err(error) => self.push_log(LogLevel::Error, error),
+            }
+            cx.notify();
+            return;
+        }
+
+        let Some(target) = self.search_download_target.clone() else {
+            return;
+        };
         let options = DownloadJobOptions {
             output_dir: output_dir.clone(),
             quality: self.download_opt_quality.clone(),
@@ -190,7 +257,6 @@ impl SoniqApp {
             overwrite: false,
             retries: 2,
         };
-        let tool = downloads::load_tool_config(&self.db_path);
         let request = SingleDownloadRequest {
             track: DownloadTrackInput::from_search(&target),
             options,
@@ -688,16 +754,20 @@ impl SoniqApp {
             .into_any_element()
     }
 
-    fn render_download_options_panel(&mut self, cx: &mut Context<Self>) -> Div {
-        let target = self.search_download_target.clone();
-        let target_title = target
-            .as_ref()
-            .map(|item| item.title.clone())
-            .unwrap_or_default();
-        let target_url = target
-            .as_ref()
-            .map(|item| item.url.clone())
-            .unwrap_or_default();
+    pub(crate) fn render_download_options_panel(&mut self, cx: &mut Context<Self>) -> Div {
+        let playlist_pending = self.playlist_download_pending.clone();
+        let search_target = self.search_download_target.clone();
+        let has_target = playlist_pending.is_some() || search_target.is_some();
+        let (target_title, target_url) = if let Some(pending) = &playlist_pending {
+            (
+                pending.playlist_title.clone(),
+                format!("{} pista(s) seleccionada(s)", pending.entries.len()),
+            )
+        } else if let Some(target) = &search_target {
+            (target.title.clone(), target.url.clone())
+        } else {
+            (String::new(), String::new())
+        };
         let output_dir_empty = self
             .download_output_dir_input
             .read(cx)
@@ -922,7 +992,7 @@ impl SoniqApp {
                         "Iniciar descarga",
                         Some(icons::DOWNLOAD),
                         ButtonKind::Primary,
-                        output_dir_empty || target.is_none(),
+                        output_dir_empty || !has_target,
                         cx.listener(|this: &mut SoniqApp, _: &ClickEvent, _window, cx| {
                             this.start_download_from_options(cx);
                         }),
@@ -1383,7 +1453,7 @@ fn toggle_chip(
     chip
 }
 
-fn thumbnail(url: Option<&str>, size: f32) -> AnyElement {
+pub(crate) fn thumbnail(url: Option<&str>, size: f32) -> AnyElement {
     if let Some(url) = url.map(str::trim).filter(|value| !value.is_empty()) {
         img(SharedString::from(url.to_string()))
             .size(px(size))

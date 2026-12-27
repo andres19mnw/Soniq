@@ -15,6 +15,7 @@ pub mod downloads;
 mod icons;
 mod input;
 mod net;
+pub mod playlist_ui;
 pub mod state;
 mod theme;
 
@@ -22,7 +23,7 @@ pub use icons::Assets;
 pub use input::TextInput;
 pub use net::ReqwestHttpClient;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -35,10 +36,11 @@ use gpui::{
     ScrollHandle, SharedString, Stateful, Styled, Window,
 };
 use soniq_core::{MatchCandidate, TrackStatus};
-use soniq_downloader::{DownloadJobManager, DownloadJobSnapshot, SearchResult};
+use soniq_downloader::{DownloadJobManager, DownloadJobSnapshot, PlaylistInfo, SearchResult};
 use soniq_storage::{
-    load_app_settings, load_download_settings, save_app_settings, AppSettingsDto, Database,
-    DownloadHistoryEntry, DownloadSettings, TrackRecord,
+    load_app_settings, load_download_settings, load_playlist_settings, save_app_settings,
+    AppSettingsDto, Database, DownloadHistoryEntry, DownloadSettings, PlaylistSettings,
+    TrackRecord,
 };
 
 use state::{
@@ -176,6 +178,25 @@ pub struct SoniqApp {
     folder_browser_folders: Vec<downloads::FolderItem>,
     folder_browser_error: Option<String>,
     downloads_scroll: ScrollHandle,
+    // --- Vista Playlist (Etapa Y4) ---
+    playlist_input: Entity<TextInput>,
+    playlist_loading: bool,
+    playlist_error: Option<String>,
+    playlist_pending_url: Option<String>,
+    playlist_info: Option<PlaylistInfo>,
+    playlist_history: Vec<String>,
+    playlist_selected: HashSet<usize>,
+    playlist_page: usize,
+    playlist_page_size: u32,
+    playlist_page_size_input: Entity<TextInput>,
+    playlist_range_start_input: Entity<TextInput>,
+    playlist_range_end_input: Entity<TextInput>,
+    playlist_dragging: bool,
+    playlist_drag_selecting: bool,
+    playlist_drag_last: Option<usize>,
+    playlist_download_pending: Option<download_ui::PlaylistDownloadPending>,
+    playlist_settings: PlaylistSettings,
+    playlist_scroll: ScrollHandle,
 }
 
 impl SoniqApp {
@@ -201,8 +222,10 @@ impl SoniqApp {
         let mut selected_playlist_id: Option<i64> = None;
         let mut match_threshold = state::DEFAULT_MATCH_THRESHOLD;
         let mut download_settings = DownloadSettings::default();
+        let mut playlist_settings = PlaylistSettings::default();
         let mut search_history: Vec<String> = Vec::new();
         let mut download_recent_folders: Vec<String> = Vec::new();
+        let mut playlist_history: Vec<String> = Vec::new();
 
         match Database::open(&db_path) {
             Ok(db) => {
@@ -220,10 +243,20 @@ impl SoniqApp {
                         format!("No se pudieron cargar los ajustes de descarga: {error}"),
                     ),
                 }
+                match load_playlist_settings(&db) {
+                    Ok(loaded) => playlist_settings = loaded,
+                    Err(error) => startup_log(
+                        LogLevel::Warning,
+                        format!("No se pudieron cargar los ajustes de playlist: {error}"),
+                    ),
+                }
                 search_history =
                     downloads::list_recent(&db_path, downloads::HISTORY_SEARCH).unwrap_or_default();
                 download_recent_folders =
                     downloads::list_recent(&db_path, downloads::HISTORY_FOLDER_DOWNLOADS)
+                        .unwrap_or_default();
+                playlist_history =
+                    downloads::list_recent(&db_path, downloads::HISTORY_PLAYLIST_URL)
                         .unwrap_or_default();
                 match state::load_match_threshold(&db) {
                     Ok(threshold) => match_threshold = threshold,
@@ -348,6 +381,18 @@ impl SoniqApp {
         });
         let download_output_dir_input =
             cx.new(|cx| TextInput::new("carpeta de descarga", default_download_dir, cx));
+        let playlist_input = cx.new(|cx| {
+            TextInput::new(
+                "https://www.youtube.com/playlist?list=...",
+                String::new(),
+                cx,
+            )
+        });
+        let playlist_page_size_input = cx
+            .new(|cx| TextInput::new("10-1000", playlist_settings.tracks_per_page.to_string(), cx));
+        let playlist_range_start_input = cx.new(|cx| TextInput::new("Inicio", String::new(), cx));
+        let playlist_range_end_input = cx.new(|cx| TextInput::new("Fin", String::new(), cx));
+        let playlist_page_size = playlist_settings.tracks_per_page;
         let download_opt_quality = download_settings.quality.clone();
         let download_opt_container = download_settings.container.clone();
         let download_opt_embed_thumbnail = download_settings.embed_thumbnail;
@@ -449,6 +494,24 @@ impl SoniqApp {
             folder_browser_folders: Vec::new(),
             folder_browser_error: None,
             downloads_scroll: ScrollHandle::new(),
+            playlist_input,
+            playlist_loading: false,
+            playlist_error: None,
+            playlist_pending_url: None,
+            playlist_info: None,
+            playlist_history,
+            playlist_selected: HashSet::new(),
+            playlist_page: 0,
+            playlist_page_size,
+            playlist_page_size_input,
+            playlist_range_start_input,
+            playlist_range_end_input,
+            playlist_dragging: false,
+            playlist_drag_selecting: true,
+            playlist_drag_last: None,
+            playlist_download_pending: None,
+            playlist_settings,
+            playlist_scroll: ScrollHandle::new(),
         };
         Self::spawn_message_pump(rx, cx);
         app
@@ -989,6 +1052,28 @@ impl SoniqApp {
                         Err(error) => {
                             self.search_results = None;
                             self.search_error = Some(error);
+                        }
+                    }
+                    cx.notify();
+                }
+            }
+            BackgroundMessage::PlaylistInspected { url, result } => {
+                if self.playlist_pending_url.as_deref() == Some(url.as_str()) {
+                    self.playlist_pending_url = None;
+                    self.playlist_loading = false;
+                    match result {
+                        Ok(info) => {
+                            self.playlist_error = None;
+                            self.playlist_selected.clear();
+                            self.playlist_page = 0;
+                            self.playlist_dragging = false;
+                            self.playlist_drag_last = None;
+                            self.playlist_download_pending = None;
+                            self.playlist_info = Some(info);
+                        }
+                        Err(error) => {
+                            self.playlist_info = None;
+                            self.playlist_error = Some(error);
                         }
                     }
                     cx.notify();
@@ -1587,6 +1672,12 @@ impl SoniqApp {
                         cx,
                     ))
                     .child(nav_item(
+                        View::Playlist,
+                        icons::PLAYLISTS,
+                        self.view == View::Playlist,
+                        cx,
+                    ))
+                    .child(nav_item(
                         View::Playlists,
                         icons::PLAYLISTS,
                         self.view == View::Playlists,
@@ -1684,6 +1775,7 @@ impl SoniqApp {
         match self.view {
             View::Search => self.render_search(cx),
             View::Downloads => self.render_downloads(cx),
+            View::Playlist => self.render_playlist(cx),
             View::Playlists => self.render_playlists(cx),
             View::Import => self.render_import(cx),
             View::Logs => self.render_logs(cx),

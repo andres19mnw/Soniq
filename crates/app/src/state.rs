@@ -20,8 +20,8 @@ use soniq_core::{
     AUTO_WRITE_THRESHOLD_PCT,
 };
 use soniq_downloader::{
-    DownloadJobSnapshot, DownloadResult, SearchResult, TrackDownloadStatus, YtDlpOptions,
-    YtDlpRunner,
+    DownloadJobSnapshot, DownloadResult, PlaylistInfo, SearchResult, TrackDownloadStatus,
+    YtDlpOptions, YtDlpRunner,
 };
 use soniq_m3u::{path_key, M3uEntry, WriteEntry, WriteOptions};
 use soniq_providers::http_client::{HttpClient, RateLimitedClient};
@@ -39,6 +39,7 @@ use tokio::runtime::Runtime;
 pub enum View {
     Search,
     Downloads,
+    Playlist,
     Playlists,
     Import,
     Logs,
@@ -50,6 +51,7 @@ impl View {
         match self {
             View::Search => "Buscar",
             View::Downloads => "Descargas",
+            View::Playlist => "Playlist",
             View::Playlists => "Playlists",
             View::Import => "Importar",
             View::Logs => "Logs",
@@ -61,6 +63,7 @@ impl View {
         match self {
             View::Search => "search",
             View::Downloads => "downloads",
+            View::Playlist => "playlist",
             View::Playlists => "playlists",
             View::Import => "import",
             View::Logs => "logs",
@@ -198,6 +201,11 @@ pub enum BackgroundMessage {
     SearchCompleted {
         query: String,
         result: Result<Vec<SearchResult>, String>,
+    },
+    /// Resultado de inspeccionar una playlist de YouTube.
+    PlaylistInspected {
+        url: String,
+        result: Result<PlaylistInfo, String>,
     },
 }
 
