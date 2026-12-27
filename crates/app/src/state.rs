@@ -24,8 +24,8 @@ use soniq_m3u::{path_key, M3uEntry, WriteEntry, WriteOptions};
 use soniq_providers::http_client::{HttpClient, RateLimitedClient};
 use soniq_providers::{BetterLyricsClient, ProviderRegistry};
 use soniq_storage::{
-    get_setting, set_setting, Database, PlaylistRecord, SnapshotEntry, TrackRecord,
-    KEY_COOKIES_TXT, KEY_SPOTIFY_VENV, KEY_YT_DLP,
+    get_setting, normalize_path_display, normalize_path_key, set_setting, Database, PlaylistRecord,
+    SnapshotEntry, TrackRecord, KEY_COOKIES_TXT, KEY_SPOTIFY_VENV, KEY_YT_DLP,
 };
 use soniq_sync::{compute_mtime_assignments, RemoteTrack, SyncEngine, DEFAULT_INTERVAL_MS};
 use soniq_tags::{write_tags, TagUpdate, WriteTagOptions};
@@ -336,6 +336,152 @@ pub fn save_youtube_url(db_path: &Path, playlist_id: i64, url: &str) -> Result<(
     let mut db = open_db(db_path)?;
     set_setting(&mut db, &youtube_url_key(playlist_id), url.trim())
         .map_err(|error| format!("no se pudo guardar la URL de YouTube: {error}"))
+}
+
+/// Datos del formulario «Nueva playlist».
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NewPlaylistRequest {
+    pub title: String,
+    pub youtube_url: String,
+    /// Carpeta de descarga; vacía = `<Música>/Soniq/<título>`.
+    pub folder: String,
+    /// Archivo `.m3u`/`.m3u8`; vacío = `<carpeta>/<título>.m3u`.
+    pub m3u_path: String,
+}
+
+/// Carpeta base por defecto para nuevas playlists (`<home>/Music/Soniq`).
+fn default_music_root() -> PathBuf {
+    let home = if cfg!(windows) {
+        std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))
+    } else {
+        std::env::var_os("HOME")
+    };
+    match home {
+        Some(home) => PathBuf::from(home).join("Music").join("Soniq"),
+        None => PathBuf::from("Music").join("Soniq"),
+    }
+}
+
+/// Convierte una ruta de usuario en absoluta (sin tocar archivos).
+fn absolute_path(path: &Path) -> Result<PathBuf, String> {
+    std::path::absolute(path)
+        .map_err(|error| format!("ruta inválida '{}': {error}", path.display()))
+}
+
+/// Crea una playlist nueva con su URL de YouTube, carpeta de descarga y `.m3u`.
+///
+/// - No modifica playlists ni archivos existentes: falla si el `.m3u` ya existe
+///   o si ya hay una playlist registrada con ese archivo.
+/// - Crea la carpeta de descarga y un `.m3u` inicial (`#EXTM3U`) si no existen.
+/// - Registra la playlist en SQLite y guarda la URL de YouTube en `app_settings`.
+///
+/// Devuelve `(playlist_id, resumen)`.
+pub fn create_playlist(
+    db_path: &Path,
+    request: &NewPlaylistRequest,
+) -> Result<(i64, String), String> {
+    let title = request.title.trim();
+    if title.is_empty() {
+        return Err("El título de la playlist no puede estar vacío.".to_string());
+    }
+    let youtube_url = request.youtube_url.trim();
+    if youtube_url.is_empty() {
+        return Err("La URL de YouTube es obligatoria para una playlist nueva.".to_string());
+    }
+    if !(youtube_url.starts_with("http://") || youtube_url.starts_with("https://")) {
+        return Err("La URL de YouTube debe empezar con http:// o https://.".to_string());
+    }
+
+    let safe_title = sanitize_filename(title);
+    let folder_input = if request.folder.trim().is_empty() {
+        default_music_root().join(&safe_title)
+    } else {
+        PathBuf::from(request.folder.trim())
+    };
+    let folder = absolute_path(&folder_input)?;
+    if folder.is_file() {
+        return Err(format!(
+            "La ruta '{}' es un archivo, no una carpeta de descarga.",
+            folder.display()
+        ));
+    }
+
+    let m3u_input = if request.m3u_path.trim().is_empty() {
+        folder.join(format!("{safe_title}.m3u"))
+    } else {
+        PathBuf::from(request.m3u_path.trim())
+    };
+    let mut m3u = absolute_path(&m3u_input)?;
+    if m3u.is_dir() {
+        return Err(format!(
+            "La ruta '{}' es una carpeta; indica un archivo .m3u o .m3u8.",
+            m3u.display()
+        ));
+    }
+    if m3u.extension().is_none() {
+        m3u.set_extension("m3u");
+    }
+    let extension = m3u
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if extension != "m3u" && extension != "m3u8" {
+        return Err("El archivo de la playlist debe terminar en .m3u o .m3u8.".to_string());
+    }
+    if m3u.exists() {
+        return Err(format!(
+            "Ya existe un archivo en '{}'. Elige otro nombre para no modificar una playlist existente.",
+            m3u.display()
+        ));
+    }
+
+    let folder_display = normalize_path_display(&folder.to_string_lossy());
+    let m3u_display = normalize_path_display(&m3u.to_string_lossy());
+    let source_key = normalize_path_key(&m3u_display);
+
+    let mut db = open_db(db_path)?;
+    if let Some(existing) = db
+        .find_playlist_by_source_key(&source_key)
+        .map_err(|error| format!("no se pudieron leer las playlists: {error}"))?
+    {
+        return Err(format!(
+            "Ya existe la playlist '{}' asociada a ese archivo .m3u; elige otro nombre.",
+            existing.title
+        ));
+    }
+
+    fs::create_dir_all(&folder).map_err(|error| {
+        format!(
+            "no se pudo crear la carpeta de descarga '{}': {error}",
+            folder.display()
+        )
+    })?;
+    soniq_m3u::write_atomic(&m3u, &[], WriteOptions::default())
+        .map_err(|error| format!("no se pudo crear el .m3u '{}': {error}", m3u.display()))?;
+
+    let updated_at = now_unix_ms();
+    let playlist_id = match db.upsert_playlist(
+        &source_key,
+        title,
+        &m3u_display,
+        Some(&folder_display),
+        updated_at,
+    ) {
+        Ok(id) => id,
+        Err(error) => {
+            // No dejar el `.m3u` recién creado si falla el registro en SQLite.
+            let _ = fs::remove_file(&m3u);
+            return Err(format!("no se pudo registrar la playlist: {error}"));
+        }
+    };
+    set_setting(&mut db, &youtube_url_key(playlist_id), youtube_url)
+        .map_err(|error| format!("no se pudo guardar la URL de YouTube: {error}"))?;
+
+    Ok((
+        playlist_id,
+        format!("Playlist '{title}' creada · carpeta: {folder_display} · m3u: {m3u_display}"),
+    ))
 }
 
 /// Normaliza un título para comparar entradas locales y remotas.
@@ -2914,5 +3060,90 @@ mod tests {
     fn run_sync_rechaza_estado_remoto_vacio() {
         let error = run_sync(Path::new("soniq-inexistente.db"), 1, false, "[]").unwrap_err();
         assert!(error.contains("vacío"), "{error}");
+    }
+
+    #[test]
+    fn create_playlist_crea_carpeta_m3u_y_registra_url() {
+        let root = temp_dir("create-playlist");
+        std::fs::create_dir_all(&root).unwrap();
+        let db_path = root.join("soniq.db");
+        let folder = root.join("Mi Lista");
+        let m3u = folder.join("lista.m3u");
+
+        let (id, _) = create_playlist(
+            &db_path,
+            &NewPlaylistRequest {
+                title: "  Mi Lista  ".to_string(),
+                youtube_url: "https://www.youtube.com/playlist?list=PL123".to_string(),
+                folder: folder.to_string_lossy().into_owned(),
+                m3u_path: m3u.to_string_lossy().into_owned(),
+            },
+        )
+        .unwrap();
+
+        let db = Database::open(&db_path).unwrap();
+        let record = db.get_playlist(id).unwrap().unwrap();
+        assert_eq!(record.title, "Mi Lista");
+        assert_eq!(
+            record.linked_folder.as_deref(),
+            Some(normalize_path_display(&folder.to_string_lossy()).as_str())
+        );
+        assert_eq!(
+            record.m3u_path,
+            normalize_path_display(&m3u.to_string_lossy())
+        );
+        assert_eq!(
+            get_setting(&db, &youtube_url_key(id)).unwrap().as_deref(),
+            Some("https://www.youtube.com/playlist?list=PL123")
+        );
+        assert!(folder.is_dir());
+        assert_eq!(std::fs::read_to_string(&m3u).unwrap(), "#EXTM3U\n");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn create_playlist_deriva_m3u_y_no_sobrescribe_existentes() {
+        let root = temp_dir("create-playlist-defaults");
+        std::fs::create_dir_all(&root).unwrap();
+        let db_path = root.join("soniq.db");
+        let folder = root.join("Nueva");
+
+        let (id, _) = create_playlist(
+            &db_path,
+            &NewPlaylistRequest {
+                title: "Nueva".to_string(),
+                youtube_url: "https://youtu.be/abc".to_string(),
+                folder: folder.to_string_lossy().into_owned(),
+                m3u_path: String::new(),
+            },
+        )
+        .unwrap();
+        let m3u = folder.join("Nueva.m3u");
+        assert!(m3u.is_file());
+
+        // Mismo .m3u con otra playlist: se rechaza y no se toca el archivo.
+        std::fs::write(&m3u, "#EXTM3U\n#EXTINF:1000,Original\noriginal.m4a\n").unwrap();
+        let error = create_playlist(
+            &db_path,
+            &NewPlaylistRequest {
+                title: "Otra".to_string(),
+                youtube_url: "https://youtu.be/def".to_string(),
+                folder: folder.to_string_lossy().into_owned(),
+                m3u_path: m3u.to_string_lossy().into_owned(),
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("Ya existe"), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(&m3u).unwrap(),
+            "#EXTM3U\n#EXTINF:1000,Original\noriginal.m4a\n"
+        );
+
+        let db = Database::open(&db_path).unwrap();
+        assert_eq!(db.list_playlists().unwrap().len(), 1);
+        assert_eq!(db.get_playlist(id).unwrap().unwrap().title, "Nueva");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

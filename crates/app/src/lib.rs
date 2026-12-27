@@ -101,6 +101,12 @@ pub struct SoniqApp {
     remote_input: Entity<TextInput>,
     youtube_input: Entity<TextInput>,
     match_threshold_input: Entity<TextInput>,
+    /// Formulario «Nueva playlist» (oculto por defecto).
+    new_playlist_open: bool,
+    new_playlist_title: Entity<TextInput>,
+    new_playlist_url: Entity<TextInput>,
+    new_playlist_folder: Entity<TextInput>,
+    new_playlist_m3u: Entity<TextInput>,
     remote_open: bool,
     busy: Option<Operation>,
     update_deps_result: Option<(bool, String)>,
@@ -235,6 +241,29 @@ impl SoniqApp {
                 cx,
             )
         });
+        let new_playlist_title =
+            cx.new(|cx| TextInput::new("nombre de la playlist", String::new(), cx));
+        let new_playlist_url = cx.new(|cx| {
+            TextInput::new(
+                "https://www.youtube.com/playlist?list=...",
+                String::new(),
+                cx,
+            )
+        });
+        let new_playlist_folder = cx.new(|cx| {
+            TextInput::new(
+                "carpeta de descarga (vacío = Música/Soniq/<título>)",
+                String::new(),
+                cx,
+            )
+        });
+        let new_playlist_m3u = cx.new(|cx| {
+            TextInput::new(
+                "archivo .m3u (vacío = <carpeta>/<título>.m3u)",
+                String::new(),
+                cx,
+            )
+        });
 
         let (tx, rx) = mpsc::channel::<BackgroundMessage>();
 
@@ -257,6 +286,11 @@ impl SoniqApp {
             remote_input,
             youtube_input,
             match_threshold_input,
+            new_playlist_open: false,
+            new_playlist_title,
+            new_playlist_url,
+            new_playlist_folder,
+            new_playlist_m3u,
             remote_open: false,
             busy: None,
             update_deps_result: None,
@@ -592,6 +626,49 @@ impl SoniqApp {
         {
             summary.youtube_url = url.trim().to_string();
         }
+    }
+
+    fn clear_new_playlist_form(&mut self, cx: &mut Context<Self>) {
+        self.new_playlist_title
+            .update(cx, |input, cx| input.set_value(String::new(), cx));
+        self.new_playlist_url
+            .update(cx, |input, cx| input.set_value(String::new(), cx));
+        self.new_playlist_folder
+            .update(cx, |input, cx| input.set_value(String::new(), cx));
+        self.new_playlist_m3u
+            .update(cx, |input, cx| input.set_value(String::new(), cx));
+    }
+
+    fn toggle_new_playlist_form(&mut self, cx: &mut Context<Self>) {
+        self.new_playlist_open = !self.new_playlist_open;
+        if !self.new_playlist_open {
+            self.clear_new_playlist_form(cx);
+        }
+        cx.notify();
+    }
+
+    fn create_new_playlist(&mut self, cx: &mut Context<Self>) {
+        if self.busy.is_some() {
+            return;
+        }
+        let request = state::NewPlaylistRequest {
+            title: self.new_playlist_title.read(cx).value().trim().to_string(),
+            youtube_url: self.new_playlist_url.read(cx).value().trim().to_string(),
+            folder: self.new_playlist_folder.read(cx).value().trim().to_string(),
+            m3u_path: self.new_playlist_m3u.read(cx).value().trim().to_string(),
+        };
+        match state::create_playlist(&self.db_path, &request) {
+            Ok((playlist_id, message)) => {
+                self.push_log(LogLevel::Success, message);
+                self.new_playlist_open = false;
+                self.clear_new_playlist_form(cx);
+                self.reload_data();
+                self.select_playlist(playlist_id, cx);
+                self.log_scroll.scroll_to_bottom();
+            }
+            Err(error) => self.push_log(LogLevel::Error, error),
+        }
+        cx.notify();
     }
 
     fn sync_youtube_input(&mut self, cx: &mut Context<Self>) {
@@ -1181,83 +1258,147 @@ impl SoniqApp {
 
         let header = self.view_header("Playlists", subtitle, cx);
 
+        let busy = self.busy.is_some();
+        let form_open = self.new_playlist_open;
+        let toolbar = div()
+            .px(px(24.0))
+            .pb(px(12.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(10.0))
+            .flex_shrink_0()
+            .child(button(
+                "toggle-new-playlist",
+                if form_open {
+                    "Cerrar formulario"
+                } else {
+                    "Nueva playlist"
+                },
+                Some(icons::PLAYLISTS),
+                if form_open {
+                    ButtonKind::Ghost
+                } else {
+                    ButtonKind::Secondary
+                },
+                busy,
+                cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                    this.toggle_new_playlist_form(cx);
+                }),
+            ))
+            .when(!form_open, |el| {
+                el.child(hint(
+                    "Cada playlist nueva lleva su URL de YouTube, su carpeta de descarga y su archivo .m3u.",
+                ))
+            });
+        let new_form = if form_open {
+            self.render_new_playlist_form(cx)
+        } else {
+            div().into_any_element()
+        };
+
         if self.playlists.is_empty() {
-            return div()
+            let mut container = div()
                 .flex()
                 .flex_col()
                 .flex_1()
                 .min_h(px(0.0))
                 .w_full()
                 .child(header)
-                .child(
-                    div()
-                        .flex_1()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .px(px(24.0))
-                        .pb(px(32.0))
-                        .child(
-                            div()
-                                .w_full()
-                                .max_w(px(440.0))
-                                .flex()
-                                .flex_col()
-                                .items_center()
-                                .gap(px(10.0))
-                                .p(px(28.0))
-                                .rounded(px(theme::CONTAINER_RADIUS))
-                                .bg(theme::surface())
-                                .border_1()
-                                .border_color(theme::border())
-                                .child(
-                                    div()
-                                        .size(px(48.0))
-                                        .rounded(px(10.0))
-                                        .bg(theme::elevated())
-                                        .border_1()
-                                        .border_color(theme::border())
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .child(svg_icon(
-                                            icons::PLAYLISTS,
-                                            23.0,
-                                            theme::text_secondary(),
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(15.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme::text())
-                                        .child("Sin playlists"),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(12.0))
-                                        .line_height(px(18.0))
-                                        .text_color(theme::text_secondary())
-                                        .text_center()
-                                        .child(
-                                            "Importa tu estado heredado (config.json, recientes.json, metadata_cache.json y .m3u) para comenzar.",
+                .child(toolbar);
+            if form_open {
+                return container.child(new_form).into_any_element();
+            }
+            container = container.child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .px(px(24.0))
+                    .pb(px(32.0))
+                    .child(
+                        div()
+                            .w_full()
+                            .max_w(px(460.0))
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap(px(10.0))
+                            .p(px(28.0))
+                            .rounded(px(theme::CONTAINER_RADIUS))
+                            .bg(theme::surface())
+                            .border_1()
+                            .border_color(theme::border())
+                            .child(
+                                div()
+                                    .size(px(48.0))
+                                    .rounded(px(10.0))
+                                    .bg(theme::elevated())
+                                    .border_1()
+                                    .border_color(theme::border())
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(svg_icon(
+                                        icons::PLAYLISTS,
+                                        23.0,
+                                        theme::text_secondary(),
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(15.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::text())
+                                    .child("Sin playlists"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .line_height(px(18.0))
+                                    .text_color(theme::text_secondary())
+                                    .text_center()
+                                    .child(
+                                        "Crea una playlist nueva con su URL de YouTube, carpeta y .m3u, o importa tu estado heredado.",
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .mt(px(6.0))
+                                    .flex()
+                                    .flex_row()
+                                    .gap(px(8.0))
+                                    .child(button(
+                                        "empty-new-playlist",
+                                        "Nueva playlist",
+                                        Some(icons::PLAYLISTS),
+                                        ButtonKind::Primary,
+                                        false,
+                                        cx.listener(
+                                            |this: &mut Self, _: &ClickEvent, _window, cx| {
+                                                if !this.new_playlist_open {
+                                                    this.toggle_new_playlist_form(cx);
+                                                }
+                                            },
                                         ),
-                                )
-                                .child(
-                                    div().mt(px(6.0)).child(button(
+                                    ))
+                                    .child(button(
                                         "go-import",
                                         "Ir a Importar",
                                         Some(icons::IMPORT),
-                                        ButtonKind::Primary,
+                                        ButtonKind::Secondary,
                                         false,
-                                        cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
-                                            this.navigate(View::Import, cx);
-                                        }),
+                                        cx.listener(
+                                            |this: &mut Self, _: &ClickEvent, _window, cx| {
+                                                this.navigate(View::Import, cx);
+                                            },
+                                        ),
                                     )),
-                                ),
-                        ),
-                )
-                .into_any_element();
+                            ),
+                    ),
+            );
+            return container.into_any_element();
         }
 
         let selected_id = self.selected_playlist_id;
@@ -1280,6 +1421,8 @@ impl SoniqApp {
             .min_h(px(0.0))
             .w_full()
             .child(header)
+            .child(toolbar)
+            .child(new_form)
             .child(
                 div()
                     .flex()
@@ -1307,6 +1450,93 @@ impl SoniqApp {
                             .bg(theme::border()),
                     )
                     .child(detail),
+            )
+            .into_any_element()
+    }
+
+    fn render_new_playlist_form(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let busy = self.busy.is_some();
+        div()
+            .px(px(24.0))
+            .pb(px(12.0))
+            .flex_shrink_0()
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(780.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .p(px(16.0))
+                    .rounded(px(theme::CONTAINER_RADIUS))
+                    .bg(theme::surface())
+                    .border_1()
+                    .border_color(theme::border())
+                    .child(section_label("NUEVA PLAYLIST"))
+                    .child(hint(
+                        "Se crea una playlist independiente: no modifica las existentes. La carpeta de descarga y el .m3u se crean si no existen.",
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(inspector_label("Título"))
+                            .child(self.new_playlist_title.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(inspector_label("Origen de YouTube (URL)"))
+                            .child(self.new_playlist_url.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(inspector_label("Carpeta de descarga"))
+                            .child(self.new_playlist_folder.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(inspector_label("Archivo .m3u"))
+                            .child(self.new_playlist_m3u.clone()),
+                    )
+                    .child(hint(
+                        "Si dejas la carpeta vacía se usa <Música>/Soniq/<título>. Si dejas el .m3u vacío se usa <carpeta>/<título>.m3u. No se sobrescribe un .m3u existente.",
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(8.0))
+                            .child(button(
+                                "new-playlist-create",
+                                "Crear playlist",
+                                Some(icons::APPROVE),
+                                ButtonKind::Primary,
+                                busy,
+                                cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                                    this.create_new_playlist(cx);
+                                }),
+                            ))
+                            .child(button(
+                                "new-playlist-cancel",
+                                "Cancelar",
+                                None,
+                                ButtonKind::Ghost,
+                                busy,
+                                cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                                    this.toggle_new_playlist_form(cx);
+                                }),
+                            )),
+                    ),
             )
             .into_any_element()
     }
