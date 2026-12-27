@@ -20,7 +20,8 @@ use soniq_core::{
     AUTO_WRITE_THRESHOLD_PCT,
 };
 use soniq_downloader::{
-    DownloadJobSnapshot, DownloadResult, TrackDownloadStatus, YtDlpOptions, YtDlpRunner,
+    DownloadJobSnapshot, DownloadResult, SearchResult, TrackDownloadStatus, YtDlpOptions,
+    YtDlpRunner,
 };
 use soniq_m3u::{path_key, M3uEntry, WriteEntry, WriteOptions};
 use soniq_providers::http_client::{HttpClient, RateLimitedClient};
@@ -33,9 +34,11 @@ use soniq_sync::{compute_mtime_assignments, RemoteTrack, SyncEngine, DEFAULT_INT
 use soniq_tags::{write_tags, TagUpdate, WriteTagOptions};
 use tokio::runtime::Runtime;
 
-/// Vistas de primer nivel de la sidebar. Solo existen estas cuatro.
+/// Vistas de primer nivel de la sidebar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum View {
+    Search,
+    Downloads,
     Playlists,
     Import,
     Logs,
@@ -45,6 +48,8 @@ pub enum View {
 impl View {
     pub fn label(self) -> &'static str {
         match self {
+            View::Search => "Buscar",
+            View::Downloads => "Descargas",
             View::Playlists => "Playlists",
             View::Import => "Importar",
             View::Logs => "Logs",
@@ -54,6 +59,8 @@ impl View {
 
     pub fn key(self) -> &'static str {
         match self {
+            View::Search => "search",
+            View::Downloads => "downloads",
             View::Playlists => "playlists",
             View::Import => "import",
             View::Logs => "logs",
@@ -187,6 +194,11 @@ pub enum BackgroundMessage {
     },
     /// Actualización de progreso/estado de un job de descarga.
     DownloadJob(DownloadJobSnapshot),
+    /// Resultado de una búsqueda/consulta de URL de YouTube.
+    SearchCompleted {
+        query: String,
+        result: Result<Vec<SearchResult>, String>,
+    },
 }
 
 pub fn tone_for_track_status(status: TrackStatus) -> Tone {

@@ -70,7 +70,8 @@ mod tests {
     #[test]
     fn icon_path_and_unknown_paths_behave_predictably() {
         assert_eq!(icon_path(PLAYLISTS).as_ref(), "icons/0.svg");
-        assert!(icon_index_from_path("icons/21.svg").is_none());
+        let out_of_range = format!("icons/{}.svg", ALL.len());
+        assert!(icon_index_from_path(&out_of_range).is_none());
         assert!(Assets.load("icons/desconocido.svg").unwrap().is_none());
         assert!(Assets.load("otro/0.svg").unwrap().is_none());
     }
@@ -125,10 +126,22 @@ pub const ALERT: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24"
 
 pub const INFO: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 11v5"/><path d="M12 8h.01"/></svg>"##;
 
+pub const SEARCH: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-4.2-4.2"/></svg>"##;
+
+pub const DOWNLOAD: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/></svg>"##;
+
+pub const PLAY: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m7 4 12 8-12 8Z"/></svg>"##;
+
+pub const PAUSE: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="5" width="4" height="14"/><rect x="14" y="5" width="4" height="14"/></svg>"##;
+
 /// Lista completa de iconos, usada por el `AssetSource` embebido para resolver
 /// `svg().path("icons/<n>.svg")` sin archivos en disco.
 pub const ALL: &[&[u8]] = &[
     PLAYLISTS,
+    SEARCH,
+    DOWNLOAD,
+    PLAY,
+    PAUSE,
     IMPORT,
     LOGS,
     SETTINGS,

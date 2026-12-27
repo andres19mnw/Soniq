@@ -10,14 +10,17 @@
 //! - inspector derecho colapsable con metadatos reales de playlist y pista;
 //! - barra de estado inferior de 26 px con la ruta de `soniq.db` y el estado.
 
+pub mod download_ui;
 pub mod downloads;
 mod icons;
 mod input;
-mod state;
+mod net;
+pub mod state;
 mod theme;
 
 pub use icons::Assets;
 pub use input::TextInput;
+pub use net::ReqwestHttpClient;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -32,10 +35,10 @@ use gpui::{
     ScrollHandle, SharedString, Stateful, Styled, Window,
 };
 use soniq_core::{MatchCandidate, TrackStatus};
-use soniq_downloader::{DownloadJobManager, DownloadJobSnapshot};
+use soniq_downloader::{DownloadJobManager, DownloadJobSnapshot, SearchResult};
 use soniq_storage::{
-    load_app_settings, save_app_settings, AppSettingsDto, Database, DownloadHistoryEntry,
-    TrackRecord,
+    load_app_settings, load_download_settings, save_app_settings, AppSettingsDto, Database,
+    DownloadHistoryEntry, DownloadSettings, TrackRecord,
 };
 
 use state::{
@@ -152,6 +155,27 @@ pub struct SoniqApp {
     download_jobs_snapshots: HashMap<String, DownloadJobSnapshot>,
     /// Historial persistente de descargas (más reciente primero).
     download_history: Vec<DownloadHistoryEntry>,
+    // --- Búsqueda y descargas (Etapa Y3) ---
+    search_input: Entity<TextInput>,
+    search_loading: bool,
+    search_error: Option<String>,
+    search_results: Option<Vec<SearchResult>>,
+    search_pending_query: Option<String>,
+    search_history: Vec<String>,
+    search_download_target: Option<SearchResult>,
+    search_scroll: ScrollHandle,
+    download_opt_quality: String,
+    download_opt_container: String,
+    download_opt_embed_thumbnail: bool,
+    download_opt_embed_metadata: bool,
+    download_output_dir_input: Entity<TextInput>,
+    download_recent_folders: Vec<String>,
+    folder_browser_open: bool,
+    folder_browser_path: String,
+    folder_browser_parent: Option<String>,
+    folder_browser_folders: Vec<downloads::FolderItem>,
+    folder_browser_error: Option<String>,
+    downloads_scroll: ScrollHandle,
 }
 
 impl SoniqApp {
@@ -176,6 +200,9 @@ impl SoniqApp {
         let mut tracks: Vec<TrackRecord> = Vec::new();
         let mut selected_playlist_id: Option<i64> = None;
         let mut match_threshold = state::DEFAULT_MATCH_THRESHOLD;
+        let mut download_settings = DownloadSettings::default();
+        let mut search_history: Vec<String> = Vec::new();
+        let mut download_recent_folders: Vec<String> = Vec::new();
 
         match Database::open(&db_path) {
             Ok(db) => {
@@ -186,6 +213,18 @@ impl SoniqApp {
                         format!("No se pudieron cargar los ajustes: {error}"),
                     ),
                 }
+                match load_download_settings(&db) {
+                    Ok(loaded) => download_settings = loaded,
+                    Err(error) => startup_log(
+                        LogLevel::Warning,
+                        format!("No se pudieron cargar los ajustes de descarga: {error}"),
+                    ),
+                }
+                search_history =
+                    downloads::list_recent(&db_path, downloads::HISTORY_SEARCH).unwrap_or_default();
+                download_recent_folders =
+                    downloads::list_recent(&db_path, downloads::HISTORY_FOLDER_DOWNLOADS)
+                        .unwrap_or_default();
                 match state::load_match_threshold(&db) {
                     Ok(threshold) => match_threshold = threshold,
                     Err(error) => startup_log(LogLevel::Warning, error),
@@ -293,6 +332,26 @@ impl SoniqApp {
                 cx,
             )
         });
+        let search_input = cx.new(|cx| {
+            TextInput::new(
+                "Buscar canciones, artistas o pega una URL de YouTube",
+                String::new(),
+                cx,
+            )
+        });
+        let default_download_dir = download_recent_folders.first().cloned().unwrap_or_else(|| {
+            std::env::current_dir()
+                .unwrap_or_default()
+                .join("Descargas")
+                .to_string_lossy()
+                .into_owned()
+        });
+        let download_output_dir_input =
+            cx.new(|cx| TextInput::new("carpeta de descarga", default_download_dir, cx));
+        let download_opt_quality = download_settings.quality.clone();
+        let download_opt_container = download_settings.container.clone();
+        let download_opt_embed_thumbnail = download_settings.embed_thumbnail;
+        let download_opt_embed_metadata = download_settings.embed_metadata;
 
         let (tx, rx) = mpsc::channel::<BackgroundMessage>();
 
@@ -312,6 +371,8 @@ impl SoniqApp {
                 entity.update(cx, |app, cx| {
                     if app.pending_modal_track.is_some() {
                         app.close_pending_modal(cx);
+                    } else if app.folder_browser_open {
+                        app.close_folder_browser(cx);
                     }
                 });
             }
@@ -368,6 +429,26 @@ impl SoniqApp {
             download_manager,
             download_jobs_snapshots: HashMap::new(),
             download_history,
+            search_input,
+            search_loading: false,
+            search_error: None,
+            search_results: None,
+            search_pending_query: None,
+            search_history,
+            search_download_target: None,
+            search_scroll: ScrollHandle::new(),
+            download_opt_quality,
+            download_opt_container,
+            download_opt_embed_thumbnail,
+            download_opt_embed_metadata,
+            download_output_dir_input,
+            download_recent_folders,
+            folder_browser_open: false,
+            folder_browser_path: String::new(),
+            folder_browser_parent: None,
+            folder_browser_folders: Vec::new(),
+            folder_browser_error: None,
+            downloads_scroll: ScrollHandle::new(),
         };
         Self::spawn_message_pump(rx, cx);
         app
@@ -855,8 +936,39 @@ impl SoniqApp {
             BackgroundMessage::DownloadJob(snapshot) => {
                 let terminal = snapshot.state.is_terminal();
                 let job_id = snapshot.id.clone();
-                self.download_jobs_snapshots
-                    .insert(job_id.clone(), snapshot);
+                if terminal {
+                    match snapshot.state {
+                        soniq_downloader::JobState::Completed => {
+                            if snapshot.failed > 0 {
+                                self.push_log(
+                                    LogLevel::Warning,
+                                    format!("Descarga con fallos: {}", snapshot.message),
+                                );
+                            } else {
+                                self.push_log(
+                                    LogLevel::Success,
+                                    format!("Descarga completada: {}", snapshot.message),
+                                );
+                            }
+                        }
+                        soniq_downloader::JobState::Failed => self.push_log(
+                            LogLevel::Error,
+                            format!(
+                                "Descarga falló: {}",
+                                snapshot
+                                    .error
+                                    .clone()
+                                    .unwrap_or_else(|| snapshot.message.clone())
+                            ),
+                        ),
+                        soniq_downloader::JobState::Cancelled => self.push_log(
+                            LogLevel::Warning,
+                            format!("Descarga cancelada: {}", snapshot.message),
+                        ),
+                        _ => {}
+                    }
+                }
+                self.download_jobs_snapshots.insert(job_id, snapshot);
                 if terminal {
                     match downloads::load_history(&self.db_path) {
                         Ok(history) => self.download_history = history,
@@ -864,6 +976,23 @@ impl SoniqApp {
                     }
                 }
                 cx.notify();
+            }
+            BackgroundMessage::SearchCompleted { query, result } => {
+                if self.search_pending_query.as_deref() == Some(query.as_str()) {
+                    self.search_pending_query = None;
+                    self.search_loading = false;
+                    match result {
+                        Ok(results) => {
+                            self.search_error = None;
+                            self.search_results = Some(results);
+                        }
+                        Err(error) => {
+                            self.search_results = None;
+                            self.search_error = Some(error);
+                        }
+                    }
+                    cx.notify();
+                }
             }
         }
     }
@@ -1446,6 +1575,18 @@ impl SoniqApp {
                     .gap(px(2.0))
                     .px(px(10.0))
                     .child(nav_item(
+                        View::Search,
+                        icons::SEARCH,
+                        self.view == View::Search,
+                        cx,
+                    ))
+                    .child(nav_item(
+                        View::Downloads,
+                        icons::DOWNLOAD,
+                        self.view == View::Downloads,
+                        cx,
+                    ))
+                    .child(nav_item(
                         View::Playlists,
                         icons::PLAYLISTS,
                         self.view == View::Playlists,
@@ -1541,6 +1682,8 @@ impl SoniqApp {
 
     fn render_view(&mut self, cx: &mut Context<Self>) -> AnyElement {
         match self.view {
+            View::Search => self.render_search(cx),
+            View::Downloads => self.render_downloads(cx),
             View::Playlists => self.render_playlists(cx),
             View::Import => self.render_import(cx),
             View::Logs => self.render_logs(cx),
@@ -3710,6 +3853,7 @@ impl Render for SoniqApp {
             None
         };
         let pending_modal = self.render_pending_modal(cx);
+        let folder_browser = self.render_folder_browser(cx);
 
         div()
             .relative()
@@ -3743,6 +3887,7 @@ impl Render for SoniqApp {
             )
             .child(status_bar)
             .when_some(pending_modal, |el, modal| el.child(modal))
+            .when_some(folder_browser, |el, modal| el.child(modal))
     }
 }
 
