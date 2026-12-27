@@ -116,6 +116,8 @@ pub struct SoniqApp {
     /// Candidatos del último re-escaneo (top-5) y a qué pista pertenecen.
     inspector_candidates: Option<Vec<MatchCandidate>>,
     inspector_candidate_video_id: Option<String>,
+    /// Proveedor del candidato aplicado a la pista seleccionada (si existe).
+    inspector_provider: Option<String>,
     /// Señal de cancelación para la descarga en curso (una sola corrida a la vez).
     download_cancelled: Option<Arc<AtomicBool>>,
 }
@@ -268,6 +270,7 @@ impl SoniqApp {
             inspector_edit_album,
             inspector_candidates: None,
             inspector_candidate_video_id: None,
+            inspector_provider: None,
             download_cancelled: None,
         };
         Self::spawn_message_pump(rx, cx);
@@ -359,6 +362,13 @@ impl SoniqApp {
         self.tracks.iter().find(|track| track.video_id == selected)
     }
 
+    fn refresh_inspector_provider(&mut self, db: &Database) {
+        self.inspector_provider = self
+            .selected_track_id
+            .as_deref()
+            .and_then(|video_id| state::load_track_provider(db, video_id).ok().flatten());
+    }
+
     fn reload_tracks_in(&mut self, db: &Database) {
         match self.selected_playlist_id {
             Some(playlist_id) => match load_tracks(db, playlist_id) {
@@ -369,12 +379,14 @@ impl SoniqApp {
                         }
                     }
                     self.tracks = tracks;
+                    self.refresh_inspector_provider(db);
                 }
                 Err(error) => self.push_log(LogLevel::Error, error),
             },
             None => {
                 self.tracks.clear();
                 self.selected_track_id = None;
+                self.inspector_provider = None;
             }
         }
     }
@@ -430,6 +442,10 @@ impl SoniqApp {
         self.selected_track_id = Some(video_id);
         if let Some(track) = self.selected_track().cloned() {
             self.set_inspector_edit_fields(&track, cx);
+        }
+        match Database::open(&self.db_path) {
+            Ok(db) => self.refresh_inspector_provider(&db),
+            Err(_) => self.inspector_provider = None,
         }
         cx.notify();
     }
@@ -2440,8 +2456,14 @@ impl SoniqApp {
                             )
                             .child(inspector_field(
                                 "Proveedor de match",
-                                "No registrado",
-                                theme::text_secondary(),
+                                self.inspector_provider
+                                    .as_deref()
+                                    .unwrap_or("No registrado"),
+                                if self.inspector_provider.is_some() {
+                                    theme::text()
+                                } else {
+                                    theme::text_secondary()
+                                },
                                 false,
                             ))
                             .child(inspector_field(

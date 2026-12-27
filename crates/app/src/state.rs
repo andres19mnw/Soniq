@@ -285,6 +285,27 @@ pub fn youtube_url_key(playlist_id: i64) -> String {
     format!("app.playlist.{playlist_id}.youtube_url")
 }
 
+/// Clave de `app_settings` para el proveedor con el que se aplicó el match.
+pub fn track_provider_key(video_id: &str) -> String {
+    format!("app.track.{video_id}.provider")
+}
+
+/// Persiste el proveedor del candidato aplicado a una pista.
+pub fn set_track_provider(db: &mut Database, video_id: &str, provider: &str) -> Result<(), String> {
+    let provider = provider.trim();
+    if provider.is_empty() {
+        return Ok(());
+    }
+    set_setting(db, &track_provider_key(video_id), provider)
+        .map_err(|error| format!("no se pudo guardar el proveedor de {video_id}: {error}"))
+}
+
+/// Lee el proveedor del candidato aplicado a una pista (si existe).
+pub fn load_track_provider(db: &Database, video_id: &str) -> Result<Option<String>, String> {
+    get_setting(db, &track_provider_key(video_id))
+        .map_err(|error| format!("no se pudo leer el proveedor de {video_id}: {error}"))
+}
+
 /// Clave de `app_settings` para el umbral de coincidencia de metadatos.
 pub const KEY_MATCH_THRESHOLD: &str = "app.match_threshold";
 /// Umbral por defecto (paridad estricta `> 80` con `core::matcher::AUTO_WRITE_THRESHOLD_PCT`).
@@ -746,7 +767,7 @@ fn run_fetch_sync(
     let downloaded_count = if dry_run {
         0
     } else {
-        process_new_pending_downloads(&db, &playlist, &remote, yt_dlp, cancelled, tx)?
+        process_new_pending_downloads(&mut db, &playlist, &remote, yt_dlp, cancelled, tx)?
     };
 
     let (appended, stamped) = if dry_run {
@@ -1501,7 +1522,7 @@ pub fn spawn_update_deps(
 /// letras, renombra a `Artista - Título.m4a` y actualiza el registro como
 /// `Downloaded`. Los `cover_bytes` y `lyrics` ya deben estar resueltos.
 fn apply_candidate_to_track(
-    db: &Database,
+    db: &mut Database,
     track: &TrackRecord,
     pick: &MatchCandidate,
     cover_bytes: Option<Vec<u8>>,
@@ -1624,6 +1645,9 @@ fn apply_candidate_to_track(
     };
     db.upsert_track(&track_record)
         .map_err(|error| format!("no se pudo actualizar la pista: {error}"))?;
+    if let Err(error) = set_track_provider(db, &track.video_id, pick.source.as_str()) {
+        send_log(tx, LogLevel::Warning, error);
+    }
 
     send_log(
         tx,
@@ -1771,7 +1795,7 @@ fn sleep_cancellable(total_ms: u64, cancelled: &AtomicBool) -> bool {
 ///
 /// `cancelled` permite abortar la corrida entre pistas (una sola corrida a la vez).
 fn process_new_pending_downloads(
-    db: &Database,
+    db: &mut Database,
     playlist: &PlaylistRecord,
     remote: &[RemoteTrack],
     yt_dlp: &str,
@@ -1796,6 +1820,13 @@ fn process_new_pending_downloads(
         )
     })?;
 
+    let cookies_path = get_setting(db, KEY_COOKIES_TXT)
+        .ok()
+        .flatten()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .filter(|path| path.is_file());
     let options = YtDlpOptions {
         executable: PathBuf::from(yt_dlp),
         output_dir: output_dir.clone(),
@@ -1803,6 +1834,7 @@ fn process_new_pending_downloads(
         embed_metadata: false,
         embed_thumbnail: false,
         retries: 0, // la app gestiona los reintentos con backoff/jitter (Etapa 8)
+        cookies: cookies_path,
         ..YtDlpOptions::default()
     };
     let runner = YtDlpRunner::new(options);
@@ -2056,7 +2088,7 @@ fn process_new_pending_downloads(
 /// `Pending` (sin borrar nada) y vuelve a ejecutar la descarga + metadatos.
 /// Respeta la señal de cancelación entre pistas.
 pub fn retry_failed_downloads(
-    db: &Database,
+    db: &mut Database,
     playlist: &PlaylistRecord,
     remote: &[RemoteTrack],
     yt_dlp: &str,
@@ -2108,7 +2140,7 @@ pub fn spawn_download(
 ) {
     thread::spawn(move || {
         let result = (|| -> Result<String, String> {
-            let db = open_db(&db_path)?;
+            let mut db = open_db(&db_path)?;
             let playlist = db
                 .get_playlist(playlist_id)
                 .map_err(|error| format!("no se pudo leer la playlist: {error}"))?
@@ -2118,14 +2150,11 @@ pub fn spawn_download(
                     .map_err(|error| format!("no se pudo leer la configuración: {error}"))?
                     .unwrap_or_default(),
             );
-            // `yt-dlp` puede no tener soporte de cookies en `YtDlpRunner::download`
-            // (crate `downloader`): se documenta que las pistas que exigen login
-            // deben reintentarse tras un fetch con cookies válidas.
-            let _cookies = get_setting(&db, KEY_COOKIES_TXT).ok().flatten();
             // Sin re-fetch de YouTube: se reintenta con los títulos almacenados
             // en la DB (process_new_pending_downloads usa track.title como fallback).
             let remote: Vec<RemoteTrack> = Vec::new();
-            let count = retry_failed_downloads(&db, &playlist, &remote, &yt_dlp, &cancelled, &tx)?;
+            let count =
+                retry_failed_downloads(&mut db, &playlist, &remote, &yt_dlp, &cancelled, &tx)?;
             let (appended, stamped) = finalize_new_tracks(&db, &playlist, &remote, &tx)?;
             Ok(format!(
                 "Reintento de fallidas completado: {count} pista(s) procesada(s), \
@@ -2215,7 +2244,7 @@ pub fn apply_manual_edit(
 /// Aplica un candidato elegido en la revisión manual: descarga portada, obtiene
 /// letras, escribe tags, renombra a `Artista - Título.m4a` y marca `Downloaded`.
 pub fn apply_manual_candidate(
-    db: &Database,
+    db: &mut Database,
     track: &TrackRecord,
     pick: &MatchCandidate,
     tx: &Sender<BackgroundMessage>,
@@ -2265,7 +2294,7 @@ pub fn apply_manual_candidate(
 /// Permite salir de `Pending` (needs_review) cuando la pista ya es correcta y
 /// no se quiere elegir un candidato del re-escaneo.
 pub fn accept_manual_metadata(
-    db: &Database,
+    db: &mut Database,
     track: &TrackRecord,
     title: String,
     artist: String,
@@ -2304,12 +2333,12 @@ pub fn spawn_accept_metadata(
 ) {
     thread::spawn(move || {
         let result = (|| -> Result<String, String> {
-            let db = open_db(&db_path)?;
+            let mut db = open_db(&db_path)?;
             let track = db
                 .get_track(&video_id)
                 .map_err(|error| format!("no se pudo leer la pista: {error}"))?
                 .ok_or_else(|| format!("la pista {video_id} no existe"))?;
-            accept_manual_metadata(&db, &track, title, artist, album, &tx)
+            accept_manual_metadata(&mut db, &track, title, artist, album, &tx)
                 .map(|_| format!("Metadatos aceptados para '{video_id}'."))
         })();
         let _ = tx.send(BackgroundMessage::MetadataApplied { video_id, result });
@@ -2346,12 +2375,12 @@ pub fn spawn_apply_candidate(
 ) {
     thread::spawn(move || {
         let result = (|| -> Result<String, String> {
-            let db = open_db(&db_path)?;
+            let mut db = open_db(&db_path)?;
             let track = db
                 .get_track(&video_id)
                 .map_err(|error| format!("no se pudo leer la pista: {error}"))?
                 .ok_or_else(|| format!("la pista {video_id} no existe"))?;
-            apply_manual_candidate(&db, &track, &pick, &tx)
+            apply_manual_candidate(&mut db, &track, &pick, &tx)
                 .map(|_| format!("Metadatos aplicados a '{video_id}'."))
         })();
         let _ = tx.send(BackgroundMessage::MetadataApplied { video_id, result });

@@ -34,6 +34,8 @@ pub struct YtDlpOptions {
     pub timeout_secs: u64,
     /// Número de reintentos.
     pub retries: u32,
+    /// Archivo `cookies.txt` opcional para vídeos que requieren sesión.
+    pub cookies: Option<PathBuf>,
 }
 
 impl Default for YtDlpOptions {
@@ -48,6 +50,7 @@ impl Default for YtDlpOptions {
             filename_template: "{title} [{video_id}]".to_string(),
             timeout_secs: 300,
             retries: 2,
+            cookies: None,
         }
     }
 }
@@ -120,7 +123,7 @@ impl YtDlpRunner {
         let output_path_str = output_path.to_string_lossy().to_string();
         let url_str = format!("https://www.youtube.com/watch?v={video_id}");
 
-        let args: Vec<String> = vec![
+        let mut args: Vec<String> = vec![
             "--no-playlist".to_string(),
             "--no-warnings".to_string(),
             "--newline".to_string(),
@@ -128,8 +131,12 @@ impl YtDlpRunner {
             json_progress_template().to_string(),
             "-o".to_string(),
             output_path_str,
-            url_str,
         ];
+        if let Some(cookies) = self.options.cookies.as_deref().filter(|path| path.is_file()) {
+            args.push("--cookies".to_string());
+            args.push(cookies.to_string_lossy().into_owned());
+        }
+        args.push(url_str);
 
         let mut args_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
 
@@ -193,7 +200,15 @@ impl YtDlpRunner {
                     .map(|m| m.len() as i64);
                 break;
             } else {
-                last_error = Some(format!("código de salida {:?}", output.status_code));
+                let stderr_summary = summarize_stderr(&output.stderr);
+                last_error = Some(if stderr_summary.is_empty() {
+                    format!("código de salida {:?}", output.status_code)
+                } else {
+                    format!(
+                        "código de salida {:?}: {stderr_summary}",
+                        output.status_code
+                    )
+                });
                 if attempt == self.options.retries {
                     status = TrackDownloadStatus::Failed;
                 }
@@ -263,6 +278,29 @@ fn json_progress_template() -> &'static str {
     r#"{"status":"%(status)s","downloaded_bytes":%(downloaded_bytes)s,"total_bytes":%(total_bytes)s,"speed":%(speed)s,"eta":%(eta)s}"#
 }
 
+/// Resume el `stderr` de `yt-dlp` para `DownloadResult.last_error`.
+///
+/// Conserva las últimas líneas (donde `yt-dlp` imprime el `ERROR:`) y limita
+/// la longitud para no ensuciar la base de datos.
+fn summarize_stderr(stderr: &str) -> String {
+    let lines: Vec<&str> = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return String::new();
+    }
+    let start = lines.len().saturating_sub(3);
+    let tail = lines[start..].join(" | ");
+    if tail.chars().count() <= 600 {
+        tail
+    } else {
+        let skip = tail.chars().count() - 600;
+        tail.chars().skip(skip).collect()
+    }
+}
+
 impl Default for YtDlpRunner {
     fn default() -> Self {
         Self::new(YtDlpOptions::default())
@@ -282,6 +320,19 @@ mod tests {
         assert!(opts.embed_thumbnail);
         assert_eq!(opts.timeout_secs, 300);
         assert_eq!(opts.retries, 2);
+        assert!(opts.cookies.is_none());
+    }
+
+    #[test]
+    fn summarize_stderr_keeps_last_lines() {
+        let raw = "WARNING: algo\nERROR: [youtube] abc: Video unavailable\n";
+        assert_eq!(
+            summarize_stderr(raw),
+            "WARNING: algo | ERROR: [youtube] abc: Video unavailable"
+        );
+        assert_eq!(summarize_stderr("   \n\n"), "");
+        let long = "x".repeat(1000);
+        assert_eq!(summarize_stderr(&long).chars().count(), 600);
     }
 
     #[test]

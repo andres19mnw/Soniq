@@ -6,6 +6,7 @@
 use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
+use soniq_core::TrackStatus;
 use soniq_storage::TrackRecord;
 
 /// Información de una pista remota obtenida de YouTube.
@@ -63,8 +64,13 @@ pub fn classify(
     // Clasificar pistas remotas
     for rt in remote {
         seen_remote.insert(rt.video_id.clone());
+        let local_track = local_tracks.get(&rt.video_id);
         let classification = if approved_video_ids.contains(&rt.video_id) {
             TrackClassification::AlreadyApproved
+        } else if local_track.is_some_and(|local| local.status == TrackStatus::Failed) {
+            // Una pista que falló al descargarse/procesarse sigue en remoto y no
+            // está aprobada: se reporta como `Failed` (no se re-encola como nueva).
+            TrackClassification::Failed
         } else {
             TrackClassification::NewPending
         };
@@ -228,6 +234,27 @@ mod tests {
 
         let gone = result.iter().find(|c| c.video_id == "vid_gone").unwrap();
         assert_eq!(gone.classification, TrackClassification::MissingRemote);
+    }
+
+    #[test]
+    fn classify_failed_when_local_failed_and_still_in_remote() {
+        let remote = vec![RemoteTrack {
+            video_id: "vid_fail".to_string(),
+            title: "Fail".to_string(),
+            artist: None,
+            duration_ms: None,
+            yt_position: None,
+        }];
+        let approved = HashSet::new();
+        let mut local = HashMap::new();
+        let mut track = make_track("vid_fail", "Fail");
+        track.status = TrackStatus::Failed;
+        local.insert("vid_fail".to_string(), track);
+
+        let result = classify(&remote, &approved, &local, &HashSet::new());
+
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].classification, TrackClassification::Failed);
     }
 
     #[test]

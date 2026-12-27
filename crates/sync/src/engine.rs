@@ -279,8 +279,17 @@ impl<'a> SyncEngine<'a> {
                         .upsert_playlist_track(playlist_id, &c.video_id, None, true)?;
                 }
                 TrackClassification::Failed => {
+                    // Conservar el motivo real del fallo si la pista ya lo traía.
+                    let reason = c
+                        .local
+                        .as_ref()
+                        .and_then(|local| local.last_error.as_deref())
+                        .unwrap_or("error de procesamiento de la pista");
                     self.db
-                        .mark_track_failed(&c.video_id, Some("error de sincronización"), updated_at)?;
+                        .mark_track_failed(&c.video_id, Some(reason), updated_at)?;
+                    let _ = self
+                        .db
+                        .upsert_playlist_track(playlist_id, &c.video_id, None, true);
                 }
             }
         }
@@ -418,6 +427,31 @@ mod tests {
         // (Verificar indirectamente: la pista sigue existiendo, no se borró.)
         let track2 = db.get_track("vid_gone").unwrap().unwrap();
         assert!(track2.local_path.is_none());
+    }
+
+    #[test]
+    fn sync_reports_failed_track_and_preserves_reason() {
+        let mut db = setup_test_db();
+        add_remote_track(&db, "vid_fail", "Fail");
+        db.mark_track_failed("vid_fail", Some("Video unavailable"), now_unix_ms())
+            .unwrap();
+
+        let remote = vec![RemoteTrack {
+            video_id: "vid_fail".to_string(),
+            title: "Fail".to_string(),
+            artist: None,
+            duration_ms: None,
+            yt_position: None,
+        }];
+        let mut engine = SyncEngine::new(&mut db);
+        let result = engine.sync_playlist(1, &remote).unwrap();
+
+        assert_eq!(result.failed_count, 1);
+        assert_eq!(result.new_pending_count, 0);
+
+        let track = db.get_track("vid_fail").unwrap().unwrap();
+        assert_eq!(track.status, TrackStatus::Failed);
+        assert_eq!(track.last_error.as_deref(), Some("Video unavailable"));
     }
 
     #[test]
