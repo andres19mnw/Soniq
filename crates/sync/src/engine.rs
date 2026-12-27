@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde::Serialize;
 use soniq_core::{now_unix_ms, LyricsStatus, SyncRunStatus, TrackStatus};
-use soniq_storage::{SnapshotEntry, TrackRecord, Database, Result, StorageError};
+use soniq_storage::{Database, Result, SnapshotEntry, StorageError, TrackRecord};
 
 use crate::diff::{classify, RemoteTrack, TrackClassification};
 use crate::mtime::compute_mtime_assignments;
@@ -151,7 +151,8 @@ impl<'a> SyncEngine<'a> {
         };
         let summary_json = serde_json::to_string(&result).ok();
 
-        self.db.finish_sync_run(run_id, status, now_unix_ms(), summary_json.as_deref())?;
+        self.db
+            .finish_sync_run(run_id, status, now_unix_ms(), summary_json.as_deref())?;
 
         Ok(result)
     }
@@ -177,11 +178,9 @@ impl<'a> SyncEngine<'a> {
         // Leer el .m3u actual para obtener el orden y las entradas.
         let m3u_path = std::path::Path::new(&playlist.m3u_path);
         let entries = if m3u_path.exists() {
-            let m3u_entries = soniq_m3u::parse_file(m3u_path).map_err(|e| {
-                StorageError::Io {
-                    path: m3u_path.to_path_buf(),
-                    source: std::io::Error::new(std::io::ErrorKind::Other, e.to_string()),
-                }
+            let m3u_entries = soniq_m3u::parse_file(m3u_path).map_err(|e| StorageError::Io {
+                path: m3u_path.to_path_buf(),
+                source: std::io::Error::new(std::io::ErrorKind::Other, e.to_string()),
             })?;
             m3u_entries
                 .into_iter()
@@ -200,12 +199,9 @@ impl<'a> SyncEngine<'a> {
         };
 
         let updated_at = now_unix_ms();
-        let snapshot_id = self.db.create_snapshot(
-            playlist_id,
-            updated_at,
-            notes,
-            &entries,
-        )?;
+        let snapshot_id = self
+            .db
+            .create_snapshot(playlist_id, updated_at, notes, &entries)?;
 
         // Actualizar playlist_tracks para reflejar las entradas del snapshot.
         for entry in &entries {
@@ -231,13 +227,24 @@ impl<'a> SyncEngine<'a> {
     ) -> Result<()> {
         let updated_at = now_unix_ms();
         let mtime_map: HashMap<String, i64> = mtime_assignments.iter().cloned().collect();
+        let mut remote_index = 0i64;
 
         for c in classified {
+            // Posición en el orden actual de YouTube. Si el JSON remoto no
+            // trae `yt_position`, se usa el índice de aparición en la lista.
+            let remote_position = c.remote.as_ref().map(|remote| {
+                let position = remote.yt_position.unwrap_or(remote_index);
+                remote_index += 1;
+                position
+            });
             match c.classification {
                 TrackClassification::MissingRemote => {
                     // Marcar como missing sin borrar nada.
-                    self.db
-                        .mark_track_missing(&c.video_id, Some("no está en la playlist remota actual"), updated_at)?;
+                    self.db.mark_track_missing(
+                        &c.video_id,
+                        Some("no está en la playlist remota actual"),
+                        updated_at,
+                    )?;
                     // Marcar como no actual en YouTube (conservar la fila).
                     let _ = self
                         .db
@@ -269,12 +276,18 @@ impl<'a> SyncEngine<'a> {
                         };
                         self.db.upsert_track(&track)?;
                     }
-                    // Asegurar membresía en playlist_tracks.
-                    self.db
-                        .upsert_playlist_track(playlist_id, &c.video_id, None, true)?;
+                    // Asegurar membresía en playlist_tracks conservando la
+                    // posición remota para ordenar el `.m3u` y los `mtime`.
+                    self.db.upsert_playlist_track(
+                        playlist_id,
+                        &c.video_id,
+                        remote_position,
+                        true,
+                    )?;
                 }
                 TrackClassification::AlreadyApproved => {
-                    // Reafirmar membresía sin reordenar.
+                    // Reafirmar membresía sin reordenar: `None` conserva la
+                    // posición existente gracias al COALESCE del upsert.
                     self.db
                         .upsert_playlist_track(playlist_id, &c.video_id, None, true)?;
                 }
@@ -287,9 +300,12 @@ impl<'a> SyncEngine<'a> {
                         .unwrap_or("error de procesamiento de la pista");
                     self.db
                         .mark_track_failed(&c.video_id, Some(reason), updated_at)?;
-                    let _ = self
-                        .db
-                        .upsert_playlist_track(playlist_id, &c.video_id, None, true);
+                    let _ = self.db.upsert_playlist_track(
+                        playlist_id,
+                        &c.video_id,
+                        remote_position,
+                        true,
+                    );
                 }
             }
         }
@@ -316,11 +332,7 @@ impl<'a> SyncEngine<'a> {
 ///
 /// Útil desde la CLI cuando solo se necesita la operación de aprobación sin
 /// ejecutar un diff previo.
-pub fn approve_snapshot(
-    db: &mut Database,
-    playlist_id: i64,
-    notes: Option<&str>,
-) -> Result<i64> {
+pub fn approve_snapshot(db: &mut Database, playlist_id: i64, notes: Option<&str>) -> Result<i64> {
     let mut engine = SyncEngine::new(db);
     engine.approve_snapshot(playlist_id, notes)
 }
@@ -349,8 +361,8 @@ mod tests {
     }
 
     fn add_remote_track(db: &Database, video_id: &str, title: &str) {
-        use soniq_storage::TrackRecord;
         use soniq_core::TrackStatus;
+        use soniq_storage::TrackRecord;
 
         let track = TrackRecord {
             video_id: video_id.to_string(),
@@ -491,7 +503,9 @@ mod tests {
             extinf_title: "Song 1".to_string(),
             is_locked: true,
         }];
-        let _snapshot_id = db.create_snapshot(1, now, Some("initial"), &entries).unwrap();
+        let _snapshot_id = db
+            .create_snapshot(1, now, Some("initial"), &entries)
+            .unwrap();
 
         // Agregar vid1 a local manifest.
         add_remote_track(&db, "vid1", "Song 1");
@@ -595,7 +609,9 @@ mod tests {
             extinf_title: "Song 1".to_string(),
             is_locked: true,
         }];
-        let _snapshot_id = db.create_snapshot(1, now, Some("initial"), &entries).unwrap();
+        let _snapshot_id = db
+            .create_snapshot(1, now, Some("initial"), &entries)
+            .unwrap();
 
         let remote = vec![
             RemoteTrack {

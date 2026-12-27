@@ -80,12 +80,7 @@ impl YtDlpRunner {
     pub fn get_video_info(&self, url: &str) -> Result<YtDlpVideoInfo, DownloadError> {
         let output = run_silent(
             &self.options.executable.to_string_lossy(),
-            &[
-                "--dump-json",
-                "--no-playlist",
-                "--no-warnings",
-                url,
-            ],
+            &["--dump-json", "--no-playlist", "--no-warnings", url],
             Some(Duration::from_secs(30)),
         )?;
 
@@ -96,12 +91,11 @@ impl YtDlpRunner {
             });
         }
 
-        let info: YtDlpVideoInfo = serde_json::from_str(&output.stdout).map_err(|e| {
-            DownloadError::Process {
+        let info: YtDlpVideoInfo =
+            serde_json::from_str(&output.stdout).map_err(|e| DownloadError::Process {
                 tool: "yt-dlp".to_string(),
                 message: format!("JSON inválido: {e}"),
-            }
-        })?;
+            })?;
 
         Ok(info)
     }
@@ -116,10 +110,10 @@ impl YtDlpRunner {
         title: &str,
         _progress_callback: Option<&mut dyn FnMut(DownloadProgress)>,
     ) -> DownloadResult {
-        let output_path = self.options.output_dir.join(format!(
-            "%(title)s [{}].%(ext)s",
-            video_id
-        ));
+        let output_path = self
+            .options
+            .output_dir
+            .join(format!("%(title)s [{}].%(ext)s", video_id));
         let output_path_str = output_path.to_string_lossy().to_string();
         let url_str = format!("https://www.youtube.com/watch?v={video_id}");
 
@@ -132,7 +126,12 @@ impl YtDlpRunner {
             "-o".to_string(),
             output_path_str,
         ];
-        if let Some(cookies) = self.options.cookies.as_deref().filter(|path| path.is_file()) {
+        if let Some(cookies) = self
+            .options
+            .cookies
+            .as_deref()
+            .filter(|path| path.is_file())
+        {
             args.push("--cookies".to_string());
             args.push(cookies.to_string_lossy().into_owned());
         }
@@ -226,6 +225,10 @@ impl YtDlpRunner {
     }
 
     /// Selector de formato de audio según calidad y contenedor.
+    ///
+    /// Cada filtro de `yt-dlp` acepta un único `ext=<valor>` dentro de sus
+    /// corchetes; las alternativas se separan con `/`. Construir
+    /// `bestaudio[ext=m4a/mp4/aac]` es inválido (`Invalid filter specification`).
     fn format_selector(&self) -> String {
         let quality_bitrate = match self.options.quality.as_str() {
             "high" => "160k",
@@ -234,22 +237,29 @@ impl YtDlpRunner {
             _ => "", // best: sin objetivo de bitrate
         };
 
-        let container_pref = match self.options.container.as_str() {
-            "m4a" => "m4a/mp4/aac",
-            "opus" => "opus/webm",
-            "original" => "",
-            _ => "m4a/mp4/aac", // auto
+        let container_exts: &[&str] = match self.options.container.as_str() {
+            "m4a" => &["m4a", "mp4", "aac"],
+            "opus" => &["opus", "webm"],
+            "original" => &[],
+            _ => &["m4a", "mp4", "aac"], // auto
         };
 
-        if container_pref.is_empty() {
-            format!("bestaudio/best")
-        } else if !quality_bitrate.is_empty() {
-            format!(
-                "bestaudio[ext={container_pref}]/bestaudio[abr>={quality_bitrate}]/bestaudio/best"
-            )
-        } else {
-            format!("bestaudio[ext={container_pref}]/bestaudio/best")
+        if container_exts.is_empty() {
+            return "bestaudio/best".to_string();
         }
+
+        let mut alternatives: Vec<String> = Vec::new();
+        if !quality_bitrate.is_empty() {
+            for ext in container_exts {
+                alternatives.push(format!("bestaudio[ext={ext}][abr>={quality_bitrate}]"));
+            }
+        }
+        for ext in container_exts {
+            alternatives.push(format!("bestaudio[ext={ext}]"));
+        }
+        alternatives.push("bestaudio".to_string());
+        alternatives.push("best".to_string());
+        alternatives.join("/")
     }
 
     /// Busca el archivo descargado para un video_id en el directorio de salida.
@@ -345,6 +355,10 @@ mod tests {
         let runner = YtDlpRunner::new(opts);
         let selector = runner.format_selector();
         assert!(selector.contains("bestaudio"));
+        assert_eq!(
+            selector,
+            "bestaudio[ext=m4a]/bestaudio[ext=mp4]/bestaudio[ext=aac]/bestaudio/best"
+        );
     }
 
     #[test]
@@ -356,8 +370,45 @@ mod tests {
         };
         let runner = YtDlpRunner::new(opts);
         let selector = runner.format_selector();
-        assert!(selector.contains("160k"));
-        assert!(selector.contains("m4a/mp4/aac"));
+        assert_eq!(
+            selector,
+            concat!(
+                "bestaudio[ext=m4a][abr>=160k]/bestaudio[ext=mp4][abr>=160k]/",
+                "bestaudio[ext=aac][abr>=160k]/bestaudio[ext=m4a]/bestaudio[ext=mp4]/",
+                "bestaudio[ext=aac]/bestaudio/best"
+            )
+        );
+    }
+
+    #[test]
+    fn format_selector_filters_are_valid_yt_dlp_syntax() {
+        for container in ["auto", "m4a", "opus"] {
+            for quality in ["best", "high", "medium", "low"] {
+                let opts = YtDlpOptions {
+                    quality: quality.to_string(),
+                    container: container.to_string(),
+                    ..Default::default()
+                };
+                let selector = YtDlpRunner::new(opts).format_selector();
+                for alternative in selector.split('/') {
+                    // Un filtro nunca debe contener otro `ext=` ni una lista
+                    // dentro de los corchetes (p. ej. `ext=m4a/mp4/aac`).
+                    let Some(start) = alternative.find('[') else {
+                        continue;
+                    };
+                    let Some(end) = alternative[start..].find(']') else {
+                        panic!("filtro sin cerrar en '{alternative}'");
+                    };
+                    let filter = &alternative[start + 1..start + end];
+                    assert_eq!(
+                        filter.matches("ext=").count(),
+                        1,
+                        "filtro inválido en '{alternative}'"
+                    );
+                    assert!(!filter.contains('/'), "filtro inválido en '{alternative}'");
+                }
+            }
+        }
     }
 
     #[test]
@@ -396,7 +447,9 @@ mod tests {
     #[test]
     fn download_error_is_retryable() {
         use crate::error::ErrorClass;
-        let err = DownloadError::Classified { class: ErrorClass::Retryable };
+        let err = DownloadError::Classified {
+            class: ErrorClass::Retryable,
+        };
         assert!(err.is_retryable());
         assert!(!err.is_permanent());
     }

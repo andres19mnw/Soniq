@@ -1,10 +1,10 @@
 //! Playlists, snapshots aprobados, membresía de pistas y recientes.
 
+use std::collections::HashMap;
+
 use rusqlite::{params, OptionalExtension, Row};
 
-use crate::models::{
-    PlaylistRecord, RecentPlaylist, Snapshot, SnapshotEntry, SnapshotRecord,
-};
+use crate::models::{PlaylistRecord, RecentPlaylist, Snapshot, SnapshotEntry, SnapshotRecord};
 use crate::{Database, Result};
 
 const PLAYLIST_COLUMNS: &str =
@@ -93,7 +93,8 @@ impl Database {
 
     /// Lista todas las playlists ordenadas por título.
     pub fn list_playlists(&self) -> Result<Vec<PlaylistRecord>> {
-        let sql = format!("SELECT {PLAYLIST_COLUMNS} FROM playlists ORDER BY title COLLATE NOCASE ASC");
+        let sql =
+            format!("SELECT {PLAYLIST_COLUMNS} FROM playlists ORDER BY title COLLATE NOCASE ASC");
         let mut statement = self.connection().prepare(&sql)?;
         let rows = statement.query_map([], playlist_from_row)?;
         let mut playlists = Vec::new();
@@ -129,11 +130,31 @@ impl Database {
             "INSERT INTO playlist_tracks (playlist_id, video_id, yt_position, in_yt_current) \
              VALUES (?1, ?2, ?3, ?4) \
              ON CONFLICT(playlist_id, video_id) DO UPDATE SET \
-                 yt_position = excluded.yt_position, \
+                 yt_position = COALESCE(excluded.yt_position, playlist_tracks.yt_position), \
                  in_yt_current = excluded.in_yt_current",
             params![playlist_id, video_id, yt_position, in_yt_current as i64],
         )?;
         Ok(())
+    }
+
+    /// Posiciones conocidas (`yt_position`) de las pistas de una playlist.
+    ///
+    /// Las pistas sin posición persistida se omiten. Sirve como respaldo cuando
+    /// no hay un estado remoto fresco (por ejemplo al reintentar fallidas).
+    pub fn playlist_track_positions(&self, playlist_id: i64) -> Result<HashMap<String, i64>> {
+        let mut statement = self.connection().prepare(
+            "SELECT video_id, yt_position FROM playlist_tracks \
+             WHERE playlist_id = ?1 AND yt_position IS NOT NULL",
+        )?;
+        let rows = statement.query_map([playlist_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        let mut positions = HashMap::new();
+        for row in rows {
+            let (video_id, position) = row?;
+            positions.insert(video_id, position);
+        }
+        Ok(positions)
     }
 
     /// Marca si una pista sigue presente en YouTube (nunca elimina la fila).

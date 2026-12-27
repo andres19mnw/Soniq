@@ -25,9 +25,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    div, prelude::*, px, svg, AnyElement, App, ClickEvent, Context, Div, Entity, FontWeight, Hsla,
-    InteractiveElement, IntoElement, ParentElement, Render, ScrollHandle, SharedString, Stateful,
-    Styled, Window,
+    actions, div, prelude::*, px, svg, AnyElement, App, ClickEvent, Context, Div, Entity,
+    FontWeight, Hsla, InteractiveElement, IntoElement, KeyBinding, ParentElement, Render,
+    ScrollHandle, SharedString, Stateful, Styled, Window,
 };
 use soniq_core::{MatchCandidate, TrackStatus};
 use soniq_storage::{load_app_settings, save_app_settings, AppSettingsDto, Database, TrackRecord};
@@ -39,9 +39,12 @@ use state::{
     LogEntry, LogLevel, Operation, PlaylistSummary, Tone, View,
 };
 
+actions!(soniq_modal, [DismissPendingModal]);
+
 /// Registra los atajos de teclado globales de la app.
 pub fn register_keybindings(cx: &mut App) {
     input::register_keybindings(cx);
+    cx.bind_keys([KeyBinding::new("escape", DismissPendingModal, None)]);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,6 +127,16 @@ pub struct SoniqApp {
     inspector_candidate_video_id: Option<String>,
     /// Proveedor del candidato aplicado a la pista seleccionada (si existe).
     inspector_provider: Option<String>,
+    /// Diálogo de metadatos de una pista pendiente (estilo YouTube Downloader).
+    pending_modal_track: Option<String>,
+    pending_modal_title: Entity<TextInput>,
+    pending_modal_artist: Entity<TextInput>,
+    pending_modal_album: Entity<TextInput>,
+    pending_modal_candidates: Option<Vec<MatchCandidate>>,
+    pending_modal_candidate_video_id: Option<String>,
+    pending_modal_selected_candidate: Option<usize>,
+    pending_modal_error: Option<String>,
+    pending_modal_scroll: ScrollHandle,
     /// Señal de cancelación para la descarga en curso (una sola corrida a la vez).
     download_cancelled: Option<Arc<AtomicBool>>,
 }
@@ -215,6 +228,9 @@ impl SoniqApp {
         let inspector_edit_title = cx.new(|cx| TextInput::new("título", String::new(), cx));
         let inspector_edit_artist = cx.new(|cx| TextInput::new("artista", String::new(), cx));
         let inspector_edit_album = cx.new(|cx| TextInput::new("álbum", String::new(), cx));
+        let pending_modal_title = cx.new(|cx| TextInput::new("título", String::new(), cx));
+        let pending_modal_artist = cx.new(|cx| TextInput::new("artista", String::new(), cx));
+        let pending_modal_album = cx.new(|cx| TextInput::new("álbum", String::new(), cx));
         let import_dir_input = cx.new(|cx| {
             TextInput::new(
                 "directorio con config.json, recientes.json, metadata_cache.json y .m3u",
@@ -267,6 +283,19 @@ impl SoniqApp {
 
         let (tx, rx) = mpsc::channel::<BackgroundMessage>();
 
+        // Escape cierra el diálogo de metadatos pendientes. Se registra como
+        // listener global de la app para que funcione aunque no haya foco.
+        let weak_self = cx.weak_entity();
+        App::on_action(cx, move |_: &DismissPendingModal, cx: &mut App| {
+            if let Some(entity) = weak_self.upgrade() {
+                entity.update(cx, |app, cx| {
+                    if app.pending_modal_track.is_some() {
+                        app.close_pending_modal(cx);
+                    }
+                });
+            }
+        });
+
         let app = Self {
             db_path,
             view: View::Playlists,
@@ -305,6 +334,15 @@ impl SoniqApp {
             inspector_candidates: None,
             inspector_candidate_video_id: None,
             inspector_provider: None,
+            pending_modal_track: None,
+            pending_modal_title,
+            pending_modal_artist,
+            pending_modal_album,
+            pending_modal_candidates: None,
+            pending_modal_candidate_video_id: None,
+            pending_modal_selected_candidate: None,
+            pending_modal_error: None,
+            pending_modal_scroll: ScrollHandle::new(),
             download_cancelled: None,
         };
         Self::spawn_message_pump(rx, cx);
@@ -458,6 +496,7 @@ impl SoniqApp {
             self.track_filter = TrackFilter::All;
             self.remote_open = false;
             self.tracks.clear();
+            self.close_pending_modal(cx);
         }
         self.clear_inspector_edit_fields(cx);
         match Database::open(&self.db_path) {
@@ -476,10 +515,215 @@ impl SoniqApp {
         self.selected_track_id = Some(video_id);
         if let Some(track) = self.selected_track().cloned() {
             self.set_inspector_edit_fields(&track, cx);
+            // Las pistas pendientes abren el diálogo de metadatos editable.
+            if track.status == TrackStatus::Pending {
+                self.open_pending_modal(&track, cx);
+            }
         }
         match Database::open(&self.db_path) {
             Ok(db) => self.refresh_inspector_provider(&db),
             Err(_) => self.inspector_provider = None,
+        }
+        cx.notify();
+    }
+
+    fn open_pending_modal(&mut self, track: &TrackRecord, cx: &mut Context<Self>) {
+        self.pending_modal_track = Some(track.video_id.clone());
+        self.pending_modal_title
+            .update(cx, |input, cx| input.set_value(track.title.clone(), cx));
+        self.pending_modal_artist
+            .update(cx, |input, cx| input.set_value(track.artist.clone(), cx));
+        self.pending_modal_album
+            .update(cx, |input, cx| input.set_value(track.album.clone(), cx));
+        self.pending_modal_candidates = None;
+        self.pending_modal_candidate_video_id = None;
+        self.pending_modal_selected_candidate = None;
+        self.pending_modal_error = None;
+    }
+
+    fn close_pending_modal(&mut self, cx: &mut Context<Self>) {
+        if self.pending_modal_track.is_none()
+            && self.pending_modal_candidates.is_none()
+            && self.pending_modal_error.is_none()
+        {
+            return;
+        }
+        self.pending_modal_track = None;
+        self.pending_modal_candidates = None;
+        self.pending_modal_candidate_video_id = None;
+        self.pending_modal_selected_candidate = None;
+        self.pending_modal_error = None;
+        cx.notify();
+    }
+
+    fn select_pending_candidate(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(candidate) = self
+            .pending_modal_candidates
+            .as_ref()
+            .and_then(|candidates| candidates.get(index))
+            .cloned()
+        else {
+            return;
+        };
+        self.pending_modal_title
+            .update(cx, |input, cx| input.set_value(candidate.title.clone(), cx));
+        self.pending_modal_artist.update(cx, |input, cx| {
+            input.set_value(candidate.artist.clone(), cx)
+        });
+        self.pending_modal_album
+            .update(cx, |input, cx| input.set_value(candidate.album.clone(), cx));
+        self.pending_modal_selected_candidate = Some(index);
+        self.pending_modal_error = None;
+        cx.notify();
+    }
+
+    /// Selecciona un candidato, vuelca sus campos y lo aplica de inmediato.
+    fn apply_pending_candidate(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.busy.is_some() {
+            return;
+        }
+        self.select_pending_candidate(index, cx);
+        self.save_pending_modal(cx);
+    }
+
+    fn start_modal_rescan(&mut self, cx: &mut Context<Self>) {
+        if self.busy.is_some() {
+            return;
+        }
+        let Some(video_id) = self.pending_modal_track.clone() else {
+            return;
+        };
+        let title = self.pending_modal_title.read(cx).value().trim().to_string();
+        let artist = self
+            .pending_modal_artist
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if title.is_empty() && artist.is_empty() {
+            self.pending_modal_error =
+                Some("Escribe al menos un título o artista para re-escanear.".to_string());
+            cx.notify();
+            return;
+        }
+        self.pending_modal_error = None;
+        self.pending_modal_candidates = None;
+        self.pending_modal_candidate_video_id = None;
+        self.pending_modal_selected_candidate = None;
+        self.busy = Some(Operation::Sync);
+        self.push_log(
+            LogLevel::Info,
+            format!("Re-escaneando metadatos de '{title}' / '{artist}'…"),
+        );
+        spawn_rescan_metadata(
+            self.db_path.clone(),
+            video_id,
+            title,
+            artist,
+            self.tx.clone(),
+        );
+        cx.notify();
+    }
+
+    fn save_pending_modal(&mut self, cx: &mut Context<Self>) {
+        if self.busy.is_some() {
+            return;
+        }
+        let Some(video_id) = self.pending_modal_track.clone() else {
+            return;
+        };
+        let Some(track) = self
+            .tracks
+            .iter()
+            .find(|track| track.video_id == video_id)
+            .cloned()
+        else {
+            return;
+        };
+        let title = self.pending_modal_title.read(cx).value().trim().to_string();
+        let artist = self
+            .pending_modal_artist
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let album = self.pending_modal_album.read(cx).value().trim().to_string();
+        if title.is_empty() {
+            self.pending_modal_error = Some("El título no puede estar vacío.".to_string());
+            cx.notify();
+            return;
+        }
+        self.pending_modal_error = None;
+
+        if track.local_path.is_none() {
+            // Sin archivo descargado solo existe la edición en SQLite.
+            let result = (|| -> Result<String, String> {
+                let db = Database::open(&self.db_path)
+                    .map_err(|error| format!("no se pudo abrir la base de datos: {error}"))?;
+                let current = db
+                    .get_track(&video_id)
+                    .map_err(|error| format!("no se pudo leer la pista: {error}"))?
+                    .ok_or_else(|| format!("la pista {video_id} no existe"))?;
+                state::apply_manual_edit(&db, &current, title, artist, album)
+                    .map(|_| format!("Edición manual guardada para '{video_id}'."))
+            })();
+            match result {
+                Ok(text) => {
+                    self.push_log(LogLevel::Success, text);
+                    self.close_pending_modal(cx);
+                    self.reload_data();
+                    if let Some(track) = self.selected_track().cloned() {
+                        self.set_inspector_edit_fields(&track, cx);
+                    }
+                }
+                Err(error) => {
+                    self.pending_modal_error = Some(error.clone());
+                    self.push_log(LogLevel::Error, error);
+                }
+            }
+            cx.notify();
+            return;
+        }
+
+        let selected_candidate = self
+            .pending_modal_selected_candidate
+            .and_then(|index| {
+                self.pending_modal_candidates
+                    .as_ref()
+                    .and_then(|candidates| candidates.get(index))
+            })
+            .cloned();
+        self.busy = Some(Operation::Sync);
+        if let Some(candidate) = selected_candidate {
+            // Candidato elegido: conserva portada/letras y aplica los campos
+            // editados por el usuario.
+            let pick = MatchCandidate {
+                title: title.clone(),
+                artist: artist.clone(),
+                album: album.clone(),
+                ..candidate
+            };
+            self.push_log(
+                LogLevel::Info,
+                format!(
+                    "Aplicando candidato '{} - {}' ({})…",
+                    pick.artist, pick.title, pick.source
+                ),
+            );
+            spawn_apply_candidate(self.db_path.clone(), video_id, pick, self.tx.clone());
+        } else {
+            self.push_log(
+                LogLevel::Info,
+                format!("Guardando metadatos de '{title}' / '{artist}'…"),
+            );
+            state::spawn_accept_metadata(
+                self.db_path.clone(),
+                video_id,
+                title,
+                artist,
+                album,
+                self.tx.clone(),
+            );
         }
         cx.notify();
     }
@@ -527,8 +771,15 @@ impl SoniqApp {
             }
             BackgroundMessage::MetadataCandidates { video_id, result } => {
                 self.busy = None;
+                let modal_matches = self.pending_modal_track.as_deref() == Some(video_id.as_str());
                 match result {
                     Ok(candidates) => {
+                        if modal_matches {
+                            self.pending_modal_candidates = Some(candidates.clone());
+                            self.pending_modal_candidate_video_id = Some(video_id.clone());
+                            self.pending_modal_selected_candidate = None;
+                            self.pending_modal_error = None;
+                        }
                         self.inspector_candidates = Some(candidates);
                         self.inspector_candidate_video_id = Some(video_id);
                         self.push_log(
@@ -538,6 +789,13 @@ impl SoniqApp {
                         );
                     }
                     Err(error) => {
+                        if modal_matches {
+                            self.pending_modal_candidates = None;
+                            self.pending_modal_candidate_video_id = None;
+                            self.pending_modal_selected_candidate = None;
+                            self.pending_modal_error =
+                                Some(format!("El re-escaneo falló: {error}"));
+                        }
                         self.inspector_candidates = None;
                         self.inspector_candidate_video_id = None;
                         self.push_log(LogLevel::Error, format!("Re-escaneo falló: {error}"));
@@ -545,19 +803,26 @@ impl SoniqApp {
                 }
                 cx.notify();
             }
-            BackgroundMessage::MetadataApplied {
-                video_id: _video_id,
-                result,
-            } => {
+            BackgroundMessage::MetadataApplied { video_id, result } => {
                 self.busy = None;
                 self.inspector_candidates = None;
                 self.inspector_candidate_video_id = None;
+                let modal_matches = self.pending_modal_track.as_deref() == Some(video_id.as_str());
                 match result {
                     Ok(text) => {
                         self.push_log(LogLevel::Success, text);
+                        if modal_matches {
+                            self.close_pending_modal(cx);
+                        }
                         self.reload_data();
+                        if let Some(track) = self.selected_track().cloned() {
+                            self.set_inspector_edit_fields(&track, cx);
+                        }
                     }
                     Err(error) => {
+                        if modal_matches {
+                            self.pending_modal_error = Some(format!("No se pudo guardar: {error}"));
+                        }
                         self.push_log(LogLevel::Error, format!("No se pudo aplicar: {error}"));
                     }
                 }
@@ -2828,6 +3093,499 @@ impl SoniqApp {
             .into_any_element()
     }
 
+    /// Diálogo modal de metadatos para una pista pendiente (estilo YouTube
+    /// Downloader): campos editables, re-escaneo de proveedores, lista de
+    /// candidatos seleccionables y guardado/aplicación.
+    fn render_pending_modal(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let video_id = self.pending_modal_track.clone()?;
+        let track = self
+            .tracks
+            .iter()
+            .find(|track| track.video_id == video_id)
+            .cloned();
+        let busy = self.busy.is_some();
+        let title_value = self.pending_modal_title.read(cx).value();
+        let artist_value = self.pending_modal_artist.read(cx).value();
+        let can_save = !busy && !title_value.trim().is_empty();
+        let has_local = track
+            .as_ref()
+            .and_then(|track| track.local_path.as_deref())
+            .is_some();
+        let selected = self.pending_modal_selected_candidate;
+        let error = self.pending_modal_error.clone();
+        let scanned = self.pending_modal_candidate_video_id.as_deref() == Some(video_id.as_str());
+        let candidates: Vec<MatchCandidate> = if scanned {
+            self.pending_modal_candidates.clone().unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let status_label = track
+            .as_ref()
+            .map(|track| label_for_track_status(track.status))
+            .unwrap_or("pending");
+        let status_tone = track
+            .as_ref()
+            .map(|track| tone_for_track_status(track.status))
+            .unwrap_or(Tone::Warning);
+        let score_line = track
+            .as_ref()
+            .and_then(|track| track.metadata_score)
+            .map(|score| format!("Score actual: {:.0}%", (score * 100.0).clamp(0.0, 100.0)));
+        let file_line = track
+            .as_ref()
+            .and_then(|track| track.local_path.as_deref())
+            .and_then(|path| std::path::Path::new(path).file_name())
+            .map(|name| name.to_string_lossy().into_owned());
+        let provider_line = self.inspector_provider.clone();
+        let header_title = track
+            .as_ref()
+            .map(|track| track.title.clone())
+            .filter(|title| !title.trim().is_empty())
+            .unwrap_or_else(|| "Pista pendiente".to_string());
+
+        let close_button = icon_button(
+            "pending-modal-close-x",
+            icons::CLOSE,
+            false,
+            false,
+            cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                this.close_pending_modal(cx);
+            }),
+        );
+
+        let mut header_meta = div()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .min_w(px(0.0))
+            .flex_1()
+            .child(section_label("METADATOS DE PISTA"))
+            .child(
+                div()
+                    .text_size(px(15.0))
+                    .line_height(px(20.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::text())
+                    .whitespace_nowrap()
+                    .truncate()
+                    .child(header_title),
+            )
+            .child(
+                div()
+                    .font_family("Consolas")
+                    .text_size(px(10.5))
+                    .text_color(theme::text_secondary())
+                    .child(format!("YouTube · {video_id}")),
+            );
+        if score_line.is_some() || provider_line.is_some() || file_line.is_some() {
+            let mut meta_row = div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.0));
+            if let Some(score_line) = score_line {
+                meta_row = meta_row.child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(theme::text_secondary())
+                        .child(score_line),
+                );
+            }
+            if let Some(provider) = provider_line {
+                meta_row = meta_row.child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(theme::text_secondary())
+                        .child(format!("Proveedor: {}", provider_label(&provider))),
+                );
+            }
+            if let Some(file) = file_line {
+                meta_row = meta_row.child(
+                    div()
+                        .font_family("Consolas")
+                        .text_size(px(10.0))
+                        .text_color(theme::text_disabled())
+                        .truncate()
+                        .child(file),
+                );
+            }
+            header_meta = header_meta.child(meta_row);
+        }
+
+        let header = div()
+            .flex()
+            .flex_row()
+            .items_start()
+            .gap(px(12.0))
+            .px(px(20.0))
+            .py(px(16.0))
+            .border_b_1()
+            .border_color(theme::border())
+            .child(
+                div()
+                    .mt(px(2.0))
+                    .size(px(32.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(theme::CONTROL_RADIUS))
+                    .bg(theme::accent_soft())
+                    .child(svg_icon(icons::MUSIC, 16.0, theme::accent())),
+            )
+            .child(header_meta)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .flex_shrink_0()
+                    .child(badge(status_label, status_tone))
+                    .child(close_button),
+            );
+
+        let field = |label: &'static str, input: Entity<TextInput>| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(5.0))
+                .flex_1()
+                .min_w(px(0.0))
+                .child(
+                    div()
+                        .text_size(px(9.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::text_disabled())
+                        .child(label.to_uppercase()),
+                )
+                .child(input)
+        };
+
+        let mut body = div()
+            .id("pending-modal-scroll")
+            .track_scroll(&self.pending_modal_scroll)
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .flex_1()
+            .min_h(px(0.0))
+            .overflow_y_scroll()
+            .px(px(20.0))
+            .py(px(16.0))
+            .child(field("Título", self.pending_modal_title.clone()))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(10.0))
+                    .child(field("Artista", self.pending_modal_artist.clone()))
+                    .child(field("Álbum", self.pending_modal_album.clone())),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(button(
+                        "pending-modal-rescan",
+                        "Re-escanear proveedores",
+                        Some(icons::SYNC),
+                        ButtonKind::Secondary,
+                        busy,
+                        cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                            this.start_modal_rescan(cx);
+                        }),
+                    ))
+                    .when(
+                        !title_value.trim().is_empty() && !artist_value.trim().is_empty(),
+                        |el| {
+                            el.child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(theme::text_disabled())
+                                    .child(
+                                        "El re-escaneo usa el título y el artista escritos arriba.",
+                                    ),
+                            )
+                        },
+                    ),
+            );
+
+        if let Some(error) = error {
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .p(px(10.0))
+                    .rounded(px(theme::CONTROL_RADIUS))
+                    .bg(theme::error().opacity(0.10))
+                    .border_1()
+                    .border_color(theme::error().opacity(0.30))
+                    .child(svg_icon(icons::ALERT, 14.0, theme::error()))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(theme::error())
+                            .whitespace_normal()
+                            .child(error),
+                    ),
+            );
+        }
+
+        body = body
+            .child(divider())
+            .child(section_label("CANDIDATOS DE PROVEEDORES"));
+        if scanned && candidates.is_empty() {
+            body = body.child(
+                div()
+                    .p(px(12.0))
+                    .rounded(px(theme::CONTROL_RADIUS))
+                    .bg(theme::bg())
+                    .border_1()
+                    .border_color(theme::border())
+                    .text_size(px(11.5))
+                    .text_color(theme::text_secondary())
+                    .whitespace_normal()
+                    .child(
+                        "Sin coincidencias. Ajusta el título o el artista (por ejemplo, quita el \
+                         nombre del canal) y vuelve a re-escanear, o guarda los metadatos \
+                         editados manualmente.",
+                    ),
+            );
+        } else if !scanned {
+            body = body.child(
+                div()
+                    .text_size(px(11.5))
+                    .line_height(px(16.0))
+                    .text_color(theme::text_secondary())
+                    .whitespace_normal()
+                    .child(
+                        "Re-escanea con Apple Music, Deezer, Spotify y BetterLyrics para obtener \
+                         candidatos. También puedes corregir los campos a mano y guardar.",
+                    ),
+            );
+        } else {
+            let mut rows: Vec<AnyElement> = Vec::with_capacity(candidates.len());
+            for (index, candidate) in candidates.iter().enumerate() {
+                let is_selected = selected == Some(index);
+                let score_pct = candidate.confidence_or_zero() * 100.0;
+                let is_best = index == 0 && score_pct > state::DEFAULT_MATCH_THRESHOLD as f64;
+                let provider = provider_label(candidate.source.as_str());
+                let provider_badge = provider.clone();
+                let title = if candidate.title.trim().is_empty() {
+                    "(sin título)".to_string()
+                } else {
+                    candidate.title.clone()
+                };
+                let artist = if candidate.artist.trim().is_empty() {
+                    "(sin artista)".to_string()
+                } else {
+                    candidate.artist.clone()
+                };
+                let mut details = format!("{artist} · {title}");
+                if !candidate.album.trim().is_empty() {
+                    details.push_str(&format!(" · {}", candidate.album));
+                }
+                if candidate.duration_ms > 0 {
+                    details.push_str(&format!(
+                        " · {}",
+                        format_minutes_seconds(candidate.duration_ms)
+                    ));
+                }
+                let mut meta_row = div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(badge(provider_badge, Tone::Neutral))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if is_best {
+                                theme::positive()
+                            } else {
+                                theme::text_secondary()
+                            })
+                            .child(format!("{score_pct:.0}%")),
+                    );
+                if is_best {
+                    meta_row = meta_row.child(badge("Mejor", Tone::Success));
+                }
+                if candidate.has_cover() {
+                    meta_row = meta_row.child(badge("Portada", Tone::Neutral));
+                }
+                let row = div()
+                    .id(SharedString::from(format!("pending-candidate-{index}")))
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.0))
+                    .p(px(10.0))
+                    .rounded(px(theme::CONTROL_RADIUS))
+                    .bg(if is_selected {
+                        theme::accent_soft()
+                    } else {
+                        theme::bg()
+                    })
+                    .border_1()
+                    .border_color(if is_selected {
+                        theme::accent().opacity(0.55)
+                    } else {
+                        theme::border()
+                    })
+                    .cursor_pointer()
+                    .hover(|style| style.border_color(theme::accent().opacity(0.40)))
+                    .on_click(
+                        cx.listener(move |this: &mut Self, _: &ClickEvent, _window, cx| {
+                            this.select_pending_candidate(index, cx);
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(meta_row)
+                            .child(button(
+                                format!("pending-candidate-apply-{index}"),
+                                "Aplicar",
+                                Some(icons::APPROVE),
+                                ButtonKind::Ghost,
+                                busy,
+                                cx.listener(move |this: &mut Self, _: &ClickEvent, _window, cx| {
+                                    this.apply_pending_candidate(index, cx);
+                                    cx.stop_propagation();
+                                }),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .line_height(px(16.0))
+                            .text_color(theme::text())
+                            .whitespace_normal()
+                            .child(details),
+                    )
+                    .into_any_element();
+                rows.push(row);
+            }
+            body = body.child(div().flex().flex_col().gap(px(8.0)).children(rows));
+        }
+
+        if busy {
+            body = body.child(div().text_size(px(11.0)).text_color(theme::accent()).child(
+                format!(
+                    "{}…",
+                    self.busy.map(|op| op.label()).unwrap_or("Trabajando")
+                ),
+            ));
+        }
+
+        let save_label = if !has_local {
+            "Guardar edición"
+        } else if selected.is_some() {
+            "Aplicar candidato"
+        } else {
+            "Guardar metadatos"
+        };
+
+        let footer = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .px(px(20.0))
+            .py(px(14.0))
+            .border_t_1()
+            .border_color(theme::border())
+            .child(button(
+                "pending-modal-cancel",
+                "Cancelar",
+                None,
+                ButtonKind::Ghost,
+                false,
+                cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                    this.close_pending_modal(cx);
+                }),
+            ))
+            .child(div().flex_1())
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(theme::text_disabled())
+                    .child(if has_local {
+                        "Guardar escribe los tags y renombra el archivo."
+                    } else {
+                        "Sin archivo local: solo actualiza la base de datos."
+                    }),
+            )
+            .child(button(
+                "pending-modal-save",
+                save_label,
+                Some(icons::APPROVE),
+                ButtonKind::Primary,
+                !can_save,
+                cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                    this.save_pending_modal(cx);
+                }),
+            ));
+
+        let card = div()
+            .id("pending-modal-card")
+            .w_full()
+            .max_w(px(720.0))
+            .max_h(px(640.0))
+            .flex()
+            .flex_col()
+            .rounded(px(theme::CONTAINER_RADIUS))
+            .bg(theme::surface())
+            .border_1()
+            .border_color(theme::border())
+            .shadow(vec![gpui::BoxShadow {
+                color: gpui::Hsla {
+                    h: 0.0,
+                    s: 0.0,
+                    l: 0.0,
+                    a: 0.55,
+                },
+                offset: gpui::point(px(0.0), px(12.0)),
+                blur_radius: px(32.0),
+                spread_radius: px(0.0),
+            }])
+            .overflow_hidden()
+            .on_mouse_down_out(cx.listener(
+                |this: &mut Self, _: &gpui::MouseDownEvent, _window, cx| {
+                    this.close_pending_modal(cx);
+                },
+            ))
+            .child(header)
+            .child(body)
+            .child(footer);
+
+        Some(
+            div()
+                .id("pending-modal-backdrop")
+                .absolute()
+                .top(px(0.0))
+                .left(px(0.0))
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p(px(24.0))
+                .bg(theme::bg().opacity(0.72))
+                .occlude()
+                .child(card)
+                .into_any_element(),
+        )
+    }
+
     fn render_status_bar(&self, _cx: &mut Context<Self>) -> AnyElement {
         let busy = self.busy.is_some();
         let state = self.status_text();
@@ -2914,8 +3672,10 @@ impl Render for SoniqApp {
         } else {
             None
         };
+        let pending_modal = self.render_pending_modal(cx);
 
         div()
+            .relative()
             .flex()
             .flex_col()
             .size_full()
@@ -2945,6 +3705,7 @@ impl Render for SoniqApp {
                     .when_some(inspector, |el, inspector| el.child(inspector)),
             )
             .child(status_bar)
+            .when_some(pending_modal, |el, modal| el.child(modal))
     }
 }
 
@@ -2959,6 +3720,24 @@ fn tone_color(tone: Tone) -> Hsla {
         Tone::Warning => theme::warning(),
         Tone::Error => theme::error(),
     }
+}
+
+fn provider_label(source: &str) -> String {
+    match source.to_ascii_lowercase().as_str() {
+        "apple" | "itunes" => "Apple Music".to_string(),
+        "deezer" => "Deezer".to_string(),
+        "spotify" => "Spotify".to_string(),
+        "betterlyrics" => "BetterLyrics".to_string(),
+        "manual" => "Manual".to_string(),
+        _ => source.to_string(),
+    }
+}
+
+fn format_minutes_seconds(duration_ms: i64) -> String {
+    let total_seconds = (duration_ms.max(0) as u64) / 1000;
+    let minutes = total_seconds / 60;
+    let seconds = total_seconds % 60;
+    format!("{minutes}:{seconds:02}")
 }
 
 fn svg_icon(data: &'static [u8], size: f32, color: Hsla) -> impl IntoElement {
