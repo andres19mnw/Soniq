@@ -14,16 +14,15 @@ pub mod progress;
 pub mod queue;
 pub mod yt_dlp;
 
-pub use error::{
-    DownloadError, DownloadResult, ErrorClass, TrackDownloadStatus,
-};
+pub use error::{DownloadError, DownloadResult, ErrorClass, TrackDownloadStatus};
 pub use ffmpeg::FfmpegRunner;
-pub use process::{run_silent, run_silent_lines, ProcessOutput};
-pub use progress::{
-    DownloadProgress, ProgressStatus,
-};
+pub use process::{run_silent, run_silent_lines, run_streaming_silent, ProcessOutput};
+pub use progress::{DownloadProgress, ProgressStatus};
 pub use queue::{DownloadQueue, QueueEntry};
-pub use yt_dlp::{YtDlpOptions, YtDlpRunner, YtDlpVideoInfo};
+pub use yt_dlp::{
+    parse_playlist_json, parse_search_results_json, PlaylistEntry, PlaylistInfo, SearchFilter,
+    SearchResult, YtDlpOptions, YtDlpRunner, YtDlpThumbnail, YtDlpVideoInfo,
+};
 
 /// Nombre de la etapa en la que este crate se implementa.
 pub const STAGE: &str = "etapa-2";

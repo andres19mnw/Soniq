@@ -1,6 +1,7 @@
 //! Parseo de progreso de yt-dlp y ffmpeg.
 
 use serde::Deserialize;
+use serde_json::Value;
 
 /// Estado de progreso de una descarga.
 #[derive(Debug, Clone, PartialEq)]
@@ -57,17 +58,19 @@ impl Default for DownloadProgress {
 }
 
 /// Respuesta de progreso de yt-dlp en formato JSON (línea por línea).
+///
+/// yt-dlp puede emitir números o cadenas (`"NA"`, `"None"`, etc.) según la
+/// versión y el template; por eso los campos numéricos se leen como `Value`.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
 struct YtDlpProgressLine {
     status: Option<String>,
-    downloaded_bytes: Option<u64>,
-    total_bytes: Option<u64>,
-    total_bytes_estimate: Option<u64>,
-    speed: Option<f64>,
-    eta: Option<u64>,
-    fragment_index: Option<i64>,
-    fragment_count: Option<i64>,
+    downloaded_bytes: Option<Value>,
+    total_bytes: Option<Value>,
+    total_bytes_estimate: Option<Value>,
+    speed: Option<Value>,
+    eta: Option<Value>,
+    filename: Option<String>,
     #[serde(default)]
     _filename: Option<String>,
     #[serde(default)]
@@ -84,6 +87,30 @@ struct YtDlpInfoDict {
     title: Option<String>,
 }
 
+fn value_as_f64(value: &Option<Value>) -> Option<f64> {
+    match value.as_ref()? {
+        Value::Number(number) => number.as_f64(),
+        Value::String(text) => text.trim().parse::<f64>().ok(),
+        _ => None,
+    }
+}
+
+fn value_as_u64(value: &Option<Value>) -> Option<u64> {
+    match value.as_ref()? {
+        Value::Number(number) => number
+            .as_u64()
+            .or_else(|| number.as_f64().filter(|v| *v >= 0.0).map(|v| v as u64)),
+        Value::String(text) => text.trim().parse::<u64>().ok().or_else(|| {
+            text.trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|v| *v >= 0.0)
+                .map(|v| v as u64)
+        }),
+        _ => None,
+    }
+}
+
 /// Parsea una línea de salida de yt-dlp (formato `--progress-template` o JSON).
 pub fn parse_yt_dlp_progress(line: &str) -> Option<DownloadProgress> {
     let trimmed = line.trim();
@@ -91,8 +118,20 @@ pub fn parse_yt_dlp_progress(line: &str) -> Option<DownloadProgress> {
         return None;
     }
 
-    // Intentar parsear como JSON (yt-dlp con --progress-template o --newline).
-    if let Ok(progress) = serde_json::from_str::<YtDlpProgressLine>(trimmed) {
+    // El template puede venir con prefijo `download:` (tipo de progreso de
+    // yt-dlp) o directamente como objeto JSON.
+    let json_part = trimmed
+        .strip_prefix("download:")
+        .or_else(|| trimmed.strip_prefix("postprocess:"))
+        .unwrap_or(trimmed)
+        .trim();
+    let json_part = match json_part.find('{') {
+        Some(index) => &json_part[index..],
+        None => json_part,
+    };
+
+    // Intentar parsear como JSON (yt-dlp con --progress-template).
+    if let Ok(progress) = serde_json::from_str::<YtDlpProgressLine>(json_part) {
         let mut result = DownloadProgress::new();
 
         result.status = match progress.status.as_deref() {
@@ -101,19 +140,14 @@ pub fn parse_yt_dlp_progress(line: &str) -> Option<DownloadProgress> {
             Some("error") | Some("failed") => ProgressStatus::Fallido,
             _ => ProgressStatus::Descargando,
         };
-        result.downloaded_bytes = progress.downloaded_bytes.unwrap_or(0);
-        result.total_bytes = progress.total_bytes.or(progress.total_bytes_estimate);
-        result.eta_seconds = progress.eta;
-        result.speed_bytes_per_second = progress.speed;
-        result.filename = progress._filename;
-        result.video_id = progress
-            .info_dict
-            .as_ref()
-            .and_then(|d| d.id.clone());
-        result.title = progress
-            .info_dict
-            .as_ref()
-            .and_then(|d| d.title.clone());
+        result.downloaded_bytes = value_as_u64(&progress.downloaded_bytes).unwrap_or(0);
+        result.total_bytes = value_as_u64(&progress.total_bytes)
+            .or_else(|| value_as_u64(&progress.total_bytes_estimate));
+        result.eta_seconds = value_as_u64(&progress.eta);
+        result.speed_bytes_per_second = value_as_f64(&progress.speed);
+        result.filename = progress._filename.or(progress.filename);
+        result.video_id = progress.info_dict.as_ref().and_then(|d| d.id.clone());
+        result.title = progress.info_dict.as_ref().and_then(|d| d.title.clone());
 
         result.percent = result.total_bytes.map(|total| {
             if total == 0 {
@@ -166,7 +200,10 @@ fn parse_ffmpeg_time(time_str: &str) -> Option<u64> {
     let hours: u64 = parts[0].parse().ok()?;
     let minutes: u64 = parts[1].parse().ok()?;
     let seconds_part: &str = parts[2];
-    let seconds: u64 = seconds_part.split('.').next().and_then(|s| s.parse().ok())?;
+    let seconds: u64 = seconds_part
+        .split('.')
+        .next()
+        .and_then(|s| s.parse().ok())?;
     Some(hours * 3600 + minutes * 60 + seconds)
 }
 
@@ -203,6 +240,24 @@ mod tests {
     }
 
     #[test]
+    fn parse_yt_dlp_progress_template_strings_and_na() {
+        let line = r#"download:{"status":"downloading","downloaded_bytes":"512","total_bytes":"NA","total_bytes_estimate":"1024","speed":"128.5","eta":"NA"}"#;
+        let progress = parse_yt_dlp_progress(line).unwrap();
+        assert_eq!(progress.status, ProgressStatus::Descargando);
+        assert_eq!(progress.downloaded_bytes, 512);
+        assert_eq!(progress.total_bytes, Some(1024));
+        assert_eq!(progress.percent, Some(0.5));
+        assert_eq!(progress.speed_bytes_per_second, Some(128.5));
+        assert_eq!(progress.eta_seconds, None);
+
+        let finished = r#"download:{"status":"finished","downloaded_bytes":"1024","total_bytes":"1024","speed":"None","eta":"None"}"#;
+        let progress = parse_yt_dlp_progress(finished).unwrap();
+        assert_eq!(progress.status, ProgressStatus::Completo);
+        assert_eq!(progress.percent, Some(1.0));
+        assert_eq!(progress.speed_bytes_per_second, None);
+    }
+
+    #[test]
     fn parse_yt_dlp_progress_invalid_json() {
         let line = "no es json";
         assert!(parse_yt_dlp_progress(line).is_none());
@@ -216,7 +271,8 @@ mod tests {
 
     #[test]
     fn parse_ffmpeg_progress_time() {
-        let line = "frame=  123 fps= 25 q=28.0 size=    1024kB time=00:01:30.50 bitrate= 128.0kbit/s";
+        let line =
+            "frame=  123 fps= 25 q=28.0 size=    1024kB time=00:01:30.50 bitrate= 128.0kbit/s";
         let progress = parse_ffmpeg_progress(line).unwrap();
         assert_eq!(progress.eta_seconds, Some(90));
     }
