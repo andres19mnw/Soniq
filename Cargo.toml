@@ -28,7 +28,7 @@ lofty = "0.26"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 regex = "1"
 tempfile = "3"
-reqwest = { version = "0.12", features = ["json"] }
+reqwest = { version = "0.12", features = ["json", "blocking"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "process"] }
 tracing = "0.1"
 urlencoding = "2"

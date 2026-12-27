@@ -4606,7 +4606,9 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "encoding_rs",
+ "futures-channel",
  "futures-core",
+ "futures-util",
  "h2",
  "http",
  "http-body",
@@ -5289,13 +5291,17 @@ name = "soniq-app"
 version = "0.1.0"
 dependencies = [
  "gpui",
+ "reqwest",
  "serde",
  "serde_json",
  "soniq-core",
  "soniq-downloader",
  "soniq-m3u",
+ "soniq-providers",
  "soniq-storage",
  "soniq-sync",
+ "soniq-tags",
+ "tokio",
 ]
 
 [[package]]

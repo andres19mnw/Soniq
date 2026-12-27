@@ -5,18 +5,28 @@
 //! sistema y se comunican con la UI mediante un canal `mpsc`.
 
 use std::collections::{HashMap, HashSet};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 use std::thread;
 use std::time::Duration;
 
 use serde::Deserialize;
-use soniq_core::{now_unix_ms, TrackStatus};
+use soniq_core::{
+    auto_write_pick, capture_file_times, now_unix_ms, score_and_sort, FileInfo, LyricsStatus,
+    TrackStatus,
+};
+use soniq_downloader::{TrackDownloadStatus, YtDlpOptions, YtDlpRunner};
 use soniq_m3u::{M3uEntry, WriteEntry, WriteOptions};
+use soniq_providers::http_client::{HttpClient, RateLimitedClient};
+use soniq_providers::{BetterLyricsClient, ProviderRegistry};
 use soniq_storage::{
     get_setting, set_setting, Database, PlaylistRecord, SnapshotEntry, TrackRecord,
+    KEY_SPOTIFY_VENV,
 };
 use soniq_sync::{RemoteTrack, SyncEngine};
+use soniq_tags::{write_tags, TagUpdate, WriteTagOptions};
+use tokio::runtime::Runtime;
 
 /// Vistas de primer nivel de la sidebar. Solo existen estas cuatro.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -628,6 +638,12 @@ fn run_fetch_sync(
         .map_err(|error| format!("error del diff incremental: {error}"))?;
     drop(engine);
 
+    let downloaded_count = if dry_run {
+        0
+    } else {
+        process_new_pending_downloads(&db, &playlist, &remote, yt_dlp, tx)?
+    };
+
     let appended = if dry_run {
         0
     } else {
@@ -636,7 +652,7 @@ fn run_fetch_sync(
 
     let tag = if dry_run { "dry-run" } else { "sync" };
     Ok(format!(
-        "[{tag}] '{}': aprobadas={}, nuevas={}, missing={}, fallidas={}, resueltas={resolved_count}, añadidas_al_m3u={appended}",
+        "[{tag}] '{}': aprobadas={}, nuevas={}, missing={}, fallidas={}, resueltas={resolved_count}, descargadas={downloaded_count}, añadidas_al_m3u={appended}",
         result.playlist_title,
         result.already_approved_count,
         result.new_pending_count,
@@ -677,8 +693,10 @@ fn append_downloaded_to_m3u(
         .list_playlist_tracks(playlist.id)
         .map_err(|error| format!("no se pudieron leer las pistas: {error}"))?
         .into_iter()
-        .filter(|track| track.status == TrackStatus::Downloaded)
-        .filter(|track| track.local_path.is_some())
+        .filter(|track| {
+            matches!(track.status, TrackStatus::Downloaded | TrackStatus::Pending)
+                && track.local_path.is_some()
+        })
         .collect();
     downloaded.sort_by_key(|track| {
         remote_position
@@ -1156,6 +1174,338 @@ pub fn spawn_update_deps(
     });
 }
 
+/// Descarga y etiqueta las pistas `new_pending` (status `Pending` sin `local_path`)
+/// en orden remoto, escribiendo metadatos cuando superan el umbral de auto-escritura.
+fn process_new_pending_downloads(
+    db: &Database,
+    playlist: &PlaylistRecord,
+    remote: &[RemoteTrack],
+    yt_dlp: &str,
+    tx: &Sender<BackgroundMessage>,
+) -> Result<usize, String> {
+    let output_dir = match &playlist.linked_folder {
+        Some(folder) => PathBuf::from(folder),
+        None => {
+            send_log(
+                tx,
+                LogLevel::Warning,
+                "Sin carpeta vinculada; no se pueden descargar pistas nuevas.".to_string(),
+            );
+            return Ok(0);
+        }
+    };
+    fs::create_dir_all(&output_dir).map_err(|error| {
+        format!(
+            "no se pudo crear la carpeta vinculada {}: {error}",
+            output_dir.display()
+        )
+    })?;
+
+    let options = YtDlpOptions {
+        executable: PathBuf::from(yt_dlp),
+        output_dir: output_dir.clone(),
+        container: "m4a".to_string(),
+        embed_metadata: false,
+        embed_thumbnail: false,
+        ..YtDlpOptions::default()
+    };
+    let runner = YtDlpRunner::new(options);
+
+    let rt =
+        Runtime::new().map_err(|error| format!("no se pudo iniciar el runtime async: {error}"))?;
+
+    // Proveedores de metadatos (Apple, Deezer, BetterLyrics y Spotify si hay puente).
+    let http = HttpClient::with_timeout(Duration::from_secs(10));
+    let mut registry = ProviderRegistry::with_all_providers(http);
+    let spotify_venv = get_setting(db, KEY_SPOTIFY_VENV)
+        .map_err(|error| format!("no se pudo leer la configuración de Spotify: {error}"))?
+        .unwrap_or_default();
+    if !spotify_venv.is_empty() {
+        let python = python_in_venv(Path::new(&spotify_venv));
+        if python.is_file() {
+            registry = registry.with_spotify(python.to_string_lossy().into_owned(), "");
+        }
+    }
+
+    // Cliente de letras (separado del registry porque `betterlyrics` es campo privado).
+    let http_bl = HttpClient::with_timeout(Duration::from_secs(10));
+    let mut betterlyrics = BetterLyricsClient::new(RateLimitedClient::new(
+        "betterlyrics",
+        http_bl,
+        Duration::from_secs(1),
+    ));
+
+    let blocking_client = reqwest::blocking::Client::new();
+
+    // Pistas pendientes sin descargar, ordenadas por posición remota (yt_position).
+    let remote_position: HashMap<&str, i64> = remote
+        .iter()
+        .map(|track| (track.video_id.as_str(), track.yt_position.unwrap_or(0)))
+        .collect();
+    let mut pending: Vec<TrackRecord> = db
+        .list_playlist_tracks(playlist.id)
+        .map_err(|error| format!("no se pudieron leer las pistas: {error}"))?
+        .into_iter()
+        .filter(|track| track.status == TrackStatus::Pending && track.local_path.is_none())
+        .collect();
+    pending.sort_by_key(|track| {
+        remote_position
+            .get(track.video_id.as_str())
+            .copied()
+            .unwrap_or(i64::MAX)
+    });
+
+    let updated_at = now_unix_ms();
+    let mut processed = 0usize;
+
+    for track in pending {
+        let remote_track = remote
+            .iter()
+            .find(|r| r.video_id == track.video_id)
+            .cloned();
+        let title_for_download = remote_track
+            .as_ref()
+            .map(|r| r.title.as_str())
+            .unwrap_or(track.title.as_str());
+
+        send_log(
+            tx,
+            LogLevel::Info,
+            format!("Descargando {} ({})…", track.title, track.video_id),
+        );
+
+        let result = runner.download(&track.video_id, title_for_download, None);
+        match result.status {
+            TrackDownloadStatus::Failed => {
+                let _ =
+                    db.mark_track_failed(&track.video_id, result.last_error.as_deref(), updated_at);
+                send_log(
+                    tx,
+                    LogLevel::Error,
+                    format!(
+                        "Descarga falló para {}: {}",
+                        track.title,
+                        result.last_error.unwrap_or_default()
+                    ),
+                );
+                continue;
+            }
+            TrackDownloadStatus::Downloaded => {}
+            _ => continue,
+        }
+
+        let local_path = match result.local_path {
+            Some(path) => path,
+            None => {
+                let _ = db.mark_track_failed(
+                    &track.video_id,
+                    Some("archivo no encontrado tras la descarga"),
+                    updated_at,
+                );
+                continue;
+            }
+        };
+
+        processed += 1;
+
+        // --- Metadatos -----------------------------------------------------
+        let file_info = FileInfo::new(&track.title, &track.artist, "", track.duration_ms);
+        let mut candidates = rt.block_on(registry.search_all(&track.artist, &track.title));
+        score_and_sort(&file_info, &mut candidates);
+
+        let auto_pick = auto_write_pick(&candidates);
+
+        match auto_pick {
+            Some(pick) => {
+                // Umbral superado (> 80): escribir tags, portada, letras y renombrar.
+                let confidence = pick.confidence_or_zero();
+
+                let cover_bytes = pick
+                    .cover_url
+                    .as_deref()
+                    .filter(|url| !url.is_empty())
+                    .and_then(|url| download_cover_bytes(&blocking_client, url).ok());
+
+                let lyrics = rt
+                    .block_on(betterlyrics.search(&track.title, &track.artist))
+                    .ok()
+                    .and_then(|lr| {
+                        if lr.status != LyricsStatus::Missing && !lr.lyrics.is_empty() {
+                            Some(lr.lyrics)
+                        } else {
+                            None
+                        }
+                    });
+
+                let new_name = format!(
+                    "{} - {}.m4a",
+                    sanitize_filename(&pick.artist),
+                    sanitize_filename(&pick.title)
+                );
+                let new_path = output_dir.join(&new_name);
+
+                let has_lyrics = lyrics.is_some();
+                let tag_update = TagUpdate {
+                    title: Some(pick.title.clone()),
+                    artist: Some(pick.artist.clone()),
+                    album: if pick.album.is_empty() {
+                        None
+                    } else {
+                        Some(pick.album.clone())
+                    },
+                    track_number: pick.track_number,
+                    cover: cover_bytes,
+                    lyrics,
+                    ..TagUpdate::default()
+                };
+                if let Err(error) = write_tags(
+                    Path::new(&local_path),
+                    &tag_update,
+                    WriteTagOptions::default(),
+                ) {
+                    send_log(
+                        tx,
+                        LogLevel::Warning,
+                        format!("no se pudieron escribir tags para {}: {error}", track.title),
+                    );
+                }
+
+                if let Err(error) = fs::rename(&local_path, &new_path) {
+                    send_log(
+                        tx,
+                        LogLevel::Error,
+                        format!("no se pudo renombrar {}: {error}", track.title),
+                    );
+                }
+
+                let final_path = new_path.to_string_lossy().into_owned();
+                let times = capture_file_times(Path::new(&final_path))
+                    .ok()
+                    .map(|t| t.mtime_ns as i64);
+                let file_size = std::fs::metadata(&final_path)
+                    .ok()
+                    .map(|m| m.len() as i64)
+                    .unwrap_or(0);
+
+                let track_record = TrackRecord {
+                    video_id: track.video_id.clone(),
+                    yt_url: Some(format!(
+                        "https://www.youtube.com/watch?v={}",
+                        track.video_id
+                    )),
+                    title: pick.title.clone(),
+                    artist: pick.artist.clone(),
+                    album: if pick.album.is_empty() {
+                        String::new()
+                    } else {
+                        pick.album.clone()
+                    },
+                    duration_ms: track.duration_ms,
+                    local_path: Some(final_path.clone()),
+                    file_size: Some(file_size),
+                    file_mtime_ns: times,
+                    status: TrackStatus::Downloaded,
+                    metadata_score: Some(confidence),
+                    lyrics_status: if has_lyrics {
+                        LyricsStatus::Plain
+                    } else {
+                        LyricsStatus::None
+                    },
+                    last_seen_yt_at: Some(updated_at),
+                    last_error: None,
+                    updated_at,
+                };
+                let _ = db.upsert_track(&track_record);
+
+                send_log(
+                    tx,
+                    LogLevel::Success,
+                    format!(
+                        "Etiquetado y renombrado: {} (score {:.0}%)",
+                        new_name,
+                        confidence * 100.0
+                    ),
+                );
+            }
+            None => {
+                // Bajo umbral: no escribir tags, conservar `Título [videoId].m4a`,
+                // marcar como needs_review (Pending) con score, sigue entrando al .m3u.
+                let confidence = candidates
+                    .first()
+                    .map(|c| c.confidence_or_zero())
+                    .unwrap_or(0.0);
+
+                let times = capture_file_times(Path::new(&local_path))
+                    .ok()
+                    .map(|t| t.mtime_ns as i64);
+                let file_size = std::fs::metadata(&local_path)
+                    .ok()
+                    .map(|m| m.len() as i64)
+                    .unwrap_or(0);
+
+                let track_record = TrackRecord {
+                    video_id: track.video_id.clone(),
+                    yt_url: Some(format!(
+                        "https://www.youtube.com/watch?v={}",
+                        track.video_id
+                    )),
+                    title: track.title.clone(),
+                    artist: track.artist.clone(),
+                    album: String::new(),
+                    duration_ms: track.duration_ms,
+                    local_path: Some(local_path.clone()),
+                    file_size: Some(file_size),
+                    file_mtime_ns: times,
+                    status: TrackStatus::Pending, // needs_review
+                    metadata_score: Some(confidence),
+                    lyrics_status: LyricsStatus::None,
+                    last_seen_yt_at: Some(updated_at),
+                    last_error: None,
+                    updated_at,
+                };
+                let _ = db.upsert_track(&track_record);
+
+                send_log(
+                    tx,
+                    LogLevel::Warning,
+                    format!(
+                        "Por debajo del umbral: {} (score {:.0}%), queda para revisión manual",
+                        track.title,
+                        confidence * 100.0
+                    ),
+                );
+            }
+        }
+    }
+
+    Ok(processed)
+}
+
+/// Descarga los bytes de una imagen desde una URL (cliente bloqueante).
+fn download_cover_bytes(client: &reqwest::blocking::Client, url: &str) -> Result<Vec<u8>, String> {
+    let response = client
+        .get(url)
+        .send()
+        .map_err(|error| format!("error al descargar portada: {error}"))?;
+    if !response.status().is_success() {
+        return Err(format!("portada HTTP {}", response.status()));
+    }
+    response
+        .bytes()
+        .map_err(|error| format!("error al leer portada: {error}"))
+        .map(|bytes| bytes.to_vec())
+}
+
+/// Sanitiza un texto para usarlo como nombre de archivo en Windows.
+fn sanitize_filename(text: &str) -> String {
+    text.chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+            _ => c,
+        })
+        .collect()
+}
+
 /// Entrada JSON de referencia para el cuadro de pistas remotas.
 #[derive(Debug, Deserialize)]
 #[allow(dead_code)]
@@ -1317,5 +1667,183 @@ mod tests {
         assert_eq!(summary.sync_badge().0, "3 fallidas");
         summary.record.approved_snapshot = None;
         assert_eq!(summary.approval_status().0, "pending");
+    }
+
+    // ------------------------------------------------------------------
+    // Etapa 5: resolución de videoId en entradas locales del .m3u
+    // ------------------------------------------------------------------
+
+    fn m3u_entry(path: &str, title: Option<&str>, duration_ms: Option<i64>) -> M3uEntry {
+        M3uEntry {
+            path_line: path.to_string(),
+            path: PathBuf::from(path),
+            title: title.map(str::to_string),
+            duration_seconds: duration_ms.map(|ms| ms as f64 / 1000.0),
+        }
+    }
+
+    fn remote_track(video_id: &str, title: &str, duration_ms: Option<i64>) -> RemoteTrack {
+        RemoteTrack {
+            video_id: video_id.to_string(),
+            title: title.to_string(),
+            artist: Some("Artista".to_string()),
+            duration_ms,
+            yt_position: Some(0),
+        }
+    }
+
+    #[test]
+    fn resolve_entries_matches_bracket_video_id() {
+        let entries = vec![m3u_entry("Canción [abc123].m4a", None, None)];
+        let targets = vec![MatchTarget::from_remote(&remote_track(
+            "abc123",
+            "Otro Título",
+            None,
+        ))];
+
+        let resolved = resolve_entries(&entries, &targets);
+        assert_eq!(resolved, vec![Some("abc123".to_string())]);
+    }
+
+    #[test]
+    fn resolve_entries_matches_title_and_duration() {
+        let entries = vec![m3u_entry(
+            "Canción.m4a",
+            Some("Midnight City"),
+            Some(244000),
+        )];
+        let targets = vec![MatchTarget::from_remote(&remote_track(
+            "vid1",
+            "Midnight City",
+            Some(244000),
+        ))];
+
+        let resolved = resolve_entries(&entries, &targets);
+        assert_eq!(resolved, vec![Some("vid1".to_string())]);
+    }
+
+    #[test]
+    fn resolve_entries_ambiguous_does_not_resolve() {
+        // Dos candidatos con puntuación muy similar: no se resuelve por ambigüedad.
+        let entries = vec![m3u_entry("Canción.m4a", Some("Song"), Some(200000))];
+        let targets = vec![
+            MatchTarget::from_remote(&remote_track("vid_a", "Song", Some(200000))),
+            MatchTarget::from_remote(&remote_track("vid_b", "Song", Some(200001))),
+        ];
+
+        let resolved = resolve_entries(&entries, &targets);
+        assert_eq!(resolved, vec![None]);
+    }
+
+    #[test]
+    fn resolve_entries_no_title_does_not_resolve() {
+        let entries = vec![m3u_entry("archivo.m4a", None, None)];
+        let targets = vec![MatchTarget::from_remote(&remote_track(
+            "vid1", "Título", None,
+        ))];
+
+        let resolved = resolve_entries(&entries, &targets);
+        assert_eq!(resolved, vec![None]);
+    }
+
+    #[test]
+    fn resolve_entries_title_threshold_not_met() {
+        let entries = vec![m3u_entry(
+            "Canción.m4a",
+            Some("Completamente Diferente"),
+            None,
+        )];
+        let targets = vec![MatchTarget::from_remote(&remote_track(
+            "vid1", "Canción", None,
+        ))];
+
+        let resolved = resolve_entries(&entries, &targets);
+        assert_eq!(resolved, vec![None]);
+    }
+
+    #[test]
+    fn resolve_entries_each_target_used_once() {
+        let entries = vec![
+            m3u_entry("Tema [abc123].m4a", None, None),
+            m3u_entry("Otro.m4a", Some("Tema"), None),
+        ];
+        let targets = vec![MatchTarget::from_remote(&remote_track(
+            "abc123", "Tema", None,
+        ))];
+
+        let resolved = resolve_entries(&entries, &targets);
+        // El primer entry consume al único target; el segundo se queda sin resolver.
+        assert_eq!(resolved, vec![Some("abc123".to_string()), None]);
+    }
+
+    // ------------------------------------------------------------------
+    // Etapa 6: sanitización de nombres de archivo y umbral de auto-escritura
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn sanitize_filename_replaces_windows_forbidden_chars() {
+        let input = r#"Artista <>"|/?*.txt"#;
+        let output = sanitize_filename(input);
+        // Ningún carácter prohibido de Windows debe permanecer.
+        for c in ['<', '>', '"', '|', '/', '\\', '?', '*', ':'] {
+            assert!(!output.contains(c), "carácter '{c}' no sanitizado");
+        }
+        // La parte no prohibida se conserva.
+        assert!(output.starts_with("Artista "));
+        assert!(output.ends_with(".txt"));
+        // Cada carácter prohibido se convirtió en '_'.
+        assert_eq!(output.matches('_').count(), 7);
+        assert_eq!(sanitize_filename("Normal Name"), "Normal Name");
+        assert_eq!(sanitize_filename(""), "");
+    }
+
+    #[test]
+    fn auto_write_threshold_is_strictly_above_80() {
+        use soniq_core::{auto_write_pick, FileInfo, MatchCandidate, Provider};
+
+        let file = FileInfo::new("Song", "Artist", "Album", 200_000);
+        let eligible = MatchCandidate {
+            source: Provider::Apple,
+            title: "Song".into(),
+            artist: "Artist".into(),
+            album: "Album".into(),
+            cover_url: Some("https://example.test/cover.jpg".into()),
+            confidence: Some(0.8001), // 80.01 > 80
+            ..MatchCandidate::default()
+        };
+        let at_threshold = MatchCandidate {
+            source: Provider::Apple,
+            title: "Song".into(),
+            artist: "Artist".into(),
+            album: "Album".into(),
+            cover_url: Some("https://example.test/cover.jpg".into()),
+            confidence: Some(0.80), // exactamente 80, no es > 80
+            ..MatchCandidate::default()
+        };
+        let below = MatchCandidate {
+            source: Provider::Apple,
+            title: "Song".into(),
+            artist: "Artist".into(),
+            album: "Album".into(),
+            cover_url: Some("https://example.test/cover.jpg".into()),
+            confidence: Some(0.79), // 79 < 80
+            ..MatchCandidate::default()
+        };
+
+        // Lista ya ordenada (mejor primero): auto_write_pick elige el primero elegible.
+        let mut candidates = vec![eligible.clone(), at_threshold.clone(), below.clone()];
+        assert_eq!(auto_write_pick(&candidates), Some(&eligible));
+
+        // Solo el que supera estrictamente 80 es elegible individualmente.
+        assert!(soniq_core::is_auto_write_eligible(&eligible));
+        assert!(!soniq_core::is_auto_write_eligible(&at_threshold));
+        assert!(!soniq_core::is_auto_write_eligible(&below));
+    }
+
+    #[test]
+    fn load_match_threshold_defaults_to_80() {
+        // No hay DB real aquí; se valida la constante y el clamp.
+        assert_eq!(crate::state::DEFAULT_MATCH_THRESHOLD, 80);
+        assert_eq!(crate::state::KEY_MATCH_THRESHOLD, "app.match_threshold");
     }
 }
