@@ -27,7 +27,7 @@ pub use input::TextInput;
 pub use net::ReqwestHttpClient;
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
@@ -49,8 +49,9 @@ use soniq_downloader::{DownloadJobManager, DownloadJobSnapshot, PlaylistInfo, Se
 use soniq_m3u::{path_key, M3uEntry, WriteEntry, WriteOptions};
 use soniq_storage::{
     load_app_settings, load_download_settings, load_metadata_settings, load_playlist_settings,
-    save_app_settings, save_metadata_settings, AppSettingsDto, Database, DownloadHistoryEntry,
-    DownloadSettings, MetadataSettings, PlaylistSettings, TrackRecord,
+    save_app_settings, save_download_settings, save_metadata_settings, save_playlist_settings,
+    AppSettingsDto, Database, DownloadHistoryEntry, DownloadSettings, MetadataSettings,
+    PlaylistSettings, TrackRecord,
 };
 
 use state::{
@@ -248,6 +249,31 @@ pub struct SoniqApp {
     inspect_sort_dir: SortDir,
     inspect_selected_index: Option<usize>,
     inspect_local: Option<LocalMetadata>,
+    download_settings: DownloadSettings,
+    // --- Vista Ajustes (Etapa Y8) ---
+    cookies_status: String,
+    cookies_configured_at: Option<String>,
+    yt_dlp_version: Option<String>,
+    yt_dlp_latest_version: Option<String>,
+    yt_dlp_checking: bool,
+    yt_dlp_update_available: bool,
+    // Preferencias editables de Ajustes (Etapa Y8).
+    settings_download_embed_thumbnail: bool,
+    settings_download_embed_metadata: bool,
+    settings_playlist_embed_thumbnail: bool,
+    settings_playlist_embed_metadata: bool,
+    settings_playlist_skip_existing: bool,
+    settings_metadata_prefetch_lyrics: bool,
+    settings_metadata_auto_write_enabled: bool,
+    // Entradas de preferencias de Ajustes (Etapa Y8).
+    settings_download_quality_input: Entity<TextInput>,
+    settings_download_container_input: Entity<TextInput>,
+    settings_playlist_quality_input: Entity<TextInput>,
+    settings_playlist_container_input: Entity<TextInput>,
+    settings_playlist_retries_input: Entity<TextInput>,
+    settings_metadata_prefetch_delay_input: Entity<TextInput>,
+    settings_metadata_prefetch_count_input: Entity<TextInput>,
+    settings_metadata_auto_write_threshold_input: Entity<TextInput>,
 }
 
 impl SoniqApp {
@@ -344,6 +370,15 @@ impl SoniqApp {
                 format!("No se pudo abrir {}: {error}", db_path.display()),
             ),
         }
+
+        // Estado de las cookies de YouTube.
+        let cookies_status = if settings.cookies_txt.trim().is_empty() {
+            "No configurado".to_string()
+        } else if Path::new(&settings.cookies_txt).is_file() {
+            "Configurado".to_string()
+        } else {
+            "Archivo no encontrado".to_string()
+        };
 
         let yt_initial = settings.yt_dlp.clone();
         let ffmpeg_initial = settings.ffmpeg.clone();
@@ -465,6 +500,31 @@ impl SoniqApp {
             TextInput::new("25-1000", inspect_page_size_default.to_string(), cx)
         });
         let inspect_m3u_input = cx.new(|cx| TextInput::new("ruta al archivo .m3u", String::new(), cx));
+        // Entradas de preferencias de Ajustes (Etapa Y8).
+        let settings_download_quality_input = cx.new(|cx| {
+            TextInput::new("calidad (best/high/medium/low)", download_settings.quality.clone(), cx)
+        });
+        let settings_download_container_input = cx.new(|cx| {
+            TextInput::new("formato (auto/m4a/opus/original)", download_settings.container.clone(), cx)
+        });
+        let settings_playlist_quality_input = cx.new(|cx| {
+            TextInput::new("calidad (best/high/medium/low)", playlist_settings.quality.clone(), cx)
+        });
+        let settings_playlist_container_input = cx.new(|cx| {
+            TextInput::new("formato (auto/m4a/opus/original)", playlist_settings.container.clone(), cx)
+        });
+        let settings_playlist_retries_input = cx.new(|cx| {
+            TextInput::new("reintentos (0-5)", playlist_settings.retries.to_string(), cx)
+        });
+        let settings_metadata_prefetch_delay_input = cx.new(|cx| {
+            TextInput::new("delay prefetch (ms)", metadata_settings.prefetch_delay_ms.to_string(), cx)
+        });
+        let settings_metadata_prefetch_count_input = cx.new(|cx| {
+            TextInput::new("count prefetch (1-10)", metadata_settings.prefetch_count.to_string(), cx)
+        });
+        let settings_metadata_auto_write_threshold_input = cx.new(|cx| {
+            TextInput::new("umbral auto-write (0-100)", metadata_settings.auto_write_threshold.to_string(), cx)
+        });
         let playlist_range_end_input = cx.new(|cx| TextInput::new("Fin", String::new(), cx));
         let playlist_page_size = playlist_settings.tracks_per_page;
         let download_opt_quality = download_settings.quality.clone();
@@ -522,6 +582,8 @@ impl SoniqApp {
             new_playlist_folder,
             new_playlist_m3u,
             remote_open: false,
+            cookies_status,
+            cookies_configured_at: None,
             busy: None,
             update_deps_result: None,
             save_feedback: None,
@@ -584,7 +646,7 @@ impl SoniqApp {
             playlist_drag_selecting: true,
             playlist_drag_last: None,
             playlist_download_pending: None,
-            playlist_settings,
+            playlist_settings: playlist_settings.clone(),
             playlist_scroll: ScrollHandle::new(),
             // --- Vista Metadata (Etapa Y6) ---
             metadata_folder_input,
@@ -596,13 +658,21 @@ impl SoniqApp {
             metadata_page: 0,
             metadata_page_size: metadata_settings.files_per_page,
             metadata_page_size_input,
-            metadata_settings,
+            metadata_settings: metadata_settings.clone(),
             metadata_folder_browser_open: false,
             metadata_folder_browser_path: String::new(),
             metadata_folder_browser_parent: None,
             metadata_folder_browser_folders: Vec::new(),
             metadata_folder_browser_error: None,
             metadata_m3u_input,
+            settings_download_quality_input,
+            settings_download_container_input,
+            settings_playlist_quality_input,
+            settings_playlist_container_input,
+            settings_playlist_retries_input,
+            settings_metadata_prefetch_delay_input,
+            settings_metadata_prefetch_count_input,
+            settings_metadata_auto_write_threshold_input,
             metadata_m3u_entries: Vec::new(),
             metadata_query: String::new(),
             metadata_sort_by: FileSortBy::Name,
@@ -627,7 +697,25 @@ impl SoniqApp {
             inspect_sort_dir: SortDir::Asc,
             inspect_selected_index: None,
             inspect_local: None,
+            yt_dlp_version: None,
+            yt_dlp_latest_version: None,
+            yt_dlp_checking: false,
+            yt_dlp_update_available: false,
+            settings_download_embed_thumbnail: download_settings.embed_thumbnail,
+            settings_download_embed_metadata: download_settings.embed_metadata,
+            settings_playlist_embed_thumbnail: playlist_settings.embed_thumbnail,
+            settings_playlist_embed_metadata: playlist_settings.embed_metadata,
+            settings_playlist_skip_existing: playlist_settings.skip_existing,
+            settings_metadata_prefetch_lyrics: metadata_settings.prefetch_lyrics,
+            settings_metadata_auto_write_enabled: metadata_settings.auto_write_enabled,
+            download_settings,
         };
+
+        // Consultar versión de yt-dlp al iniciar (sin consola).
+        let yt_dlp_for_version = app.settings.yt_dlp.clone();
+        let tx_for_version = app.tx.clone();
+        state::spawn_check_yt_dlp_version(yt_dlp_for_version, tx_for_version);
+
         Self::spawn_message_pump(rx, cx);
         app
     }
@@ -1381,6 +1469,14 @@ impl SoniqApp {
                     }
                 }
             }
+            BackgroundMessage::YtDlpVersionFetched { version } => {
+                self.yt_dlp_version = Some(version.clone());
+                self.yt_dlp_checking = false;
+                // Comparar con la versión configurada (simple: si es diferente, hay actualización).
+                let configured = self.settings.yt_dlp.trim().to_string();
+                self.yt_dlp_update_available = !configured.is_empty() && version != configured;
+                cx.notify();
+            }
         }
     }
 
@@ -1850,7 +1946,7 @@ impl SoniqApp {
             cookies_txt: self.cookies_input.read(cx).value().trim().to_string(),
             spotify_venv: self.spotify_input.read(cx).value().trim().to_string(),
         };
-        let result = (|| -> Result<(), String> {
+        let result = (|| -> Result<(DownloadSettings, PlaylistSettings, MetadataSettings), String> {
             let mut db = Database::open(&self.db_path)
                 .map_err(|error| format!("no se pudo abrir la base de datos: {error}"))?;
             save_app_settings(&mut db, &dto)
@@ -1864,11 +1960,117 @@ impl SoniqApp {
                 .unwrap_or(state::DEFAULT_MATCH_THRESHOLD)
                 .clamp(0, 100);
             state::save_match_threshold(&mut db, threshold)?;
-            Ok(())
+
+            // --- Preferencias de descargas (Etapa Y8) ---
+            let downloads = DownloadSettings {
+                quality: self
+                    .settings_download_quality_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .to_string(),
+                container: self
+                    .settings_download_container_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .to_string(),
+                embed_thumbnail: self.settings_download_embed_thumbnail,
+                embed_metadata: self.settings_download_embed_metadata,
+            };
+            save_download_settings(&mut db, &downloads)
+                .map_err(|error| format!("no se pudieron guardar los ajustes de descarga: {error}"))?;
+
+            // --- Preferencias de playlists (Etapa Y8) ---
+            let retries: u32 = self
+                .settings_playlist_retries_input
+                .read(cx)
+                .value()
+                .trim()
+                .parse()
+                .unwrap_or(2)
+                .clamp(0, 5);
+            let tracks_per_page: u32 = self
+                .playlist_page_size_input
+                .read(cx)
+                .value()
+                .trim()
+                .parse()
+                .unwrap_or(100)
+                .clamp(10, 1000);
+            let playlists = PlaylistSettings {
+                quality: self
+                    .settings_playlist_quality_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .to_string(),
+                container: self
+                    .settings_playlist_container_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .to_string(),
+                embed_thumbnail: self.settings_playlist_embed_thumbnail,
+                embed_metadata: self.settings_playlist_embed_metadata,
+                skip_existing: self.settings_playlist_skip_existing,
+                retries,
+                tracks_per_page,
+            };
+            save_playlist_settings(&mut db, &playlists)
+                .map_err(|error| format!("no se pudieron guardar los ajustes de playlist: {error}"))?;
+
+            // --- Preferencias de Metadata (Etapa Y8) ---
+            let prefetch_delay_ms: u32 = self
+                .settings_metadata_prefetch_delay_input
+                .read(cx)
+                .value()
+                .trim()
+                .parse()
+                .unwrap_or(3000)
+                .min(10_000);
+            let prefetch_count: u32 = self
+                .settings_metadata_prefetch_count_input
+                .read(cx)
+                .value()
+                .trim()
+                .parse()
+                .unwrap_or(1)
+                .clamp(1, 10);
+            let files_per_page: u32 = self
+                .metadata_page_size_input
+                .read(cx)
+                .value()
+                .trim()
+                .parse()
+                .unwrap_or(100)
+                .clamp(25, 1000);
+            let metadata = MetadataSettings {
+                prefetch_delay_ms,
+                prefetch_count,
+                prefetch_lyrics: self.settings_metadata_prefetch_lyrics,
+                auto_write_enabled: self.settings_metadata_auto_write_enabled,
+                auto_write_threshold: self
+                    .settings_metadata_auto_write_threshold_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .parse()
+                    .unwrap_or(80)
+                    .clamp(0, 100),
+                files_per_page,
+            };
+            save_metadata_settings(&mut db, &metadata)
+                .map_err(|error| format!("no se pudieron guardar los ajustes de metadata: {error}"))?;
+
+            Ok((downloads, playlists, metadata))
         })();
         match result {
-            Ok(()) => {
+            Ok((downloads, playlists, metadata)) => {
                 self.settings = dto;
+                self.download_settings = downloads;
+                self.playlist_settings = playlists;
+                self.metadata_settings = metadata;
                 self.save_feedback = Some(SaveFeedback {
                     ok: true,
                     message: "Guardado en soniq.db".to_string(),
@@ -1885,6 +2087,100 @@ impl SoniqApp {
                 });
                 self.push_log(LogLevel::Error, message);
             }
+        }
+        cx.notify();
+    }
+
+    // --- Acciones de Ajustes (Etapa Y8) ---
+
+    fn start_reset_settings(&mut self, cx: &mut Context<Self>) {
+        self.download_settings = DownloadSettings::default();
+        self.playlist_settings = PlaylistSettings::default();
+        self.metadata_settings = MetadataSettings::default();
+        let _ = self
+            .settings_download_quality_input
+            .update(cx, |input, cx| input.set_value("best", cx));
+        let _ = self
+            .settings_download_container_input
+            .update(cx, |input, cx| input.set_value("auto", cx));
+        self.settings_download_embed_thumbnail = true;
+        self.settings_download_embed_metadata = true;
+        let _ = self
+            .settings_playlist_quality_input
+            .update(cx, |input, cx| input.set_value("best", cx));
+        let _ = self
+            .settings_playlist_container_input
+            .update(cx, |input, cx| input.set_value("auto", cx));
+        let _ = self
+            .settings_playlist_retries_input
+            .update(cx, |input, cx| input.set_value("2", cx));
+        let _ = self
+            .playlist_page_size_input
+            .update(cx, |input, cx| input.set_value("100", cx));
+        self.settings_playlist_embed_thumbnail = true;
+        self.settings_playlist_embed_metadata = true;
+        self.settings_playlist_skip_existing = false;
+        let _ = self
+            .settings_metadata_prefetch_delay_input
+            .update(cx, |input, cx| input.set_value("3000", cx));
+        let _ = self
+            .settings_metadata_prefetch_count_input
+            .update(cx, |input, cx| input.set_value("1", cx));
+        let _ = self.settings_metadata_auto_write_threshold_input.update(
+            cx,
+            |input, cx| input.set_value("80", cx),
+        );
+        let _ = self
+            .metadata_page_size_input
+            .update(cx, |input, cx| input.set_value("100", cx));
+        self.settings_metadata_prefetch_lyrics = true;
+        self.settings_metadata_auto_write_enabled = true;
+        cx.notify();
+        self.push_log(LogLevel::Info, "Valores por defecto restablecidos.".to_string());
+    }
+
+    fn start_delete_cookies(&mut self, cx: &mut Context<Self>) {
+        self.cookies_input
+            .update(cx, |input, cx| input.set_value(String::new(), cx));
+        self.cookies_status = "No configurado".to_string();
+        self.cookies_configured_at = None;
+        cx.notify();
+        self.push_log(LogLevel::Info, "Cookies eliminadas.".to_string());
+    }
+
+    fn start_check_yt_dlp_version(&mut self, cx: &mut Context<Self>) {
+        self.yt_dlp_checking = true;
+        self.yt_dlp_version = None;
+        self.yt_dlp_update_available = false;
+        cx.notify();
+        let yt_dlp = self.settings.yt_dlp.clone();
+        let tx = self.tx.clone();
+        state::spawn_check_yt_dlp_version(yt_dlp, tx);
+    }
+
+    fn start_import_cookies(&mut self, cx: &mut Context<Self>) {
+        let path = self.cookies_input.read(cx).value().trim().to_string();
+        if path.is_empty() {
+            self.push_log(
+                LogLevel::Warning,
+                "Indica una ruta al archivo cookies.txt.".to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        if Path::new(&path).is_file() {
+            self.cookies_status = "Configurado".to_string();
+            self.cookies_configured_at = Some(now_clock());
+            self.push_log(
+                LogLevel::Success,
+                format!("Cookies importadas desde '{path}'."),
+            );
+        } else {
+            self.cookies_status = "Archivo no encontrado".to_string();
+            self.push_log(
+                LogLevel::Error,
+                format!("El archivo '{path}' no existe."),
+            );
         }
         cx.notify();
     }
@@ -2953,11 +3249,12 @@ impl SoniqApp {
     fn render_settings(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let header = self.view_header(
             "Ajustes",
-            "Rutas de herramientas y mantenimiento".to_string(),
+            "Preferencias, rutas, autenticación y mantenimiento".to_string(),
             cx,
         );
         let busy = self.busy.is_some();
         let updating = self.busy == Some(Operation::UpdateDeps);
+        let checking_version = self.yt_dlp_checking;
 
         let feedback_element = if let Some(feedback) = &self.save_feedback {
             let color = if feedback.ok {
@@ -3002,6 +3299,469 @@ impl SoniqApp {
             }),
         );
 
+        let reset_button = button(
+            "reset-settings",
+            "Restablecer valores por defecto",
+            Some(icons::WARNING),
+            ButtonKind::DangerGhost,
+            busy,
+            cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                this.start_reset_settings(cx);
+            }),
+        );
+
+        // ===== Tarjeta: Descargas =====
+        let downloads_card = div()
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            .p(px(20.0))
+            .rounded(px(theme::CONTAINER_RADIUS))
+            .bg(theme::surface())
+            .border_1()
+            .border_color(theme::border())
+            .child(section_label("DESCARGAS"))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(inspector_label("Calidad por defecto"))
+                    .child(self.settings_download_quality_input.clone()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(inspector_label("Formato por defecto"))
+                    .child(self.settings_download_container_input.clone()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(button(
+                        "settings-download-embed-thumbnail",
+                        if self.settings_download_embed_thumbnail {
+                            "Incrustar portada (activado)"
+                        } else {
+                            "Incrustar portada"
+                        },
+                        None,
+                        ButtonKind::Secondary,
+                        false,
+                        cx.listener(move |this: &mut Self, _: &ClickEvent, _window, cx| {
+                            this.settings_download_embed_thumbnail =
+                                !this.settings_download_embed_thumbnail;
+                        }),
+                    ))
+                    .child(button(
+                        "settings-download-embed-metadata",
+                        if self.settings_download_embed_metadata {
+                            "Incrustar metadatos (activado)"
+                        } else {
+                            "Incrustar metadatos"
+                        },
+                        None,
+                        ButtonKind::Secondary,
+                        false,
+                        cx.listener(move |this: &mut Self, _: &ClickEvent, _window, cx| {
+                            this.settings_download_embed_metadata =
+                                !this.settings_download_embed_metadata;
+                        }),
+                    )),
+            );
+
+        // ===== Tarjeta: Playlists =====
+        let playlists_card = div()
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            .p(px(20.0))
+            .rounded(px(theme::CONTAINER_RADIUS))
+            .bg(theme::surface())
+            .border_1()
+            .border_color(theme::border())
+            .child(section_label("PLAYLISTS"))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(inspector_label("Calidad por defecto"))
+                    .child(self.settings_playlist_quality_input.clone()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(inspector_label("Formato por defecto"))
+                    .child(self.settings_playlist_container_input.clone()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(inspector_label("Reintentos (0-5)"))
+                    .child(self.settings_playlist_retries_input.clone()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(inspector_label("Pistas por página (10-1000)"))
+                    .child(self.playlist_page_size_input.clone()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(button(
+                        "settings-playlist-embed-thumbnail",
+                        if self.settings_playlist_embed_thumbnail {
+                            "Incrustar portada (activado)"
+                        } else {
+                            "Incrustar portada"
+                        },
+                        None,
+                        ButtonKind::Secondary,
+                        false,
+                        cx.listener(move |this: &mut Self, _: &ClickEvent, _window, cx| {
+                            this.settings_playlist_embed_thumbnail =
+                                !this.settings_playlist_embed_thumbnail;
+                        }),
+                    ))
+                    .child(button(
+                        "settings-playlist-embed-metadata",
+                        if self.settings_playlist_embed_metadata {
+                            "Incrustar metadatos (activado)"
+                        } else {
+                            "Incrustar metadatos"
+                        },
+                        None,
+                        ButtonKind::Secondary,
+                        false,
+                        cx.listener(move |this: &mut Self, _: &ClickEvent, _window, cx| {
+                            this.settings_playlist_embed_metadata =
+                                !this.settings_playlist_embed_metadata;
+                        }),
+                    ))
+                    .child(button(
+                        "settings-playlist-skip-existing",
+                        if self.settings_playlist_skip_existing {
+                            "Omitir ya descargadas (activado)"
+                        } else {
+                            "Omitir ya descargadas"
+                        },
+                        None,
+                        ButtonKind::Secondary,
+                        false,
+                        cx.listener(move |this: &mut Self, _: &ClickEvent, _window, cx| {
+                            this.settings_playlist_skip_existing =
+                                !this.settings_playlist_skip_existing;
+                        }),
+                    )),
+            );
+
+        // ===== Tarjeta: Metadata =====
+        let metadata_card = div()
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            .p(px(20.0))
+            .rounded(px(theme::CONTAINER_RADIUS))
+            .bg(theme::surface())
+            .border_1()
+            .border_color(theme::border())
+            .child(section_label("METADATA"))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(inspector_label("Delay de prefetch (ms)"))
+                    .child(self.settings_metadata_prefetch_delay_input.clone()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(inspector_label("Count de prefetch (1-10)"))
+                    .child(self.settings_metadata_prefetch_count_input.clone()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(inspector_label("Umbral auto-write (0-100)"))
+                    .child(self.settings_metadata_auto_write_threshold_input.clone()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(inspector_label("Archivos por página (25-1000)"))
+                    .child(self.metadata_page_size_input.clone()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(button(
+                        "settings-metadata-prefetch-lyrics",
+                        if self.settings_metadata_prefetch_lyrics {
+                            "Prefetch de letras (activado)"
+                        } else {
+                            "Prefetch de letras"
+                        },
+                        None,
+                        ButtonKind::Secondary,
+                        false,
+                        cx.listener(move |this: &mut Self, _: &ClickEvent, _window, cx| {
+                            this.settings_metadata_prefetch_lyrics =
+                                !this.settings_metadata_prefetch_lyrics;
+                        }),
+                    ))
+                    .child(button(
+                        "settings-metadata-auto-write",
+                        if self.settings_metadata_auto_write_enabled {
+                            "Auto-write activado (activado)"
+                        } else {
+                            "Auto-write activado"
+                        },
+                        None,
+                        ButtonKind::Secondary,
+                        false,
+                        cx.listener(move |this: &mut Self, _: &ClickEvent, _window, cx| {
+                            this.settings_metadata_auto_write_enabled =
+                                !this.settings_metadata_auto_write_enabled;
+                        }),
+                    )),
+            );
+
+        // ===== Tarjeta: Rutas de herramientas =====
+        let routes_card = div()
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .p(px(20.0))
+            .rounded(px(theme::CONTAINER_RADIUS))
+            .bg(theme::surface())
+            .border_1()
+            .border_color(theme::border())
+            .child(section_label("RUTAS DE HERRAMIENTAS"))
+            .child(settings_row("yt-dlp", &self.yt_dlp_input))
+            .child(settings_row("ffmpeg", &self.ffmpeg_input))
+            .child(settings_row("cookies.txt", &self.cookies_input))
+            .child(settings_row("Spotify uv/venv", &self.spotify_input))
+            .child(settings_row(
+                "Umbral de coincidencia",
+                &self.match_threshold_input,
+            ))
+            .child(divider())
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(14.0))
+                    .min_h(px(32.0))
+            );
+
+        // ===== Tarjeta: Autenticación YouTube =====
+        let cookies_card = div()
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            .p(px(20.0))
+            .rounded(px(theme::CONTAINER_RADIUS))
+            .bg(theme::surface())
+            .border_1()
+            .border_color(theme::border())
+            .child(section_label("AUTENTICACIÓN YOUTUBE"))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.0))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text())
+                            .child("Estado de cookies"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(theme::text_secondary())
+                            .child(format!(
+                                "{} {}",
+                                self.cookies_status,
+                                self.cookies_configured_at
+                                    .as_deref()
+                                    .map(|at| format!("({at})"))
+                                    .unwrap_or_default()
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(self.cookies_input.clone()),
+                    )
+                    .child(button(
+                        "settings-import-cookies",
+                        "Importar cookies",
+                        None,
+                        ButtonKind::Secondary,
+                        busy,
+                        cx.listener(move |this: &mut Self, _: &ClickEvent, _window, cx| {
+                            this.start_import_cookies(cx);
+                        }),
+                    ))
+                    .child(button(
+                        "settings-delete-cookies",
+                        "Eliminar cookies",
+                        None,
+                        ButtonKind::DangerGhost,
+                        busy || self.cookies_status == "No configurado",
+                        cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                            this.start_delete_cookies(cx);
+                        }),
+                    )),
+            )
+            .child(hint(
+                "Las descargas de YouTube usan cookies.txt si está configurado. El archivo se lee en cada descarga y no se modifica.",
+            ));
+
+        // ===== Tarjeta: Versión de yt-dlp =====
+        let yt_dlp_card = div()
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            .p(px(20.0))
+            .rounded(px(theme::CONTAINER_RADIUS))
+            .bg(theme::surface())
+            .border_1()
+            .border_color(theme::border())
+            .child(section_label("VERSIÓN DE YT-DLP"))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text())
+                            .child("Versión instalada"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_family("Consolas")
+                            .text_color(theme::text_secondary())
+                            .child(
+                                self.yt_dlp_version
+                                    .as_deref()
+                                    .unwrap_or("No consultada")
+                                    .to_string(),
+                            ),
+                    )
+                    .child(button(
+                        "settings-check-yt-dlp-version",
+                        if checking_version {
+                            "Consultando…"
+                        } else {
+                            "Consultar versión"
+                        },
+                        Some(icons::SYNC),
+                        ButtonKind::Secondary,
+                        busy || checking_version,
+                        cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                            this.start_check_yt_dlp_version(cx);
+                        }),
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(if self.yt_dlp_update_available {
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(svg_icon(icons::WARNING, 13.0, theme::warning()))
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(theme::warning())
+                                    .child("Hay una actualización disponible"),
+                            )
+                            .into_any_element()
+                    } else if self.yt_dlp_version.is_some() {
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(svg_icon(icons::CHECK, 13.0, theme::positive()))
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(theme::positive())
+                                    .child("Actualizado"),
+                            )
+                            .into_any_element()
+                    } else {
+                        div().into_any_element()
+                    }),
+            )
+            .child(hint(
+                "La versión instalada se consulta con `yt-dlp --version`. El aviso compara contra la versión configurada en las rutas.",
+            ));
+
+        // ===== Tarjeta: Mantenimiento =====
         let mut maintenance_card = div()
             .w_full()
             .flex_shrink_0()
@@ -3108,46 +3868,36 @@ impl SoniqApp {
                             .flex()
                             .flex_col()
                             .gap(px(16.0))
-                            // Tarjeta de rutas
+                            .child(downloads_card)
+                            .child(playlists_card)
+                            .child(metadata_card)
+                            .child(routes_card)
+                            .child(cookies_card)
+                            .child(yt_dlp_card)
+                            .child(divider())
                             .child(
                                 div()
-                                    .w_full()
-                                    .flex_shrink_0()
                                     .flex()
-                                    .flex_col()
-                                    .gap(px(12.0))
-                                    .p(px(20.0))
-                                    .rounded(px(theme::CONTAINER_RADIUS))
-                                    .bg(theme::surface())
-                                    .border_1()
-                                    .border_color(theme::border())
-                                    .child(section_label("RUTAS DE HERRAMIENTAS"))
-                                    .child(settings_row("yt-dlp", &self.yt_dlp_input))
-                                    .child(settings_row("ffmpeg", &self.ffmpeg_input))
-                                    .child(settings_row("cookies.txt", &self.cookies_input))
-                                    .child(settings_row("Spotify uv/venv", &self.spotify_input))
-                                    .child(settings_row(
-                                        "Umbral de coincidencia",
-                                        &self.match_threshold_input,
-                                    ))
-                                    .child(divider())
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(14.0))
+                                    .min_h(px(32.0))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .flex()
+                                            .items_center()
+                                            .child(feedback_element),
+                                    )
                                     .child(
                                         div()
                                             .flex()
                                             .flex_row()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap(px(14.0))
-                                            .min_h(px(32.0))
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w(px(0.0))
-                                                    .flex()
-                                                    .items_center()
-                                                    .child(feedback_element),
-                                            )
-                                            .child(save_button),
+                                            .gap(px(8.0))
+                                            .child(save_button)
+                                            .child(reset_button),
                                     ),
                             )
                             .child(maintenance_card),
@@ -5026,3 +5776,5 @@ fn inspector_field(label: &'static str, value: &str, color: Hsla, mono: bool) ->
         )
         .child(value_element)
 }
+
+

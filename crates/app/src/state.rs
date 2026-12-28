@@ -304,6 +304,10 @@ pub enum BackgroundMessage {
         path: String,
         result: Result<Vec<AudioFileEntry>, String>,
     },
+    /// Versión instalada de `yt-dlp` (consulta opcional).
+    YtDlpVersionFetched {
+        version: String,
+    },
 }
 
 pub fn tone_for_track_status(status: TrackStatus) -> Tone {
@@ -3257,6 +3261,29 @@ pub fn spawn_metadata_scan_inspect(
         let _ = tx.send(BackgroundMessage::InspectScanned {
             path: path_for_message,
             result,
+        });
+    });
+}
+
+/// Consulta la versión instalada de `yt-dlp` (`yt-dlp --version`) en segundo plano.
+pub fn spawn_check_yt_dlp_version(
+    yt_dlp: String,
+    tx: Sender<BackgroundMessage>,
+) {
+    thread::spawn(move || {
+        let result = if yt_dlp.trim().is_empty() {
+            Err("yt-dlp no configurado".to_string())
+        } else {
+            soniq_downloader::process::run_silent(
+                &yt_dlp,
+                &["--version"],
+                Some(Duration::from_secs(10)),
+            )
+            .map(|output| output.stdout.trim().to_string())
+            .map_err(|error| format!("no se pudo consultar la versión de yt-dlp: {error}"))
+        };
+        let _ = tx.send(BackgroundMessage::YtDlpVersionFetched {
+            version: result.unwrap_or_else(|e| format!("Error: {e}")),
         });
     });
 }
