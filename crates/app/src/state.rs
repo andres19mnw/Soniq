@@ -304,6 +304,11 @@ pub enum BackgroundMessage {
         path: String,
         result: Result<Vec<AudioFileEntry>, String>,
     },
+    /// Lectura local de tags/portada para el modal de revisión (etapa Y9).
+    PendingModalLocalRead {
+        video_id: String,
+        result: Result<soniq_metadata::LocalMetadata, String>,
+    },
     /// Versión instalada de `yt-dlp` (consulta opcional).
     YtDlpVersionFetched {
         version: String,
@@ -3494,6 +3499,27 @@ pub fn spawn_metadata_read_local(
             .map_err(|error| format!("no se pudo leer el archivo: {error}"));
         let _ = tx.send(BackgroundMessage::InspectRead {
             path: path_for_message,
+            result,
+        });
+    });
+}
+
+/// Lee tags locales y portada embebida para el modal de revisión (etapa Y9).
+///
+/// A diferencia de [`spawn_metadata_read_local`], el resultado se envía con el
+/// `video_id` de la pista para que el modal lo asocie sin pisar el estado de
+/// la vista Inspect.
+pub fn spawn_pending_modal_read_local(
+    video_id: String,
+    path: PathBuf,
+    tx: Sender<BackgroundMessage>,
+) {
+    let video_id_for_message = video_id.clone();
+    thread::spawn(move || {
+        let result = soniq_metadata::read_local_metadata(&path)
+            .map_err(|error| format!("no se pudo leer el archivo: {error}"));
+        let _ = tx.send(BackgroundMessage::PendingModalLocalRead {
+            video_id: video_id_for_message,
             result,
         });
     });

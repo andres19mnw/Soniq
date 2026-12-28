@@ -165,8 +165,8 @@ en SQLite.
 
 | # | Hallazgo | Dónde | Impacto |
 |---|---|---|---|
-| 1 | El modal de revisión no tiene portada embebida (preview) ni letras del archivo actual; solo campos de texto. La etapa pide "portada + preview + quitar + portadas alternativas" y "letras (multilínea; letra existente + quitar)". | `lib.rs:render_pending_modal` | Medio |
-| 2 | El modal no tiene botón "Ninguno – editar manualmente" ni "Atrás" para volver a la lista de candidatos. | `lib.rs:render_pending_modal` | Bajo |
+| 1 | ~~El modal de revisión no tiene portada embebida (preview) ni letras del archivo actual~~ **Resuelto:** el modal ahora lee `LocalMetadata` del archivo local en segundo plano (`spawn_pending_modal_read_local`), muestra la portada embebida (mime/formato/dimensiones) y las letras actuales; vuelca album_artist/género/año/track/disc/letras del archivo a los campos del modal. | `lib.rs:open_pending_modal`, `lib.rs:handle_message`, `lib.rs:render_pending_modal` | — |
+| 2 | ~~El modal no tiene botón "Ninguno – editar manualmente" ni "Atrás"~~ **Resuelto:** añadidos los botones "Ninguno – editar manualmente" (`clear_pending_candidate`) y "Atrás" (`back_pending_modal_to_candidates`, scroll al inicio del cuerpo). | `lib.rs:render_pending_modal` | — |
 | 3 | `create_playlist` no usa `inspect_playlist` para validar la URL ni pre-cargar información de la playlist; solo crea el registro y el `.m3u` vacío. La etapa dice "usa `inspect_playlist`/jobs/opciones de descarga cuando corresponda". | `state.rs:create_playlist` | Bajo |
 | 4 | La auto-escritura en `process_new_pending_downloads` sigue renombrando el archivo a `Artista - Título.m4a` (comportamiento heredado de la etapa 6). La etapa Y9 dice "escrituras de tags sin renombrar en Metadata/Inspect", pero no especifica si la auto-escritura de descargas debe renombrar o no. | `state.rs:apply_candidate_to_track` | Bajo (comportamiento heredado) |
 | 5 | No hay pruebas de regresión específicas para la auto-escritura con pipeline compartido ni para el dedupe. Los tests existentes cubren las funciones auxiliares pero no el flujo completo. | `state.rs` tests | Medio |

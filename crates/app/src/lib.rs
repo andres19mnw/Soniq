@@ -166,6 +166,8 @@ pub struct SoniqApp {
     pending_modal_selected_candidate: Option<usize>,
     pending_modal_error: Option<String>,
     pending_modal_scroll: ScrollHandle,
+    /// Lectura local de tags/portada del archivo actual (modal de revisión).
+    pending_modal_local: Option<LocalMetadata>,
     /// Señal de cancelación para la descarga en curso (una sola corrida a la vez).
     download_cancelled: Option<Arc<AtomicBool>>,
     /// Gestor compartido de jobs de descarga (Buscar/Playlist/Descargas).
@@ -627,6 +629,7 @@ impl SoniqApp {
             pending_modal_selected_candidate: None,
             pending_modal_error: None,
             pending_modal_scroll: ScrollHandle::new(),
+            pending_modal_local: None,
             download_cancelled: None,
             download_manager,
             download_jobs_snapshots: HashMap::new(),
@@ -946,6 +949,16 @@ impl SoniqApp {
         self.pending_modal_candidate_video_id = None;
         self.pending_modal_selected_candidate = None;
         self.pending_modal_error = None;
+        self.pending_modal_local = None;
+
+        // Leer tags locales y portada embebida del archivo actual (si existe).
+        if let Some(local_path) = track.local_path.as_deref() {
+            state::spawn_pending_modal_read_local(
+                track.video_id.clone(),
+                std::path::PathBuf::from(local_path),
+                self.tx.clone(),
+            );
+        }
     }
 
     fn close_pending_modal(&mut self, cx: &mut Context<Self>) {
@@ -960,6 +973,7 @@ impl SoniqApp {
         self.pending_modal_candidate_video_id = None;
         self.pending_modal_selected_candidate = None;
         self.pending_modal_error = None;
+        self.pending_modal_local = None;
         cx.notify();
     }
 
@@ -1018,6 +1032,23 @@ impl SoniqApp {
         }
         self.select_pending_candidate(index, cx);
         self.save_pending_modal(cx);
+    }
+
+    /// "Ninguno – editar manualmente": limpia la selección de candidato y
+    /// conserva los campos actuales para que el usuario los corrija a mano.
+    fn clear_pending_candidate(&mut self, cx: &mut Context<Self>) {
+        self.pending_modal_selected_candidate = None;
+        self.pending_modal_error = None;
+        cx.notify();
+    }
+
+    /// "Atrás": limpia la selección del candidato actual y vuelve al inicio
+    /// del cuerpo del modal (campos + lista de candidatos).
+    fn back_pending_modal_to_candidates(&mut self, cx: &mut Context<Self>) {
+        self.pending_modal_selected_candidate = None;
+        self.pending_modal_error = None;
+        self.pending_modal_scroll.scroll_to_top_of_item(0);
+        cx.notify();
     }
 
     fn start_modal_rescan(&mut self, cx: &mut Context<Self>) {
@@ -1541,6 +1572,53 @@ impl SoniqApp {
                     }
                 }
                 self.inspect_scan_loading = false;
+                cx.notify();
+            }
+            BackgroundMessage::PendingModalLocalRead { video_id, result } => {
+                if self.pending_modal_track.as_deref() == Some(video_id.as_str()) {
+                    match result {
+                        Ok(local) => {
+                            self.pending_modal_local = Some(local.clone());
+                            // Volcar tags y letras del archivo a los campos del modal
+                            // (solo si el usuario no ha editado nada todavía).
+                            self.pending_modal_album_artist
+                                .update(cx, |input, cx| {
+                                    input.set_value(local.tags.album_artist.clone(), cx)
+                                });
+                            self.pending_modal_genre
+                                .update(cx, |input, cx| input.set_value(local.tags.genre.clone(), cx));
+                            self.pending_modal_year
+                                .update(cx, |input, cx| {
+                                    input.set_value(
+                                        local.tags.year.map(|y| y.to_string()).unwrap_or_default(),
+                                        cx,
+                                    )
+                                });
+                            self.pending_modal_track_number
+                                .update(cx, |input, cx| {
+                                    input.set_value(
+                                        local.tags.track_number.map(|t| t.to_string()).unwrap_or_default(),
+                                        cx,
+                                    )
+                                });
+                            self.pending_modal_disc_number
+                                .update(cx, |input, cx| {
+                                    input.set_value(
+                                        local.tags.disc_number.map(|d| d.to_string()).unwrap_or_default(),
+                                        cx,
+                                    )
+                                });
+                            if !local.tags.lyrics.is_empty() {
+                                self.pending_modal_lyrics.update(cx, |input, cx| {
+                                    input.set_value(local.tags.lyrics.clone(), cx)
+                                });
+                            }
+                        }
+                        Err(_) => {
+                            self.pending_modal_local = None;
+                        }
+                    }
+                }
                 cx.notify();
             }
             BackgroundMessage::InspectScanned { path, result } => {
@@ -4750,37 +4828,128 @@ impl SoniqApp {
                     .child(field("Disc", self.pending_modal_disc_number.clone())),
             )
             .child(field("URL de portada", self.pending_modal_cover_url.clone()))
-            .child(field("Letras (LRC)", self.pending_modal_lyrics.clone()))
-            .child(
+            .child(field("Letras (LRC)", self.pending_modal_lyrics.clone()));
+
+        // Portada y letras actuales del archivo (lectura local, solo lectura).
+        if let Some(local) = self.pending_modal_local.clone() {
+            let cover_block = if let Some(cover) = &local.cover {
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .size(px(88.0))
+                            .bg(theme::accent_soft())
+                            .rounded(px(4.0))
+                            .overflow_hidden()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .border_1()
+                            .border_color(theme::border())
+                            .child(
+                                div()
+                                    .text_size(px(8.0))
+                                    .text_color(theme::text_disabled())
+                                    .child("portada"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(9.5))
+                            .text_color(theme::text_disabled())
+                            .whitespace_normal()
+                            .child(format!(
+                                "{} · {} · {}x{}",
+                                cover.mime,
+                                cover.format.as_deref().unwrap_or("?"),
+                                cover.width,
+                                cover.height
+                            )),
+                    )
+            } else {
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(svg_icon(icons::MUSIC, 32.0, theme::text_disabled()))
+                    .child(
+                        div()
+                            .text_size(px(9.5))
+                            .text_color(theme::text_disabled())
+                            .child("Sin portada embebida"),
+                    )
+            };
+            let lyrics_preview = if local.tags.lyrics.trim().is_empty() {
+                "Sin letras en el archivo.".to_string()
+            } else {
+                local.tags.lyrics.clone()
+            };
+            body = body.child(
                 div()
                     .flex()
                     .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(button(
-                        "pending-modal-rescan",
-                        "Re-escanear proveedores",
-                        Some(icons::SYNC),
-                        ButtonKind::Secondary,
-                        busy,
-                        cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
-                            this.start_modal_rescan(cx);
-                        }),
-                    ))
-                    .when(
-                        !title_value.trim().is_empty() && !artist_value.trim().is_empty(),
-                        |el| {
-                            el.child(
+                    .items_start()
+                    .gap(px(10.0))
+                    .p(px(10.0))
+                    .rounded(px(theme::CONTROL_RADIUS))
+                    .bg(theme::bg())
+                    .border_1()
+                    .border_color(theme::border())
+                    .child(cover_block)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .gap(px(4.0))
+                            .child(section_label("ACTUAL EN EL ARCHIVO"))
+                            .child(
                                 div()
-                                    .text_size(px(10.5))
-                                    .text_color(theme::text_disabled())
-                                    .child(
-                                        "El re-escaneo usa el título y el artista escritos arriba.",
-                                    ),
-                            )
-                        },
+                                    .text_size(px(11.0))
+                                    .line_height(px(15.0))
+                                    .text_color(theme::text_secondary())
+                                    .whitespace_normal()
+                                    .child(lyrics_preview),
+                            ),
                     ),
             );
+        }
+
+        body = body.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(button(
+                    "pending-modal-rescan",
+                    "Re-escanear proveedores",
+                    Some(icons::SYNC),
+                    ButtonKind::Secondary,
+                    busy,
+                    cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                        this.start_modal_rescan(cx);
+                    }),
+                ))
+                .when(
+                    !title_value.trim().is_empty() && !artist_value.trim().is_empty(),
+                    |el| {
+                        el.child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(theme::text_disabled())
+                                .child(
+                                    "El re-escaneo usa el título y el artista escritos arriba.",
+                                ),
+                        )
+                    },
+                ),
+        );
 
         if let Some(error) = error {
             body = body.child(
@@ -4808,6 +4977,40 @@ impl SoniqApp {
         body = body
             .child(divider())
             .child(section_label("CANDIDATOS DE PROVEEDORES"));
+
+        // Acciones de candidato: "Ninguno – editar manualmente" y "Atrás".
+        if scanned && !candidates.is_empty() {
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(button(
+                        "pending-modal-none",
+                        "Ninguno – editar manualmente",
+                        None,
+                        ButtonKind::Ghost,
+                        busy,
+                        cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                            this.clear_pending_candidate(cx);
+                        }),
+                    ))
+                    .when(selected.is_some(), |el| {
+                        el.child(button(
+                            "pending-modal-back",
+                            "Atrás",
+                            Some(icons::CHEVRON_UP),
+                            ButtonKind::Ghost,
+                            busy,
+                            cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                                this.back_pending_modal_to_candidates(cx);
+                            }),
+                        ))
+                    }),
+            );
+        }
+
         if scanned && candidates.is_empty() {
             body = body.child(
                 div()
