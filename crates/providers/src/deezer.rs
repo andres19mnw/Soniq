@@ -53,6 +53,7 @@ struct DeezerTrackDetail {
     title: Option<String>,
     duration: Option<i64>,
     artist: Option<DeezerArtist>,
+    contributors: Option<Vec<DeezerArtist>>,
     album: Option<DeezerAlbum>,
     position: Option<i64>,
     disk_number: Option<i64>,
@@ -114,13 +115,28 @@ impl DeezerClient {
     }
 
     /// Obtiene el detalle completo de una pista por ID de Deezer.
-    pub async fn get_full_details(&mut self, track_id: i64) -> ProviderResult<Option<MatchCandidate>> {
+    pub async fn get_full_details(
+        &mut self,
+        track_id: i64,
+    ) -> ProviderResult<Option<MatchCandidate>> {
         let url = format!("{}/track/{}", self.base_url, track_id);
         let text = self.http.get_text(&url).await?;
-        let detail: DeezerTrackDetail = serde_json::from_str(&text).map_err(|e| {
-            ProviderError::Json { source: e }
-        })?;
+        let detail: DeezerTrackDetail =
+            serde_json::from_str(&text).map_err(|e| ProviderError::Json { source: e })?;
         Ok(Some(Self::map_detail(detail)))
+    }
+
+    /// Obtiene el detalle completo por `source_id` textual de un candidato.
+    ///
+    /// Devuelve `Ok(None)` si el id no es numérico.
+    pub async fn get_full_details_by_source_id(
+        &mut self,
+        source_id: &str,
+    ) -> ProviderResult<Option<MatchCandidate>> {
+        let Ok(track_id) = source_id.trim().parse::<i64>() else {
+            return Ok(None);
+        };
+        self.get_full_details(track_id).await
     }
 
     /// URL de búsqueda de Deezer.
@@ -131,9 +147,8 @@ impl DeezerClient {
     /// Descarga y mapea los resultados de una URL de búsqueda.
     async fn fetch_tracks(&mut self, url: &str) -> ProviderResult<Vec<MatchCandidate>> {
         let text = self.http.get_text(url).await?;
-        let response: DeezerSearchResponse = serde_json::from_str(&text).map_err(|e| {
-            ProviderError::Json { source: e }
-        })?;
+        let response: DeezerSearchResponse =
+            serde_json::from_str(&text).map_err(|e| ProviderError::Json { source: e })?;
 
         Ok(response
             .data
@@ -149,10 +164,7 @@ impl DeezerClient {
             source: Provider::Deezer,
             source_id: track.id.map(|id| id.to_string()),
             title: track.title.unwrap_or_default(),
-            artist: track
-                .artist
-                .and_then(|a| a.name)
-                .unwrap_or_default(),
+            artist: track.artist.and_then(|a| a.name).unwrap_or_default(),
             album: album
                 .as_ref()
                 .and_then(|a| a.title.clone())
@@ -185,23 +197,45 @@ impl DeezerClient {
     /// Mapea un `DeezerTrackDetail` a `MatchCandidate`.
     fn map_detail(detail: DeezerTrackDetail) -> MatchCandidate {
         let album = detail.album.clone();
+        let primary_artist = detail
+            .artist
+            .as_ref()
+            .and_then(|a| a.name.clone())
+            .unwrap_or_default();
+        let contributors: Vec<String> = detail
+            .contributors
+            .as_ref()
+            .map(|list| {
+                list.iter()
+                    .filter_map(|artist| artist.name.clone())
+                    .filter(|name| !name.trim().is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let artist = if contributors.len() > 1 {
+            contributors.join(", ")
+        } else {
+            primary_artist.clone()
+        };
         let mut candidate = MatchCandidate {
             source: Provider::Deezer,
             source_id: detail.id.map(|id| id.to_string()),
             title: detail.title.unwrap_or_default(),
-            artist: detail
-                .artist
-                .and_then(|a| a.name)
-                .unwrap_or_default(),
+            artist,
             album: album
                 .as_ref()
                 .and_then(|a| a.title.clone())
                 .unwrap_or_default(),
+            album_artist: if primary_artist.is_empty() {
+                None
+            } else {
+                Some(primary_artist)
+            },
             track_number: detail.position,
             disc_number: detail.disk_number,
             duration_ms: detail.duration.unwrap_or(0) * 1000,
             isrc: detail.isrc,
-            confidence: Some(1.0),
+            confidence: None,
             ..MatchCandidate::default()
         };
 
@@ -291,11 +325,8 @@ mod tests {
     #[tokio::test]
     async fn search_constructs_correct_url() {
         let http = HttpClient::with_timeout(Duration::from_secs(10));
-        let client = crate::http_client::RateLimitedClient::new(
-            "deezer",
-            http,
-            Duration::from_millis(100),
-        );
+        let client =
+            crate::http_client::RateLimitedClient::new("deezer", http, Duration::from_millis(100));
         let deezer = DeezerClient::new(client);
         assert_eq!(deezer.base_url, "https://api.deezer.com");
     }

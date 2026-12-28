@@ -3,7 +3,10 @@
 
 use std::time::Duration;
 
-use soniq_core::{provider_limits, MatchCandidate, Provider};
+use soniq_core::{
+    artist_parts, normalize_artist, provider_limits, score_and_sort, FileInfo, MatchCandidate,
+    Provider,
+};
 
 use crate::apple::AppleClient;
 use crate::deezer::DeezerClient;
@@ -78,42 +81,31 @@ impl ProviderRegistry {
     /// replicando la política de desempate **Apple > Spotify > Deezer**.
     /// Un proveedor que falle se salta y no afecta a los demás.
     pub async fn search_all(&mut self, artist: &str, title: &str) -> Vec<MatchCandidate> {
-        let mut all: Vec<MatchCandidate> = Vec::new();
-
-        // Apple iTunes.
-        if let Some(client) = self.apple.as_mut() {
-            let (limit, _min) = provider_limits(&Provider::Apple);
-            match client.search(artist, title, limit).await {
-                Ok(candidates) => all.extend(candidates),
-                Err(e) => tracing::warn!("Apple falló: {e}"),
-            }
-        }
-
-        // Deezer.
-        if let Some(client) = self.deezer.as_mut() {
-            let (limit, _min) = provider_limits(&Provider::Deezer);
-            match client.search(artist, title, limit).await {
-                Ok(candidates) => all.extend(candidates),
-                Err(e) => tracing::warn!("Deezer falló: {e}"),
-            }
-        }
-
-        // Spotify (puente externo).
-        if let Some(bridge) = self.spotify.as_mut() {
-            let (limit, _min) = provider_limits(&Provider::Spotify);
-            let query = format!("{title} {artist}");
-            let candidates = bridge.search(&query, limit).await;
-            if candidates.is_empty() {
-                tracing::warn!("Spotify no devolvió candidatos para '{query}'");
-            }
-            all.extend(candidates);
-        }
-
-        // Ordenar por (-confidence, provider_rank).
-        use soniq_core::{FileInfo, score_and_sort};
         let file = FileInfo::new(title, artist, "", 0);
-        score_and_sort(&file, &mut all);
+        self.search_for_file(&file).await
+    }
 
+    /// Busca candidatos para un archivo local usando el matcher completo.
+    ///
+    /// Aplica normalización de artista, consulta los proveedores en paralelo
+    /// con fallback al artista principal si hay múltiples y puntúa/ordena los
+    /// resultados con `FileInfo` (título, artista, álbum y duración).
+    pub async fn search_for_file(&mut self, file_info: &FileInfo) -> Vec<MatchCandidate> {
+        let normalized_artist = normalize_artist(&file_info.artist);
+        let parts = artist_parts(&normalized_artist);
+        let title = file_info.title.as_str();
+        let (apple, deezer, spotify) = (&mut self.apple, &mut self.deezer, &mut self.spotify);
+        let (apple_results, deezer_results, spotify_results) = tokio::join!(
+            query_apple(apple, title, &normalized_artist, &parts),
+            query_deezer(deezer, title, &normalized_artist, &parts),
+            query_spotify(spotify, title, &normalized_artist, &parts),
+        );
+
+        let mut all = Vec::new();
+        all.extend(apple_results);
+        all.extend(deezer_results);
+        all.extend(spotify_results);
+        score_and_sort(file_info, &mut all);
         all
     }
 
@@ -147,6 +139,80 @@ impl Default for ProviderRegistry {
     }
 }
 
+async fn query_apple(
+    client: &mut Option<AppleClient>,
+    title: &str,
+    artist: &str,
+    parts: &[String],
+) -> Vec<MatchCandidate> {
+    let Some(client) = client.as_mut() else {
+        return Vec::new();
+    };
+    let (limit, min_results) = provider_limits(&Provider::Apple);
+    let mut results = match client.search(artist, title, limit).await {
+        Ok(candidates) => candidates,
+        Err(error) => {
+            tracing::warn!("Apple falló: {error}");
+            Vec::new()
+        }
+    };
+    if results.len() < min_results && parts.len() > 1 {
+        match client.search(&parts[0], title, limit).await {
+            Ok(candidates) => results.extend(candidates),
+            Err(error) => tracing::warn!("Apple falló (fallback): {error}"),
+        }
+    }
+    results
+}
+
+async fn query_deezer(
+    client: &mut Option<DeezerClient>,
+    title: &str,
+    artist: &str,
+    parts: &[String],
+) -> Vec<MatchCandidate> {
+    let Some(client) = client.as_mut() else {
+        return Vec::new();
+    };
+    let (limit, min_results) = provider_limits(&Provider::Deezer);
+    let mut results = match client.search(artist, title, limit).await {
+        Ok(candidates) => candidates,
+        Err(error) => {
+            tracing::warn!("Deezer falló: {error}");
+            Vec::new()
+        }
+    };
+    if results.len() < min_results && parts.len() > 1 {
+        match client.search(&parts[0], title, limit).await {
+            Ok(candidates) => results.extend(candidates),
+            Err(error) => tracing::warn!("Deezer falló (fallback): {error}"),
+        }
+    }
+    results
+}
+
+async fn query_spotify(
+    bridge: &mut Option<SpotifyBridge>,
+    title: &str,
+    artist: &str,
+    parts: &[String],
+) -> Vec<MatchCandidate> {
+    let Some(bridge) = bridge.as_mut() else {
+        return Vec::new();
+    };
+    let (limit, min_results) = provider_limits(&Provider::Spotify);
+    let query = format!("{title} {artist}");
+    let mut results = bridge.search(&query, limit).await;
+    if results.is_empty() {
+        tracing::warn!("Spotify no devolvió candidatos para '{query}'");
+    }
+    if results.len() < min_results && parts.len() > 1 {
+        let fallback_query = format!("{title} {}", parts[0]);
+        results.extend(bridge.search(&fallback_query, limit).await);
+    }
+    results
+}
+
 /// Mapa de fallos por proveedor para diagnóstico.
 #[derive(Debug, Default, Clone)]
 pub struct ProviderFailureMap {
@@ -159,10 +225,7 @@ impl ProviderFailureMap {
     }
 
     pub fn record_failure(&mut self, provider: &str) {
-        *self
-            .failures
-            .entry(provider.to_string())
-            .or_insert(0) += 1;
+        *self.failures.entry(provider.to_string()).or_insert(0) += 1;
     }
 
     pub fn get(&self, provider: &str) -> u32 {

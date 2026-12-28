@@ -18,8 +18,24 @@ pub struct HttpClient {
 impl HttpClient {
     /// Crea un cliente HTTP con el timeout dado (por defecto 10 s).
     pub fn with_timeout(timeout: Duration) -> Self {
-        let client = Client::builder()
-            .timeout(timeout)
+        Self::build(timeout, None)
+    }
+
+    /// Crea un cliente HTTP con timeout y cabecera `User-Agent` por defecto.
+    pub fn with_user_agent(timeout: Duration, user_agent: impl Into<String>) -> Self {
+        Self::build(timeout, Some(user_agent.into()))
+    }
+
+    fn build(timeout: Duration, user_agent: Option<String>) -> Self {
+        let mut builder = Client::builder().timeout(timeout);
+        if let Some(value) = user_agent {
+            let mut headers = reqwest::header::HeaderMap::new();
+            if let Ok(header) = reqwest::header::HeaderValue::from_str(&value) {
+                headers.insert(reqwest::header::USER_AGENT, header);
+            }
+            builder = builder.default_headers(headers);
+        }
+        let client = builder
             .build()
             .expect("reqwest::Client siempre se construye con timeout válido");
         Self { client, timeout }
@@ -28,9 +44,12 @@ impl HttpClient {
     /// Realiza una `GET` a la URL dada.
     pub async fn get(&self, url: &str) -> ProviderResult<reqwest::Response> {
         debug!("GET {url}");
-        let response = self.client.get(url).send().await.map_err(|source| {
-            ProviderError::http("http", source)
-        })?;
+        let response = self
+            .client
+            .get(url)
+            .send()
+            .await
+            .map_err(|source| ProviderError::http("http", source))?;
         Ok(response)
     }
 
@@ -38,15 +57,13 @@ impl HttpClient {
     pub async fn get_text(&self, url: &str) -> ProviderResult<String> {
         let response = self.get(url).await?;
         let status = response.status();
-        let text = response.text().await.map_err(|source| {
-            ProviderError::http("http", source)
-        })?;
+        let text = response
+            .text()
+            .await
+            .map_err(|source| ProviderError::http("http", source))?;
         if !status.is_success() {
             warn!("GET {url} → HTTP {status}");
-            return Err(ProviderError::unavailable(
-                "http",
-                format!("HTTP {status}"),
-            ));
+            return Err(ProviderError::unavailable("http", format!("HTTP {status}")));
         }
         Ok(text)
     }

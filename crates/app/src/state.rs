@@ -24,8 +24,8 @@ use soniq_downloader::{
     YtDlpOptions, YtDlpRunner,
 };
 use soniq_m3u::{path_key, M3uEntry, WriteEntry, WriteOptions};
-use soniq_providers::http_client::{HttpClient, RateLimitedClient};
-use soniq_providers::{BetterLyricsClient, ProviderRegistry};
+use soniq_providers::http_client::HttpClient;
+use soniq_providers::{is_synced_lyrics_result, LyricsManager, ProviderRegistry};
 use soniq_storage::{
     get_setting, normalize_path_display, normalize_path_key, set_setting, Database, PlaylistRecord,
     SnapshotEntry, TrackRecord, KEY_COOKIES_TXT, KEY_SPOTIFY_VENV, KEY_YT_DLP,
@@ -1945,7 +1945,7 @@ fn apply_candidate_to_track(
         status: TrackStatus::Downloaded,
         metadata_score: Some(pick.confidence_or_zero()),
         lyrics_status: if has_lyrics {
-            LyricsStatus::Plain
+            LyricsStatus::Synced
         } else {
             LyricsStatus::None
         },
@@ -2165,13 +2165,8 @@ fn process_new_pending_downloads(
         }
     }
 
-    // Cliente de letras (separado del registry porque `betterlyrics` es campo privado).
-    let http_bl = HttpClient::with_timeout(Duration::from_secs(10));
-    let mut betterlyrics = BetterLyricsClient::new(RateLimitedClient::new(
-        "betterlyrics",
-        http_bl,
-        Duration::from_secs(1),
-    ));
+    // Gestor de letras sincronizadas (BetterLyrics + LRCLIB, solo LRC).
+    let mut lyrics_manager = LyricsManager::default();
 
     let blocking_client = reqwest::blocking::Client::new();
 
@@ -2291,16 +2286,17 @@ fn process_new_pending_downloads(
                     .filter(|url| !url.is_empty())
                     .and_then(|url| download_cover_bytes(&blocking_client, url).ok());
 
-                let lyrics = rt
-                    .block_on(betterlyrics.search(&track.title, &artist_for_search))
-                    .ok()
-                    .and_then(|lr| {
-                        if lr.status != LyricsStatus::Missing && !lr.lyrics.is_empty() {
-                            Some(lr.lyrics)
-                        } else {
-                            None
-                        }
-                    });
+                let lyrics = fetch_synced_lyrics(
+                    &rt,
+                    &mut lyrics_manager,
+                    &track.title,
+                    &artist_for_search,
+                    if track.duration_ms > 0 {
+                        Some(track.duration_ms as f64 / 1000.0)
+                    } else {
+                        None
+                    },
+                );
 
                 if let Err(error) =
                     apply_candidate_to_track(db, &track, pick, cover_bytes, lyrics, tx, updated_at)
@@ -2521,6 +2517,18 @@ fn sanitize_filename(text: &str) -> String {
         .collect()
 }
 
+/// Consulta letras y devuelve solo resultado sincronizado (LRC) no vacío.
+fn fetch_synced_lyrics(
+    rt: &Runtime,
+    manager: &mut LyricsManager,
+    title: &str,
+    artist: &str,
+    duration_seconds: Option<f64>,
+) -> Option<String> {
+    let result = rt.block_on(manager.search(title, artist, duration_seconds, None));
+    (is_synced_lyrics_result(&result) && !result.lyrics.trim().is_empty()).then_some(result.lyrics)
+}
+
 /// Busca candidatos en los proveedores; si la consulta con artista no
 /// devuelve nada, reintenta solo con el título (útil cuando el artista de
 /// YouTube es un canal y no el artista real).
@@ -2610,22 +2618,18 @@ pub fn apply_manual_candidate(
 
     let rt =
         Runtime::new().map_err(|error| format!("no se pudo iniciar el runtime async: {error}"))?;
-    let http_bl = HttpClient::with_timeout(Duration::from_secs(10));
-    let mut betterlyrics = BetterLyricsClient::new(RateLimitedClient::new(
-        "betterlyrics",
-        http_bl,
-        Duration::from_secs(1),
-    ));
-    let lyrics = rt
-        .block_on(betterlyrics.search(&pick.title, &pick.artist))
-        .ok()
-        .and_then(|lr| {
-            if lr.status != LyricsStatus::Missing && !lr.lyrics.is_empty() {
-                Some(lr.lyrics)
-            } else {
-                None
-            }
-        });
+    let mut lyrics_manager = LyricsManager::default();
+    let lyrics = fetch_synced_lyrics(
+        &rt,
+        &mut lyrics_manager,
+        &pick.title,
+        &pick.artist,
+        if pick.duration_ms > 0 {
+            Some(pick.duration_ms as f64 / 1000.0)
+        } else {
+            None
+        },
+    );
 
     let updated_at = now_unix_ms();
     apply_candidate_to_track(db, track, pick, cover_bytes, lyrics, tx, updated_at)

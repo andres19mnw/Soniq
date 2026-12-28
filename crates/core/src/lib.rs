@@ -22,14 +22,13 @@ pub use fs_time::{
     FileTimestamp,
 };
 pub use matcher::{
-    auto_write_pick, best_match_is_recommended, confidence, duration_similarity,
-    is_auto_write_eligible, merge_missing_fields, provider_limits, score_and_sort,
-    score_candidate, score_components, scored, ScoreComponents, AUTO_WRITE_THRESHOLD_PCT,
-    DURATION_TOLERANCE_MS, FILLABLE_FIELDS, MERGE_MIN_CONFIDENCE, RECOMMENDED_THRESHOLD,
-    WEIGHT_ALBUM, WEIGHT_ARTIST, WEIGHT_DURATION, WEIGHT_TITLE,
+    auto_write_pick, auto_write_pick_with_threshold, best_match_is_recommended, confidence,
+    duration_similarity, is_auto_write_eligible, is_auto_write_eligible_with_threshold,
+    merge_missing_fields, provider_limits, score_and_sort, score_candidate, score_components,
+    scored, ScoreComponents, AUTO_WRITE_THRESHOLD_PCT, DURATION_TOLERANCE_MS, FILLABLE_FIELDS,
+    MERGE_MIN_CONFIDENCE, RECOMMENDED_THRESHOLD, WEIGHT_ALBUM, WEIGHT_ARTIST, WEIGHT_DURATION,
+    WEIGHT_TITLE,
 };
-pub use models::{
-    FileInfo, LyricsStatus, MatchCandidate, Provider, SyncRunStatus, TrackStatus,
-};
+pub use models::{FileInfo, LyricsStatus, MatchCandidate, Provider, SyncRunStatus, TrackStatus};
 pub use text::{round_confidence, round_decimal, string_similarity, token_sort, token_sort_ratio};
 pub use util::{format_duration_ms, format_duration_seconds};

@@ -76,8 +76,14 @@ impl SpotifyBridge {
     /// Devuelve `[]` si el proceso falla, hace timeout o devuelve JSON
     /// inválido (nunca propaga errores que tumben el pipeline).
     pub async fn search(&mut self, query: &str, limit: usize) -> Vec<MatchCandidate> {
-        match self.run_bridge(&["--action", "search", "--query", query, "--limit", &limit.to_string()])
-        {
+        match self.run_bridge(&[
+            "--action",
+            "search",
+            "--query",
+            query,
+            "--limit",
+            &limit.to_string(),
+        ]) {
             Ok(output) => output,
             Err(e) => {
                 warn!("Spotify bridge falló: {e}");
@@ -89,7 +95,8 @@ impl SpotifyBridge {
     /// Obtiene el detalle completo de una pista de Spotify por ID.
     pub async fn get_full_details(&mut self, track_id: &str) -> Option<MatchCandidate> {
         match self
-            .run_bridge(&["--action", "track", "--id", track_id])
+            .run_bridge_with_timeout(&["--action", "track", "--id", track_id])
+            .await
         {
             Ok(candidates) => candidates.into_iter().next(),
             Err(e) => {
@@ -115,7 +122,11 @@ impl SpotifyBridge {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(ProviderError::external_process(
                 "spotify_bridge",
-                format!("código de salida {}: {}", output.status.code().unwrap_or(-1), stderr),
+                format!(
+                    "código de salida {}: {}",
+                    output.status.code().unwrap_or(-1),
+                    stderr
+                ),
             ));
         }
 
@@ -128,17 +139,17 @@ impl SpotifyBridge {
         })?;
 
         let candidates = parsed.candidates.unwrap_or_default();
-        Ok(candidates
-            .into_iter()
-            .map(Self::map_candidate)
-            .collect())
+        Ok(candidates.into_iter().map(Self::map_candidate).collect())
     }
 
     /// Ejecuta el puente con timeout (wrapper async sobre `run_bridge`).
     ///
     /// Nota: `run_bridge` es síncrono porque `Command::output()` bloquea.
     /// Se ejecuta en `tokio::task::spawn_blocking` para no bloquear el runtime.
-    pub async fn run_bridge_with_timeout(&self, args: &[&str]) -> ProviderResult<Vec<MatchCandidate>> {
+    pub async fn run_bridge_with_timeout(
+        &self,
+        args: &[&str],
+    ) -> ProviderResult<Vec<MatchCandidate>> {
         let python_exe = self.python_exe.clone();
         let bridge_script = self.bridge_script.clone();
         let timeout = Duration::from_secs(self.timeout_secs);

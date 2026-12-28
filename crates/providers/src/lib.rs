@@ -16,21 +16,29 @@ pub mod deezer;
 pub mod error;
 pub mod http_client;
 pub mod lyrics;
+pub mod lyrics_manager;
 pub mod rate_limiter;
 pub mod registry;
 pub mod spotify;
 
-pub use error::{ProviderError, ProviderResult};
-pub use registry::{ProviderRegistry, ProviderFailureMap};
-pub use spotify::SpotifyBridge;
 pub use apple::AppleClient;
 pub use deezer::DeezerClient;
-pub use lyrics::{BetterLyricsClient, LyricsResult, SyncType};
+pub use error::{ProviderError, ProviderResult};
+pub use lyrics::BetterLyricsClient;
+pub use lyrics::{
+    has_lrc_timestamps, is_synced_lyrics_result, missing_lyrics_result, pick_best_lrclib_record,
+    LrclibClient, LrclibRecord, LyricsResult, SyncType,
+};
+pub use lyrics_manager::{
+    pick_best_synced, score_lyrics_result, LyricsManager, LYRICS_PROVIDER_TIMEOUT,
+};
+pub use registry::{ProviderFailureMap, ProviderRegistry};
+pub use spotify::SpotifyBridge;
 
 /// Nombre de la etapa en la que este crate se implementa.
 pub const STAGE: &str = "etapa-2";
 
 /// Devuelve la lista de proveedores previstos.
-pub fn planned_providers() -> [&'static str; 4] {
-    ["apple", "deezer", "betterlyrics", "spotify"]
+pub fn planned_providers() -> [&'static str; 5] {
+    ["apple", "deezer", "betterlyrics", "spotify", "lrclib"]
 }

@@ -1,0 +1,22 @@
+[package]
+name = "soniq-metadata"
+description = "Motor de metadatos local, portadas/letras y orden mtime para Soniq (Etapa Y5)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+soniq-core.workspace = true
+soniq-providers.workspace = true
+soniq-tags.workspace = true
+soniq-m3u.workspace = true
+reqwest.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+thiserror.workspace = true
+image.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

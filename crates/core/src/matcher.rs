@@ -87,9 +87,7 @@ pub fn score_and_sort(file: &FileInfo, candidates: &mut [MatchCandidate]) {
         candidate.confidence = Some(round_confidence(score_candidate(file, candidate)));
     }
     candidates.sort_by(|a, b| {
-        let by_confidence = b
-            .confidence_or_zero()
-            .total_cmp(&a.confidence_or_zero());
+        let by_confidence = b.confidence_or_zero().total_cmp(&a.confidence_or_zero());
         by_confidence.then_with(|| a.source.rank().cmp(&b.source.rank()))
     });
 }
@@ -113,8 +111,11 @@ pub fn best_match_is_recommended(candidates: &[MatchCandidate]) -> bool {
 ///
 /// La comparación de cadenas replica la veracidad de Python: solo la cadena
 /// vacía cuenta como ausente (los espacios en blanco son válidos).
-pub fn is_auto_write_eligible(candidate: &MatchCandidate) -> bool {
-    candidate.confidence_or_zero() * 100.0 > AUTO_WRITE_THRESHOLD_PCT
+pub fn is_auto_write_eligible_with_threshold(
+    candidate: &MatchCandidate,
+    threshold_pct: f64,
+) -> bool {
+    candidate.confidence_or_zero() * 100.0 > threshold_pct
         && !candidate.title.is_empty()
         && !candidate.artist.is_empty()
         && !candidate.album.is_empty()
@@ -125,12 +126,27 @@ pub fn is_auto_write_eligible(candidate: &MatchCandidate) -> bool {
             .unwrap_or(false)
 }
 
+pub fn is_auto_write_eligible(candidate: &MatchCandidate) -> bool {
+    is_auto_write_eligible_with_threshold(candidate, AUTO_WRITE_THRESHOLD_PCT)
+}
+
 /// Elige el primer candidato elegible para auto-escritura.
 ///
 /// Se asume que `candidates` ya viene ordenado por [`score_and_sort`]; ante
 /// empate gana el primero (Apple > Spotify > Deezer).
 pub fn auto_write_pick(candidates: &[MatchCandidate]) -> Option<&MatchCandidate> {
-    candidates.iter().find(|candidate| is_auto_write_eligible(candidate))
+    auto_write_pick_with_threshold(candidates, AUTO_WRITE_THRESHOLD_PCT)
+}
+
+/// Variante de [`auto_write_pick`] con umbral porcentual configurable
+/// (comparación estrictamente mayor: `confidence * 100 > threshold_pct`).
+pub fn auto_write_pick_with_threshold(
+    candidates: &[MatchCandidate],
+    threshold_pct: f64,
+) -> Option<&MatchCandidate> {
+    candidates
+        .iter()
+        .find(|candidate| is_auto_write_eligible_with_threshold(candidate, threshold_pct))
 }
 
 /// Límites por proveedor: `(query_limit, min_results_for_fallback)`.
@@ -280,10 +296,10 @@ pub fn merge_missing_fields(chosen: &MatchCandidate, others: &[MatchCandidate]) 
     let mut merged = chosen.clone();
     let mut ordered: Vec<&MatchCandidate> = others.iter().collect();
     ordered.sort_by(|a, b| {
-        a.source.rank().cmp(&b.source.rank()).then_with(|| {
-            b.confidence_or_zero()
-                .total_cmp(&a.confidence_or_zero())
-        })
+        a.source
+            .rank()
+            .cmp(&b.source.rank())
+            .then_with(|| b.confidence_or_zero().total_cmp(&a.confidence_or_zero()))
     });
 
     let chosen_artist = merged.artist.trim().to_lowercase();
@@ -326,7 +342,13 @@ pub fn merge_missing_fields(chosen: &MatchCandidate, others: &[MatchCandidate]) 
 mod tests {
     use super::*;
 
-    fn candidate(source: &str, title: &str, artist: &str, album: &str, duration_ms: i64) -> MatchCandidate {
+    fn candidate(
+        source: &str,
+        title: &str,
+        artist: &str,
+        album: &str,
+        duration_ms: i64,
+    ) -> MatchCandidate {
         MatchCandidate {
             source: Provider::from(source),
             title: title.to_string(),
@@ -350,7 +372,13 @@ mod tests {
     #[test]
     fn exact_score_and_order() {
         let file = FileInfo::new("Midnight City", "M83", "Hurry Up, We're Dreaming", 244_000);
-        let mut candidates = vec![candidate("deezer", "Midnight City", "M83", "Hurry Up, We're Dreaming", 244_000)];
+        let mut candidates = vec![candidate(
+            "deezer",
+            "Midnight City",
+            "M83",
+            "Hurry Up, We're Dreaming",
+            244_000,
+        )];
         candidates[0].cover_url = Some("https://deezer.test/cover.jpg".to_string());
         score_and_sort(&file, &mut candidates);
         assert_eq!(candidates[0].confidence, Some(1.0));
@@ -387,11 +415,23 @@ mod tests {
     fn merge_upgrades_artist_and_prefers_apple() {
         let mut chosen = candidate("deezer", "Pressure 9X19", "Pressure 9X19", "", 200_000);
         chosen.confidence = Some(0.92);
-        let mut apple = candidate("apple", "Pressure 9X19", "Pressure 9X19, YOVNGCHIMI", "Album X", 200_000);
+        let mut apple = candidate(
+            "apple",
+            "Pressure 9X19",
+            "Pressure 9X19, YOVNGCHIMI",
+            "Album X",
+            200_000,
+        );
         apple.confidence = Some(0.88);
         apple.year = Some(2024);
         apple.cover_url = Some("https://apple.test/x.jpg".to_string());
-        let mut spotify = candidate("spotify", "Pressure 9X19", "Pressure 9X19", "Album Y", 200_000);
+        let mut spotify = candidate(
+            "spotify",
+            "Pressure 9X19",
+            "Pressure 9X19",
+            "Album Y",
+            200_000,
+        );
         spotify.confidence = Some(0.87);
         spotify.year = Some(2023);
         spotify.cover_url = Some("https://spotify.test/y.jpg".to_string());
@@ -400,7 +440,10 @@ mod tests {
         assert_eq!(merged.artist, "Pressure 9X19, YOVNGCHIMI");
         assert_eq!(merged.album, "Album X");
         assert_eq!(merged.year, Some(2024));
-        assert_eq!(merged.cover_url.as_deref(), Some("https://apple.test/x.jpg"));
+        assert_eq!(
+            merged.cover_url.as_deref(),
+            Some("https://apple.test/x.jpg")
+        );
     }
 
     #[test]

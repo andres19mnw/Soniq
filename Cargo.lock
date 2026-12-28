@@ -5353,6 +5353,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "soniq-metadata"
+version = "0.1.0"
+dependencies = [
+ "image",
+ "reqwest",
+ "soniq-core",
+ "soniq-m3u",
+ "soniq-providers",
+ "soniq-tags",
+ "tempfile",
+ "thiserror 2.0.24",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "soniq-providers"
 version = "0.1.0"
 dependencies = [

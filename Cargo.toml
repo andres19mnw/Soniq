@@ -6,6 +6,7 @@ members = [
     "crates/m3u",
     "crates/tags",
     "crates/providers",
+    "crates/metadata",
     "crates/downloader",
     "crates/sync",
     "crates/cli",
@@ -38,6 +39,7 @@ soniq-storage = { path = "crates/storage" }
 soniq-m3u = { path = "crates/m3u" }
 soniq-tags = { path = "crates/tags" }
 soniq-providers = { path = "crates/providers" }
+soniq-metadata = { path = "crates/metadata" }
 soniq-downloader = { path = "crates/downloader" }
 soniq-sync = { path = "crates/sync" }
 soniq-cli = { path = "crates/cli" }
