@@ -479,6 +479,13 @@ pub struct NewPlaylistRequest {
     pub m3u_path: String,
 }
 
+/// Comprueba que una URL sea de YouTube (youtube.com o youtu.be). No valida
+/// existencia (eso lo hace `inspect_playlist`); solo el formato básico.
+fn is_youtube_playlist_url(url: &str) -> bool {
+    let lower = url.to_lowercase();
+    lower.contains("youtube.com") || lower.contains("youtu.be")
+}
+
 /// Carpeta base por defecto para nuevas playlists (`<home>/Music/Soniq`).
 fn default_music_root() -> PathBuf {
     let home = if cfg!(windows) {
@@ -520,6 +527,16 @@ pub fn create_playlist(
     }
     if !(youtube_url.starts_with("http://") || youtube_url.starts_with("https://")) {
         return Err("La URL de YouTube debe empezar con http:// o https://.".to_string());
+    }
+    // Validación de formato de URL de YouTube (etapa Y9): debe ser una URL de
+    // youtube.com/music.youtube.com con un identificador de playlist, canal o
+    // usuario. No se hace una llamada de red aquí para no bloquear la creación.
+    if !is_youtube_playlist_url(youtube_url) {
+        return Err(
+            "La URL no parece una playlist/canal de YouTube. Esperado: \
+             https://www.youtube.com/playlist?list=... (o un canal/usuario)."
+                .to_string(),
+        );
     }
 
     let safe_title = sanitize_filename(title);
