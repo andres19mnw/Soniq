@@ -14,6 +14,8 @@ pub mod download_ui;
 pub mod downloads;
 mod icons;
 mod input;
+pub mod metadata_queue;
+pub mod metadata_ui;
 mod net;
 pub mod playlist_ui;
 pub mod state;
@@ -30,6 +32,12 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::downloads::FolderItem;
+use crate::metadata_queue::{
+    AutoLyricsAction, AutoLyricsStatus, FileSortBy, MetadataQueue, QueueEntryStatus, SortDir,
+};
+use soniq_metadata::AudioFileEntry;
+
 use gpui::{
     actions, div, prelude::*, px, svg, AnyElement, App, ClickEvent, Context, Div, Entity,
     FontWeight, Hsla, InteractiveElement, IntoElement, KeyBinding, ParentElement, Render,
@@ -37,17 +45,18 @@ use gpui::{
 };
 use soniq_core::{MatchCandidate, TrackStatus};
 use soniq_downloader::{DownloadJobManager, DownloadJobSnapshot, PlaylistInfo, SearchResult};
+use soniq_m3u::{path_key, M3uEntry, WriteEntry, WriteOptions};
 use soniq_storage::{
-    load_app_settings, load_download_settings, load_playlist_settings, save_app_settings,
-    AppSettingsDto, Database, DownloadHistoryEntry, DownloadSettings, PlaylistSettings,
-    TrackRecord,
+    load_app_settings, load_download_settings, load_metadata_settings, load_playlist_settings,
+    save_app_settings, save_metadata_settings, AppSettingsDto, Database, DownloadHistoryEntry,
+    DownloadSettings, MetadataSettings, PlaylistSettings, TrackRecord,
 };
 
 use state::{
     label_for_track_status, load_playlist_summaries, load_tracks, now_clock, spawn_apply_candidate,
     spawn_approve, spawn_download, spawn_fetch_sync, spawn_import, spawn_rescan_metadata,
     spawn_sync, spawn_update_deps, tone_for_log_level, tone_for_track_status, BackgroundMessage,
-    LogEntry, LogLevel, Operation, PlaylistSummary, Tone, View,
+    LogEntry, LogLevel, MetadataLyricsKind, Operation, PlaylistSummary, Tone, View,
 };
 
 actions!(soniq_modal, [DismissPendingModal]);
@@ -197,6 +206,27 @@ pub struct SoniqApp {
     playlist_download_pending: Option<download_ui::PlaylistDownloadPending>,
     playlist_settings: PlaylistSettings,
     playlist_scroll: ScrollHandle,
+    // --- Vista Metadata (Etapa Y6) ---
+    metadata_folder_input: Entity<TextInput>,
+    metadata_scan_loading: bool,
+    metadata_scan_path: String,
+    metadata_scan_error: Option<String>,
+    metadata_files: Vec<AudioFileEntry>,
+    metadata_queue: MetadataQueue,
+    metadata_page: usize,
+    metadata_page_size: u32,
+    metadata_page_size_input: Entity<TextInput>,
+    metadata_settings: MetadataSettings,
+    metadata_folder_browser_open: bool,
+    metadata_folder_browser_path: String,
+    metadata_folder_browser_parent: Option<String>,
+    metadata_folder_browser_folders: Vec<FolderItem>,
+    metadata_folder_browser_error: Option<String>,
+    metadata_m3u_input: Entity<TextInput>,
+    metadata_m3u_entries: Vec<M3uEntry>,
+    metadata_query: String,
+    metadata_sort_by: FileSortBy,
+    metadata_sort_dir: SortDir,
 }
 
 impl SoniqApp {
@@ -223,6 +253,7 @@ impl SoniqApp {
         let mut match_threshold = state::DEFAULT_MATCH_THRESHOLD;
         let mut download_settings = DownloadSettings::default();
         let mut playlist_settings = PlaylistSettings::default();
+        let mut metadata_settings = MetadataSettings::default();
         let mut search_history: Vec<String> = Vec::new();
         let mut download_recent_folders: Vec<String> = Vec::new();
         let mut playlist_history: Vec<String> = Vec::new();
@@ -248,6 +279,13 @@ impl SoniqApp {
                     Err(error) => startup_log(
                         LogLevel::Warning,
                         format!("No se pudieron cargar los ajustes de playlist: {error}"),
+                    ),
+                }
+                match load_metadata_settings(&db) {
+                    Ok(loaded) => metadata_settings = loaded,
+                    Err(error) => startup_log(
+                        LogLevel::Warning,
+                        format!("No se pudieron cargar los ajustes de metadata: {error}"),
                     ),
                 }
                 search_history =
@@ -391,6 +429,15 @@ impl SoniqApp {
         let playlist_page_size_input = cx
             .new(|cx| TextInput::new("10-1000", playlist_settings.tracks_per_page.to_string(), cx));
         let playlist_range_start_input = cx.new(|cx| TextInput::new("Inicio", String::new(), cx));
+        let metadata_folder_input = cx.new(|cx| TextInput::new("carpeta de audio", String::new(), cx));
+        let metadata_page_size_input = cx.new(|cx| {
+            TextInput::new(
+                "25-1000",
+                metadata_settings.files_per_page.to_string(),
+                cx,
+            )
+        });
+        let metadata_m3u_input = cx.new(|cx| TextInput::new("ruta al archivo .m3u", String::new(), cx));
         let playlist_range_end_input = cx.new(|cx| TextInput::new("Fin", String::new(), cx));
         let playlist_page_size = playlist_settings.tracks_per_page;
         let download_opt_quality = download_settings.quality.clone();
@@ -512,6 +559,27 @@ impl SoniqApp {
             playlist_download_pending: None,
             playlist_settings,
             playlist_scroll: ScrollHandle::new(),
+            // --- Vista Metadata (Etapa Y6) ---
+            metadata_folder_input,
+            metadata_scan_loading: false,
+            metadata_scan_path: String::new(),
+            metadata_scan_error: None,
+            metadata_files: Vec::new(),
+            metadata_queue: MetadataQueue::new(),
+            metadata_page: 0,
+            metadata_page_size: metadata_settings.files_per_page,
+            metadata_page_size_input,
+            metadata_settings,
+            metadata_folder_browser_open: false,
+            metadata_folder_browser_path: String::new(),
+            metadata_folder_browser_parent: None,
+            metadata_folder_browser_folders: Vec::new(),
+            metadata_folder_browser_error: None,
+            metadata_m3u_input,
+            metadata_m3u_entries: Vec::new(),
+            metadata_query: String::new(),
+            metadata_sort_by: FileSortBy::Name,
+            metadata_sort_dir: SortDir::Asc,
         };
         Self::spawn_message_pump(rx, cx);
         app
@@ -1078,6 +1146,162 @@ impl SoniqApp {
                     }
                     cx.notify();
                 }
+            }
+            BackgroundMessage::MetadataScanned { path, result } => {
+                self.metadata_scan_loading = false;
+                match result {
+                    Ok(files) => self.metadata_scan_done(files, cx),
+                    Err(error) => {
+                        self.metadata_scan_error = Some(error);
+                        cx.notify();
+                    }
+                }
+            }
+            BackgroundMessage::MetadataAnalyzed {
+                path,
+                origin,
+                result,
+                prefetched_lyrics,
+            } => {
+                let _ = origin;
+                let _ = prefetched_lyrics;
+                let Some(entry) = self.metadata_queue.entry_mut_by_path(&path) else {
+                    cx.notify();
+                    return;
+                };
+                match result {
+                    Ok(analysis) => {
+                        entry.apply_analysis(&analysis);
+                    }
+                    Err(error) => {
+                        entry.status = QueueEntryStatus::Error;
+                        entry.error = Some(error);
+                    }
+                }
+                cx.notify();
+            }
+            BackgroundMessage::MetadataLyrics { path, kind, result } => {
+                let _ = kind;
+                let Some(entry) = self.metadata_queue.entry_mut_by_path(&path) else {
+                    cx.notify();
+                    return;
+                };
+                match result {
+                    Ok(Some((lyrics, provider))) => {
+                        entry.prepared_lyrics = Some(lyrics.clone());
+                        entry.prepared_lyrics_provider = Some(provider.clone());
+                        entry.auto_lyrics_status = AutoLyricsStatus::Found;
+                        entry.lyrics = Some(lyrics);
+                        entry.lyrics_provider = Some(provider);
+                    }
+                    Ok(None) | Err(_) => {
+                        entry.auto_lyrics_status = AutoLyricsStatus::NotFound;
+                    }
+                }
+                cx.notify();
+            }
+            BackgroundMessage::MetadataEditPrepared {
+                path,
+                candidate_index,
+                result,
+            } => {
+                match result {
+                    Ok(edit_data) => {
+                        if let Some(entry) = self.metadata_queue.entry_mut_by_path(&path) {
+                            entry.apply_prepared_edit(
+                                candidate_index,
+                                &edit_data.prepare,
+                                edit_data.file_lyrics,
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        if let Some(entry) = self.metadata_queue.entry_mut_by_path(&path) {
+                            entry.status = QueueEntryStatus::Error;
+                            entry.error = Some(error);
+                        }
+                    }
+                }
+                cx.notify();
+            }
+            BackgroundMessage::MetadataWriteDone { path, kind, result } => {
+                let _ = kind;
+                match result {
+                    Ok(message) => {
+                        self.push_log(LogLevel::Success, message);
+                        if let Some(entry) = self.metadata_queue.entry_mut_by_path(&path) {
+                            entry.status = QueueEntryStatus::Completed;
+                            entry.error = None;
+                        }
+                        self.metadata_queue.advance_to_actionable();
+                    }
+                    Err(error) => {
+                        self.push_log(LogLevel::Error, error.clone());
+                        if let Some(entry) = self.metadata_queue.entry_mut_by_path(&path) {
+                            entry.status = QueueEntryStatus::Error;
+                            entry.error = Some(error);
+                        }
+                    }
+                }
+                cx.notify();
+            }
+            BackgroundMessage::MetadataAutoWriteDeferred { path, reason } => {
+                let _ = path;
+                let _ = reason;
+                self.push_log(
+                    LogLevel::Warning,
+                    "Auto-write diferido para revisión manual.".to_string(),
+                );
+                cx.notify();
+            }
+            BackgroundMessage::MetadataDeezerEnriched {
+                path,
+                candidate_index,
+                result,
+            } => {
+                match result {
+                    Ok((enriched, _error)) => {
+                        if let Some(entry) = self.metadata_queue.entry_mut_by_path(&path) {
+                            if let Some(candidate) = entry.matches.get_mut(candidate_index) {
+                                *candidate = enriched;
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        self.push_log(LogLevel::Error, error);
+                    }
+                }
+                cx.notify();
+            }
+            BackgroundMessage::MetadataSpotifyLookedUp { path, result } => {
+                match result {
+                    Ok(candidate) => {
+                        if let Some(entry) = self.metadata_queue.entry_mut_by_path(&path) {
+                            entry.matches.insert(0, candidate);
+                        }
+                    }
+                    Err(error) => {
+                        self.push_log(LogLevel::Error, error);
+                    }
+                }
+                cx.notify();
+            }
+            BackgroundMessage::MetadataOrderApplied { result } => {
+                match result {
+                    Ok(order_result) => {
+                        self.push_log(
+                            LogLevel::Success,
+                            format!(
+                                "Orden mtime aplicado a {}/{} pista(s).",
+                                order_result.applied, order_result.requested
+                            ),
+                        );
+                    }
+                    Err(error) => {
+                        self.push_log(LogLevel::Error, error);
+                    }
+                }
+                cx.notify();
             }
         }
     }
@@ -1694,6 +1918,12 @@ impl SoniqApp {
                         icons::LOGS,
                         self.view == View::Logs,
                         cx,
+                    ))
+                    .child(nav_item(
+                        View::Metadata,
+                        icons::MUSIC,
+                        self.view == View::Metadata,
+                        cx,
                     )),
             )
             .child(div().flex_1())
@@ -1780,6 +2010,7 @@ impl SoniqApp {
             View::Import => self.render_import(cx),
             View::Logs => self.render_logs(cx),
             View::Settings => self.render_settings(cx),
+            View::Metadata => self.render_metadata(cx),
         }
     }
 

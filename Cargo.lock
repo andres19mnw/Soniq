@@ -5297,6 +5297,7 @@ dependencies = [
  "soniq-core",
  "soniq-downloader",
  "soniq-m3u",
+ "soniq-metadata",
  "soniq-providers",
  "soniq-storage",
  "soniq-sync",

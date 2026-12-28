@@ -24,8 +24,17 @@ use soniq_downloader::{
     YtDlpOptions, YtDlpRunner,
 };
 use soniq_m3u::{path_key, M3uEntry, WriteEntry, WriteOptions};
-use soniq_providers::http_client::HttpClient;
-use soniq_providers::{is_synced_lyrics_result, LyricsManager, ProviderRegistry};
+use soniq_metadata::{
+    analyze_file, apply_order, apply_order_from_m3u, enrich_deezer_details,
+    is_auto_write_eligible, lookup_spotify_track, order_paths_by_m3u, prepare_for_write,
+    read_local_metadata, scan_folder, search_lyrics_only, spotify_track_id, write_metadata,
+    AnalyzeOverrides, ApplyOrderResult, AnalysisResult, AudioFileEntry, FinalMetadata,
+    LocalMetadata, PrepareResult,
+};
+use soniq_providers::http_client::{HttpClient, RateLimitedClient};
+use soniq_providers::{
+    is_synced_lyrics_result, DeezerClient, LyricsManager, ProviderRegistry, SpotifyBridge,
+};
 use soniq_storage::{
     get_setting, normalize_path_display, normalize_path_key, set_setting, Database, PlaylistRecord,
     SnapshotEntry, TrackRecord, KEY_COOKIES_TXT, KEY_SPOTIFY_VENV, KEY_YT_DLP,
@@ -41,6 +50,7 @@ pub enum View {
     Downloads,
     Playlist,
     Playlists,
+    Metadata,
     Import,
     Logs,
     Settings,
@@ -53,6 +63,7 @@ impl View {
             View::Downloads => "Descargas",
             View::Playlist => "Playlist",
             View::Playlists => "Playlists",
+            View::Metadata => "Metadata",
             View::Import => "Importar",
             View::Logs => "Logs",
             View::Settings => "Ajustes",
@@ -65,11 +76,42 @@ impl View {
             View::Downloads => "downloads",
             View::Playlist => "playlist",
             View::Playlists => "playlists",
+            View::Metadata => "metadata",
             View::Import => "import",
             View::Logs => "logs",
             View::Settings => "settings",
         }
     }
+}
+
+/// Origen del análisis de un archivo en la vista Metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetadataAnalysisOrigin {
+    Initial,
+    Rescan,
+    Prefetch,
+}
+
+/// Tipo de consulta de letras en la vista Metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetadataLyricsKind {
+    AutoInitial,
+    Refetch,
+}
+
+/// Tipo de escritura de metadatos en la vista Metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetadataWriteKind {
+    Auto,
+    Direct,
+    Form,
+}
+
+/// Datos devueltos al preparar una edición de candidato.
+#[derive(Debug, Clone)]
+pub struct MetadataEditData {
+    pub prepare: PrepareResult,
+    pub file_lyrics: Option<String>,
 }
 
 /// Operación larga en curso. Solo se ejecuta una a la vez.
@@ -206,6 +248,49 @@ pub enum BackgroundMessage {
     PlaylistInspected {
         url: String,
         result: Result<PlaylistInfo, String>,
+    },
+    // --- Vista Metadata (Etapa Y6) ---
+    MetadataScanned {
+        path: String,
+        result: Result<Vec<AudioFileEntry>, String>,
+    },
+    MetadataAnalyzed {
+        path: PathBuf,
+        origin: MetadataAnalysisOrigin,
+        result: Result<AnalysisResult, String>,
+        /// Letras prefetched en segundo plano (`Ok` encontradas / `Err` no encontradas).
+        prefetched_lyrics: Option<Result<(String, String), String>>,
+    },
+    MetadataLyrics {
+        path: PathBuf,
+        kind: MetadataLyricsKind,
+        result: Result<Option<(String, String)>, String>,
+    },
+    MetadataEditPrepared {
+        path: PathBuf,
+        candidate_index: usize,
+        result: Result<MetadataEditData, String>,
+    },
+    MetadataWriteDone {
+        path: PathBuf,
+        kind: MetadataWriteKind,
+        result: Result<String, String>,
+    },
+    MetadataAutoWriteDeferred {
+        path: PathBuf,
+        reason: String,
+    },
+    MetadataDeezerEnriched {
+        path: PathBuf,
+        candidate_index: usize,
+        result: Result<(MatchCandidate, Option<String>), String>,
+    },
+    MetadataSpotifyLookedUp {
+        path: PathBuf,
+        result: Result<MatchCandidate, String>,
+    },
+    MetadataOrderApplied {
+        result: Result<ApplyOrderResult, String>,
     },
 }
 
@@ -2732,6 +2817,417 @@ pub fn spawn_apply_candidate(
                 .map(|_| format!("Metadatos aplicados a '{video_id}'."))
         })();
         let _ = tx.send(BackgroundMessage::MetadataApplied { video_id, result });
+    });
+}
+
+// ============================= Vista Metadata (Etapa Y6) =============================
+
+/// Construye los proveedores de metadatos y el gestor de letras sincronizadas
+/// a partir de los ajustes persistidos. Spotify solo se activa si hay un
+/// entorno uv/venv configurado y existente.
+fn metadata_providers(db: &Database) -> Result<(ProviderRegistry, LyricsManager), String> {
+    let http = HttpClient::with_timeout(Duration::from_secs(10));
+    let mut registry = ProviderRegistry::with_all_providers(http);
+    let spotify_venv = get_setting(db, KEY_SPOTIFY_VENV)
+        .map_err(|error| format!("no se pudo leer la configuración de Spotify: {error}"))?
+        .unwrap_or_default();
+    if !spotify_venv.is_empty() {
+        let python = python_in_venv(Path::new(&spotify_venv));
+        if python.is_file() {
+            registry = registry.with_spotify(python.to_string_lossy().into_owned(), "");
+        }
+    }
+    let lyrics_manager = LyricsManager::default();
+    Ok((registry, lyrics_manager))
+}
+
+/// Escanea una carpeta y devuelve sus archivos de audio directos.
+fn run_metadata_scan(folder: &Path) -> Result<Vec<AudioFileEntry>, String> {
+    scan_folder(folder).map_err(|error| format!("no se pudo escanear la carpeta: {error}"))
+}
+
+/// Analiza un archivo contra los proveedores, con overrides opcionales.
+async fn run_metadata_analyze_async(
+    path: PathBuf,
+    overrides: Option<AnalyzeOverrides>,
+    db: &Database,
+) -> Result<AnalysisResult, String> {
+    let (mut registry, _lyrics) = metadata_providers(db)?;
+    Ok(analyze_file(&path, &mut registry, overrides.as_ref()).await)
+}
+
+/// Consulta letras sincronizadas (LRC) para un título/artista; descarta
+/// letras planas/estáticas igual que YouTube Downloader.
+async fn run_metadata_lyrics_async(
+    title: String,
+    artist: String,
+    duration_seconds: Option<f64>,
+    isrc: Option<String>,
+) -> Result<Option<(String, String)>, String> {
+    let mut manager = LyricsManager::default();
+    let result = manager
+        .search(&title, &artist, duration_seconds, isrc.as_deref())
+        .await;
+    if is_synced_lyrics_result(&result) && !result.lyrics.trim().is_empty() {
+        Ok(Some((result.lyrics, result.provider)))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Prepara un candidato para escritura: merge de campos, portada óptima y
+/// letras sincronizadas opcionales. Devuelve también la letra existente del
+/// archivo si la hay.
+async fn run_metadata_prepare_edit_async(
+    path: PathBuf,
+    matches: Vec<MatchCandidate>,
+    candidate_index: usize,
+    include_lyrics: bool,
+    db: &Database,
+) -> Result<MetadataEditData, String> {
+    let (mut registry, mut lyrics_manager) = metadata_providers(db)?;
+    let prepare = prepare_for_write(
+        Some(&path),
+        &matches,
+        candidate_index,
+        include_lyrics,
+        Some(&mut lyrics_manager),
+    )
+    .await;
+    let file_lyrics = read_local_metadata(&path)
+        .ok()
+        .map(|local| local.tags.lyrics.clone())
+        .filter(|text| !text.trim().is_empty());
+    Ok(MetadataEditData {
+        prepare,
+        file_lyrics,
+    })
+}
+
+/// Escribe metadatos locales sin renombrar, descargando la portada si hace falta.
+async fn run_metadata_write_async(path: PathBuf, metadata: FinalMetadata) -> Result<String, String> {
+    let options = soniq_metadata::WriteOptions::default(); // preserve_mtime = true por defecto
+    write_metadata(&path, &metadata, options)
+        .await
+        .map(|_| format!("Metadatos escritos en {}", path.display()))
+        .map_err(|error| format!("no se pudieron escribir los metadatos: {error}"))
+}
+
+/// Aplica un orden `mtime` secuencial a una lista de rutas.
+fn run_metadata_apply_order(
+    paths: Vec<PathBuf>,
+    interval_ms: u64,
+) -> Result<ApplyOrderResult, String> {
+    Ok(apply_order(&paths, interval_ms))
+}
+
+/// Aplica el orden de un `.m3u` sobre los archivos escaneados y estampa el `mtime`.
+fn run_metadata_apply_order_from_m3u(
+    m3u_path: &Path,
+    scanned_files: Vec<PathBuf>,
+    interval_ms: u64,
+) -> Result<ApplyOrderResult, String> {
+    let mut stamper = soniq_metadata::MtimeStamper::new();
+    apply_order_from_m3u(&mut stamper, m3u_path, &scanned_files, interval_ms)
+        .map_err(|error| format!("no se pudo aplicar el orden M3U: {error}"))
+}
+
+/// Enriquece el candidato seleccionado con detalles de Deezer bajo demanda.
+async fn run_metadata_deezer_async(
+    matches: Vec<MatchCandidate>,
+    candidate_index: usize,
+    _db: &Database,
+) -> Result<(MatchCandidate, Option<String>), String> {
+    let http = HttpClient::with_timeout(Duration::from_secs(10));
+    let mut deezer = DeezerClient::new(RateLimitedClient::new(
+        "deezer",
+        http,
+        Duration::from_millis(500),
+    ));
+    let (enriched, error) = enrich_deezer_details(&matches, candidate_index, &mut deezer).await;
+    if let Some(message) = error {
+        Err(message)
+    } else {
+        Ok((enriched, None))
+    }
+}
+
+/// Lookup de una pista de Spotify por ID o URL vía puente aislado (`uv`/`venv`).
+async fn run_metadata_spotify_async(
+    id_or_url: String,
+    db: &Database,
+) -> Result<MatchCandidate, String> {
+    let spotify_venv = get_setting(db, KEY_SPOTIFY_VENV)
+        .map_err(|error| format!("no se pudo leer la configuración de Spotify: {error}"))?
+        .unwrap_or_default();
+    let python = if spotify_venv.is_empty() {
+        "python".to_string()
+    } else {
+        let candidate = python_in_venv(Path::new(&spotify_venv));
+        if candidate.is_file() {
+            candidate.to_string_lossy().into_owned()
+        } else {
+            "python".to_string()
+        }
+    };
+    let mut bridge = SpotifyBridge::new(python, "");
+    lookup_spotify_track(&mut bridge, &id_or_url)
+        .await
+        .map_err(|error| format!("{error}"))
+}
+
+/// Abre la base de datos para una operación de metadata en segundo plano.
+fn open_metadata_db(db_path: &Path) -> Result<Database, String> {
+    Database::open(db_path).map_err(|error| format!("no se pudo abrir la base de datos: {error}"))
+}
+
+// -----------------------------------------------------------------------------
+// Funciones de lanzamiento (spawn) — hilos de fondo para la vista Metadata
+// -----------------------------------------------------------------------------
+
+pub fn spawn_metadata_scan(
+    db_path: PathBuf,
+    folder: String,
+    tx: Sender<BackgroundMessage>,
+) {
+    let path_for_message = folder.clone();
+    thread::spawn(move || {
+        let result = run_metadata_scan(Path::new(&folder));
+        let _ = tx.send(BackgroundMessage::MetadataScanned {
+            path: path_for_message,
+            result: result.map_err(|error| error.to_string()),
+        });
+    });
+}
+
+pub fn spawn_metadata_analyze(
+    db_path: PathBuf,
+    path: PathBuf,
+    overrides: Option<AnalyzeOverrides>,
+    origin: MetadataAnalysisOrigin,
+    tx: Sender<BackgroundMessage>,
+) {
+    let path_for_message = path.clone();
+    let prefetch_lyrics = true;
+    thread::spawn(move || {
+        let result = (|| -> Result<(AnalysisResult, Option<Result<(String, String), String>>), String> {
+            let rt = Runtime::new()
+                .map_err(|error| format!("no se pudo iniciar el runtime async: {error}"))?;
+            let db = open_metadata_db(&db_path)?;
+            let analysis = rt.block_on(run_metadata_analyze_async(
+                path,
+                overrides,
+                &db,
+            ))?;
+            let prefetched = if prefetch_lyrics {
+                let file_info = &analysis.file_info;
+                let title = file_info.title.clone();
+                let artist = file_info.artist.clone();
+                let duration = if file_info.duration_ms > 0 {
+                    Some(file_info.duration_ms as f64 / 1000.0)
+                } else {
+                    None
+                };
+                let isrc: Option<String> = None;
+                let lyr_result = rt.block_on(run_metadata_lyrics_async(
+                    title,
+                    artist,
+                    duration,
+                    isrc.as_deref().map(|v| v.to_string()),
+                ));
+                match lyr_result {
+                    Ok(Some((lyrics, provider))) => Some(Ok((lyrics, provider))),
+                    Ok(None) => None,
+                    Err(error) => Some(Err(error)),
+                }
+            } else {
+                None
+            };
+            Ok((analysis, prefetched))
+        })();
+        match result {
+            Ok((analysis, prefetched)) => {
+                let _ = tx.send(BackgroundMessage::MetadataAnalyzed {
+                    path: path_for_message,
+                    origin,
+                    result: Ok(analysis),
+                    prefetched_lyrics: prefetched,
+                });
+            }
+            Err(error) => {
+                let _ = tx.send(BackgroundMessage::MetadataAnalyzed {
+                    path: path_for_message,
+                    origin,
+                    result: Err(error.to_string()),
+                    prefetched_lyrics: None,
+                });
+            }
+        }
+    });
+}
+
+pub fn spawn_metadata_lyrics(
+    db_path: PathBuf,
+    path: PathBuf,
+    title: String,
+    artist: String,
+    duration_ms: i64,
+    isrc: Option<String>,
+    kind: MetadataLyricsKind,
+    tx: Sender<BackgroundMessage>,
+) {
+    let path_for_message = path.clone();
+    thread::spawn(move || {
+        let result = (|| -> Result<Option<(String, String)>, String> {
+            let rt = Runtime::new()
+                .map_err(|error| format!("no se pudo iniciar el runtime async: {error}"))?;
+            let _db = open_metadata_db(&db_path)?;
+            let duration = if duration_ms > 0 {
+                Some(duration_ms as f64 / 1000.0)
+            } else {
+                None
+            };
+            rt.block_on(run_metadata_lyrics_async(
+                title,
+                artist,
+                duration,
+                isrc.as_deref().map(|v| v.to_string()),
+            ))
+        })();
+        let _ = tx.send(BackgroundMessage::MetadataLyrics {
+            path: path_for_message,
+            kind,
+            result: result.map_err(|error| error.to_string()),
+        });
+    });
+}
+
+pub fn spawn_metadata_prepare_edit(
+    db_path: PathBuf,
+    path: PathBuf,
+    matches: Vec<MatchCandidate>,
+    candidate_index: usize,
+    include_lyrics: bool,
+    tx: Sender<BackgroundMessage>,
+) {
+    let path_for_message = path.clone();
+    thread::spawn(move || {
+        let result = (|| -> Result<MetadataEditData, String> {
+            let rt = Runtime::new()
+                .map_err(|error| format!("no se pudo iniciar el runtime async: {error}"))?;
+            let db = open_metadata_db(&db_path)?;
+            rt.block_on(run_metadata_prepare_edit_async(
+                path,
+                matches,
+                candidate_index,
+                include_lyrics,
+                &db,
+            ))
+        })();
+        let _ = tx.send(BackgroundMessage::MetadataEditPrepared {
+            path: path_for_message,
+            candidate_index,
+            result: result.map_err(|error| error.to_string()),
+        });
+    });
+}
+
+pub fn spawn_metadata_write(
+    db_path: PathBuf,
+    path: PathBuf,
+    metadata: FinalMetadata,
+    kind: MetadataWriteKind,
+    tx: Sender<BackgroundMessage>,
+) {
+    let path_for_message = path.clone();
+    thread::spawn(move || {
+        let result = (|| -> Result<String, String> {
+            let rt = Runtime::new()
+                .map_err(|error| format!("no se pudo iniciar el runtime async: {error}"))?;
+            let _db = open_metadata_db(&db_path)?;
+            rt.block_on(run_metadata_write_async(path, metadata))
+        })();
+        let _ = tx.send(BackgroundMessage::MetadataWriteDone {
+            path: path_for_message,
+            kind,
+            result: result.map_err(|error| error.to_string()),
+        });
+    });
+}
+
+pub fn spawn_metadata_apply_order(
+    _db_path: PathBuf,
+    paths: Vec<PathBuf>,
+    interval_ms: u64,
+    tx: Sender<BackgroundMessage>,
+) {
+    thread::spawn(move || {
+        let result = run_metadata_apply_order(paths, interval_ms);
+        let _ = tx.send(BackgroundMessage::MetadataOrderApplied {
+            result: result.map_err(|error| error.to_string()),
+        });
+    });
+}
+
+pub fn spawn_metadata_apply_order_from_m3u(
+    db_path: PathBuf,
+    m3u_path: String,
+    scanned_files: Vec<PathBuf>,
+    interval_ms: u64,
+    tx: Sender<BackgroundMessage>,
+) {
+    thread::spawn(move || {
+        let result = (|| -> Result<ApplyOrderResult, String> {
+            let _db = open_metadata_db(&db_path)?;
+            run_metadata_apply_order_from_m3u(Path::new(&m3u_path), scanned_files, interval_ms)
+        })();
+        let _ = tx.send(BackgroundMessage::MetadataOrderApplied {
+            result: result.map_err(|error| error.to_string()),
+        });
+    });
+}
+
+pub fn spawn_metadata_deezer(
+    db_path: PathBuf,
+    path: PathBuf,
+    matches: Vec<MatchCandidate>,
+    candidate_index: usize,
+    tx: Sender<BackgroundMessage>,
+) {
+    let path_for_message = path.clone();
+    thread::spawn(move || {
+        let result = (|| -> Result<(MatchCandidate, Option<String>), String> {
+            let rt = Runtime::new()
+                .map_err(|error| format!("no se pudo iniciar el runtime async: {error}"))?;
+            let db = open_metadata_db(&db_path)?;
+            rt.block_on(run_metadata_deezer_async(matches, candidate_index, &db))
+        })();
+        let _ = tx.send(BackgroundMessage::MetadataDeezerEnriched {
+            path: path_for_message,
+            candidate_index,
+            result: result.map_err(|error| error.to_string()),
+        });
+    });
+}
+
+pub fn spawn_metadata_spotify(
+    db_path: PathBuf,
+    path: PathBuf,
+    id_or_url: String,
+    tx: Sender<BackgroundMessage>,
+) {
+    let path_for_message = path.clone();
+    thread::spawn(move || {
+        let result = (|| -> Result<MatchCandidate, String> {
+            let rt = Runtime::new()
+                .map_err(|error| format!("no se pudo iniciar el runtime async: {error}"))?;
+            let db = open_metadata_db(&db_path)?;
+            rt.block_on(run_metadata_spotify_async(id_or_url, &db))
+        })();
+        let _ = tx.send(BackgroundMessage::MetadataSpotifyLookedUp {
+            path: path_for_message,
+            result: result.map_err(|error| error.to_string()),
+        });
     });
 }
 

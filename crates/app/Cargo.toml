@@ -17,6 +17,7 @@ soniq-storage.workspace = true
 soniq-downloader.workspace = true
 soniq-sync.workspace = true
 soniq-m3u.workspace = true
+soniq-metadata.workspace = true
 soniq-providers.workspace = true
 soniq-tags.workspace = true
 reqwest.workspace = true
