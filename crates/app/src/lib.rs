@@ -154,6 +154,13 @@ pub struct SoniqApp {
     pending_modal_title: Entity<TextInput>,
     pending_modal_artist: Entity<TextInput>,
     pending_modal_album: Entity<TextInput>,
+    pending_modal_album_artist: Entity<TextInput>,
+    pending_modal_genre: Entity<TextInput>,
+    pending_modal_year: Entity<TextInput>,
+    pending_modal_track_number: Entity<TextInput>,
+    pending_modal_disc_number: Entity<TextInput>,
+    pending_modal_cover_url: Entity<TextInput>,
+    pending_modal_lyrics: Entity<TextInput>,
     pending_modal_candidates: Option<Vec<MatchCandidate>>,
     pending_modal_candidate_video_id: Option<String>,
     pending_modal_selected_candidate: Option<usize>,
@@ -410,6 +417,13 @@ impl SoniqApp {
         let pending_modal_title = cx.new(|cx| TextInput::new("título", String::new(), cx));
         let pending_modal_artist = cx.new(|cx| TextInput::new("artista", String::new(), cx));
         let pending_modal_album = cx.new(|cx| TextInput::new("álbum", String::new(), cx));
+        let pending_modal_album_artist = cx.new(|cx| TextInput::new("album_artist", String::new(), cx));
+        let pending_modal_genre = cx.new(|cx| TextInput::new("género", String::new(), cx));
+        let pending_modal_year = cx.new(|cx| TextInput::new("año", String::new(), cx));
+        let pending_modal_track_number = cx.new(|cx| TextInput::new("track", String::new(), cx));
+        let pending_modal_disc_number = cx.new(|cx| TextInput::new("disc", String::new(), cx));
+        let pending_modal_cover_url = cx.new(|cx| TextInput::new("URL de portada", String::new(), cx));
+        let pending_modal_lyrics = cx.new(|cx| TextInput::new("letras (LRC)", String::new(), cx));
         let import_dir_input = cx.new(|cx| {
             TextInput::new(
                 "directorio con config.json, recientes.json, metadata_cache.json y .m3u",
@@ -601,6 +615,13 @@ impl SoniqApp {
             pending_modal_title,
             pending_modal_artist,
             pending_modal_album,
+            pending_modal_album_artist,
+            pending_modal_genre,
+            pending_modal_year,
+            pending_modal_track_number,
+            pending_modal_disc_number,
+            pending_modal_cover_url,
+            pending_modal_lyrics,
             pending_modal_candidates: None,
             pending_modal_candidate_video_id: None,
             pending_modal_selected_candidate: None,
@@ -906,6 +927,21 @@ impl SoniqApp {
             .update(cx, |input, cx| input.set_value(track.artist.clone(), cx));
         self.pending_modal_album
             .update(cx, |input, cx| input.set_value(track.album.clone(), cx));
+        // Limpiar campos adicionales (no hay datos en TrackRecord para ellos).
+        self.pending_modal_album_artist
+            .update(cx, |input, cx| input.set_value(String::new(), cx));
+        self.pending_modal_genre
+            .update(cx, |input, cx| input.set_value(String::new(), cx));
+        self.pending_modal_year
+            .update(cx, |input, cx| input.set_value(String::new(), cx));
+        self.pending_modal_track_number
+            .update(cx, |input, cx| input.set_value(String::new(), cx));
+        self.pending_modal_disc_number
+            .update(cx, |input, cx| input.set_value(String::new(), cx));
+        self.pending_modal_cover_url
+            .update(cx, |input, cx| input.set_value(String::new(), cx));
+        self.pending_modal_lyrics
+            .update(cx, |input, cx| input.set_value(String::new(), cx));
         self.pending_modal_candidates = None;
         self.pending_modal_candidate_video_id = None;
         self.pending_modal_selected_candidate = None;
@@ -943,6 +979,33 @@ impl SoniqApp {
         });
         self.pending_modal_album
             .update(cx, |input, cx| input.set_value(candidate.album.clone(), cx));
+        self.pending_modal_album_artist.update(cx, |input, cx| {
+            input.set_value(candidate.album_artist.clone().unwrap_or_default(), cx)
+        });
+        self.pending_modal_genre.update(cx, |input, cx| {
+            input.set_value(candidate.genre.clone().unwrap_or_default(), cx)
+        });
+        self.pending_modal_year.update(cx, |input, cx| {
+            input.set_value(
+                candidate.year.map(|y| y.to_string()).unwrap_or_default(),
+                cx,
+            )
+        });
+        self.pending_modal_track_number.update(cx, |input, cx| {
+            input.set_value(
+                candidate.track_number.map(|t| t.to_string()).unwrap_or_default(),
+                cx,
+            )
+        });
+        self.pending_modal_disc_number.update(cx, |input, cx| {
+            input.set_value(
+                candidate.disc_number.map(|d| d.to_string()).unwrap_or_default(),
+                cx,
+            )
+        });
+        self.pending_modal_cover_url.update(cx, |input, cx| {
+            input.set_value(candidate.cover_url.clone().unwrap_or_default(), cx)
+        });
         self.pending_modal_selected_candidate = Some(index);
         self.pending_modal_error = None;
         cx.notify();
@@ -1019,6 +1082,16 @@ impl SoniqApp {
             .trim()
             .to_string();
         let album = self.pending_modal_album.read(cx).value().trim().to_string();
+        let album_artist = self
+            .pending_modal_album_artist
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let genre = self.pending_modal_genre.read(cx).value().trim().to_string();
+        let year: Option<i64> = self.pending_modal_year.read(cx).value().trim().parse().ok();
+        let track_number: Option<i64> = self.pending_modal_track_number.read(cx).value().trim().parse().ok();
+        let disc_number: Option<i64> = self.pending_modal_disc_number.read(cx).value().trim().parse().ok();
         if title.is_empty() {
             self.pending_modal_error = Some("El título no puede estar vacío.".to_string());
             cx.notify();
@@ -1072,6 +1145,19 @@ impl SoniqApp {
                 title: title.clone(),
                 artist: artist.clone(),
                 album: album.clone(),
+                album_artist: if album_artist.is_empty() {
+                    None
+                } else {
+                    Some(album_artist.clone())
+                },
+                genre: if genre.is_empty() {
+                    None
+                } else {
+                    Some(genre.clone())
+                },
+                year,
+                track_number,
+                disc_number,
                 ..candidate
             };
             self.push_log(
@@ -1093,6 +1179,11 @@ impl SoniqApp {
                 title,
                 artist,
                 album,
+                if album_artist.is_empty() { None } else { Some(album_artist) },
+                if genre.is_empty() { None } else { Some(genre) },
+                year,
+                track_number,
+                disc_number,
                 self.tx.clone(),
             );
         }
@@ -1877,6 +1968,11 @@ impl SoniqApp {
             title,
             artist,
             album,
+            None,
+            None,
+            None,
+            None,
+            None,
             self.tx.clone(),
         );
         cx.notify();
@@ -2556,7 +2652,7 @@ impl SoniqApp {
             .iter()
             .map(|summary| {
                 let is_selected = selected_id == Some(summary.record.id);
-                playlist_row(summary, is_selected, cx).into_any_element()
+                playlist_row(summary, is_selected, busy, cx).into_any_element()
             })
             .collect();
 
@@ -2786,6 +2882,22 @@ impl SoniqApp {
                             this.start_sync(false, cx);
                         }),
                     ))
+                    .when(!summary.youtube_url.trim().is_empty(), |el| {
+                        el.child(button(
+                            "update-now-btn",
+                            if sync_busy {
+                                "Actualizando…"
+                            } else {
+                                "Actualizar ahora"
+                            },
+                            Some(icons::SYNC),
+                            ButtonKind::Primary,
+                            busy,
+                            cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                                this.start_fetch_sync(false, cx);
+                            }),
+                        ))
+                    })
                     .child(button(
                         "approve-btn",
                         if approve_busy {
@@ -4624,6 +4736,25 @@ impl SoniqApp {
                 div()
                     .flex()
                     .flex_row()
+                    .gap(px(10.0))
+                    .child(field("Album artista", self.pending_modal_album_artist.clone()))
+                    .child(field("Género", self.pending_modal_genre.clone())),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(10.0))
+                    .child(field("Año", self.pending_modal_year.clone()))
+                    .child(field("Track", self.pending_modal_track_number.clone()))
+                    .child(field("Disc", self.pending_modal_disc_number.clone())),
+            )
+            .child(field("URL de portada", self.pending_modal_cover_url.clone()))
+            .child(field("Letras (LRC)", self.pending_modal_lyrics.clone()))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
                     .items_center()
                     .gap(px(8.0))
                     .child(button(
@@ -5332,6 +5463,7 @@ fn stat_pill(label: &'static str, count: usize, tone: Tone) -> Div {
 fn playlist_row(
     summary: &PlaylistSummary,
     selected: bool,
+    busy: bool,
     cx: &mut Context<SoniqApp>,
 ) -> Stateful<Div> {
     let (badge_label, badge_tone) = summary.sync_badge();
@@ -5446,7 +5578,25 @@ fn playlist_row(
                         .whitespace_nowrap()
                         .child(track_label),
                 )
-                .child(badge(badge_label, badge_tone)),
+                .child(badge(badge_label, badge_tone))
+                .when(!summary.youtube_url.trim().is_empty(), |el| {
+                    let pid = summary.record.id;
+                    el.child(
+                        button(
+                            format!("playlist-update-{playlist_id}"),
+                            "Actualizar ahora",
+                            Some(icons::SYNC),
+                            ButtonKind::Ghost,
+                            busy,
+                            cx.listener(move |this: &mut SoniqApp, _: &ClickEvent, _window, cx| {
+                                if this.selected_playlist_id != Some(pid) {
+                                    this.select_playlist(pid, cx);
+                                }
+                                this.start_fetch_sync(false, cx);
+                            }),
+                        ),
+                    )
+                }),
         )
 }
 

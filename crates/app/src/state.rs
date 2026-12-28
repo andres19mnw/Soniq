@@ -15,29 +15,29 @@ use std::time::{Duration, SystemTime};
 
 use serde::Deserialize;
 use soniq_core::{
-    auto_write_pick, capture_file_times, normalize_artist, now_unix_ms, restore_file_times,
-    score_and_sort, FileInfo, LyricsStatus, MatchCandidate, Provider, TrackStatus,
-    AUTO_WRITE_THRESHOLD_PCT,
+    capture_file_times, is_auto_write_eligible_with_threshold, normalize_artist, now_unix_ms,
+    restore_file_times, score_and_sort, FileInfo, LyricsStatus, MatchCandidate, Provider,
+    TrackStatus, AUTO_WRITE_THRESHOLD_PCT,
 };
 use soniq_downloader::{
     DownloadJobSnapshot, DownloadResult, PlaylistInfo, SearchResult, TrackDownloadStatus,
     YtDlpOptions, YtDlpRunner,
 };
-use soniq_m3u::{path_key, M3uEntry, WriteEntry, WriteOptions};
+use soniq_m3u::{path_key, M3uEntry, WriteEntry};
 use soniq_metadata::{
-    analyze_file, apply_order, apply_order_from_m3u, enrich_deezer_details,
-    is_auto_write_eligible, lookup_spotify_track, order_paths_by_m3u, prepare_for_write,
-    read_local_metadata, scan_folder, search_lyrics_only, spotify_track_id, write_metadata,
-    AnalyzeOverrides, ApplyOrderResult, AnalysisResult, AudioFileEntry, FinalMetadata,
-    LocalMetadata, PrepareResult,
+    analyze_file, apply_order, apply_order_from_m3u, enrich_deezer_details, lookup_spotify_track,
+    prepare_for_write, read_local_metadata, scan_folder, write_metadata, AnalyzeOverrides,
+    ApplyOrderResult, AnalysisResult, AudioFileEntry, FinalMetadata, PrepareResult,
+    WriteOptions as MetadataWriteOptions,
 };
 use soniq_providers::http_client::{HttpClient, RateLimitedClient};
 use soniq_providers::{
     is_synced_lyrics_result, DeezerClient, LyricsManager, ProviderRegistry, SpotifyBridge,
 };
 use soniq_storage::{
-    get_setting, normalize_path_display, normalize_path_key, set_setting, Database, PlaylistRecord,
-    SnapshotEntry, TrackRecord, KEY_COOKIES_TXT, KEY_SPOTIFY_VENV, KEY_YT_DLP,
+    get_setting, load_metadata_settings, normalize_path_display, normalize_path_key, set_setting,
+    Database, DownloadHistoryStatus, PlaylistRecord, SnapshotEntry, TrackRecord, KEY_COOKIES_TXT,
+    KEY_SPOTIFY_VENV, KEY_YT_DLP,
 };
 use soniq_sync::{compute_mtime_assignments, RemoteTrack, SyncEngine, DEFAULT_INTERVAL_MS};
 use soniq_tags::{write_tags, TagUpdate, WriteTagOptions};
@@ -582,7 +582,7 @@ pub fn create_playlist(
             folder.display()
         )
     })?;
-    soniq_m3u::write_atomic(&m3u, &[], WriteOptions::default())
+    soniq_m3u::write_atomic(&m3u, &[], soniq_m3u::WriteOptions::default())
         .map_err(|error| format!("no se pudo crear el .m3u '{}': {error}", m3u.display()))?;
 
     let updated_at = now_unix_ms();
@@ -1044,7 +1044,18 @@ fn run_fetch_sync(
     let downloaded_count = if dry_run {
         0
     } else {
-        process_new_pending_downloads(&mut db, &playlist, &remote, yt_dlp, cancelled, tx)?
+        let outcome = process_new_pending_downloads(&mut db, &playlist, &remote, yt_dlp, cancelled, tx)?;
+        if outcome.skipped_existing > 0 {
+            send_log(
+                tx,
+                LogLevel::Info,
+                format!(
+                    "Dedupe: {} pista(s) ya descargadas o conocidas no se volvierón a bajar.",
+                    outcome.skipped_existing
+                ),
+            );
+        }
+        outcome.processed
     };
 
     let (appended, stamped) = if dry_run {
@@ -1305,7 +1316,7 @@ fn append_downloaded_to_m3u(
             }
             let write_entries: Vec<WriteEntry> =
                 combined.iter().map(|(_, entry, _)| entry.clone()).collect();
-            soniq_m3u::write_atomic(m3u_path, &write_entries, WriteOptions::default())
+            soniq_m3u::write_atomic(m3u_path, &write_entries, soniq_m3u::WriteOptions::default())
                 .map_err(|error| format!("error al escribir el .m3u: {error}"))?;
             let to_stamp = combined.into_iter().map(|(_, _, track)| track).collect();
             return Ok(M3uUpdate { added, to_stamp });
@@ -1326,7 +1337,7 @@ fn append_downloaded_to_m3u(
     if appended.is_empty() {
         return Ok(empty);
     }
-    soniq_m3u::write_atomic(m3u_path, &write_entries, WriteOptions::default())
+    soniq_m3u::write_atomic(m3u_path, &write_entries, soniq_m3u::WriteOptions::default())
         .map_err(|error| format!("error al escribir el .m3u: {error}"))?;
     let added = appended.len();
     Ok(M3uUpdate {
@@ -1461,7 +1472,7 @@ fn repoint_m3u_entry(
             write_entries.push(write_entry);
         }
         if changed {
-            soniq_m3u::write_atomic(m3u_path, &write_entries, WriteOptions::default())
+            soniq_m3u::write_atomic(m3u_path, &write_entries, soniq_m3u::WriteOptions::default())
                 .map_err(|error| format!("error al escribir el .m3u: {error}"))?;
             updated += 1;
         }
@@ -1966,7 +1977,13 @@ fn apply_candidate_to_track(
         } else {
             Some(pick.album.clone())
         },
+        album_artist: pick.album_artist.clone(),
+        year: pick.year,
+        genre: pick.genre.clone(),
         track_number: pick.track_number,
+        disc_number: pick.disc_number,
+        isrc: pick.isrc.clone(),
+        composer: pick.composer.clone(),
         cover: cover_bytes,
         lyrics,
         ..TagUpdate::default()
@@ -2111,6 +2128,19 @@ fn is_retryable_download_error(error: &str) -> bool {
     !permanent_patterns.iter().any(|p| msg.contains(p))
 }
 
+/// Ejecuta un futuro async en un `Runtime` de bloqueo puntual.
+///
+/// Evita crear un `Runtime` por cada operación cuando solo hace falta una
+/// llamada asíncrona (p. ej. `write_metadata` para la auto-escritura).
+fn rt_block_on<F>(future: F) -> F::Output
+where
+    F: std::future::Future,
+{
+    Runtime::new()
+        .expect("runtime async disponible")
+        .block_on(future)
+}
+
 /// Ejecuta `runner.download` con reintentos con backoff exponencial y jitter.
 ///
 /// - Máximo `max_attempts` intentos (tope 3 por la Etapa 8).
@@ -2201,10 +2231,134 @@ fn sleep_cancellable(total_ms: u64, cancelled: &AtomicBool) -> bool {
     cancelled.load(Ordering::Relaxed)
 }
 
+/// Resultado del procesamiento de descargas pendientes de una playlist.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct ProcessOutcome {
+    /// Pistas descargadas y procesadas en esta corrida.
+    processed: usize,
+    /// Pistas omitidas por dedupe (ya descargadas/conocidas).
+    skipped_existing: usize,
+    /// Pistas que fallaron al descargarse/procesarse.
+    failed: usize,
+}
+
+/// Deduplicación: `true` si la pista ya está descargada (manifiesto local con
+/// archivo existente) o consta en el historial de descargas con archivo válido.
+/// En ese caso no se vuelve a bajar.
+fn is_track_already_available(db: &Database, video_id: &str) -> bool {
+    if let Ok(Some(track)) = db.get_track(video_id) {
+        if track.local_path.is_some() {
+            return true;
+        }
+    }
+    db.list_download_history()
+        .map(|history| {
+            history.iter().any(|entry| {
+                entry.video_id.as_deref() == Some(video_id)
+                    && entry.status == DownloadHistoryStatus::Completed
+                    && entry
+                        .filepath
+                        .as_deref()
+                        .is_some_and(|path| Path::new(path).is_file())
+            })
+        })
+        .unwrap_or(false)
+}
+
+/// Escribe los metadatos de un candidato elegido con el pipeline compartido de
+/// `soniq-metadata`: portada óptima (`>= 0.80`, Apple > Spotify > Deezer), letras
+/// sincronizadas y **sin renombrar** el archivo (`preserve_mtime = true`).
+///
+/// Actualiza el registro en SQLite a `Downloaded` con el score y el proveedor del
+/// candidato. Devuelve el nombre de archivo final (no cambia) para el log.
+fn write_track_with_pipeline(
+    db: &mut Database,
+    track: &TrackRecord,
+    pick: &MatchCandidate,
+    lyrics: Option<String>,
+    tx: &Sender<BackgroundMessage>,
+    updated_at: i64,
+) -> Result<String, String> {
+    let local_path = track
+        .local_path
+        .as_deref()
+        .ok_or_else(|| format!("la pista {} no tiene ruta local", track.video_id))?;
+    let path = PathBuf::from(local_path);
+
+    let mut metadata = FinalMetadata::from_candidate(pick);
+    metadata.lyrics = lyrics.clone();
+    // `write_metadata` descarga la portada (si hace falta), la normaliza a JPEG 95
+    // y escribe sin renombrar, preservando `mtime` por defecto.
+    let outcome = rt_block_on(write_metadata(&path, &metadata, MetadataWriteOptions::default()))
+        .map_err(|error| format!("no se pudieron escribir los metadatos: {error}"))?;
+    let cover_embedded = outcome.cover_embedded;
+
+    let times = capture_file_times(&path)
+        .ok()
+        .map(|t| t.mtime_ns as i64);
+    let file_size = std::fs::metadata(&path)
+        .ok()
+        .map(|m| m.len() as i64)
+        .unwrap_or(0);
+
+    let has_lyrics = lyrics.is_some();
+    let record = TrackRecord {
+        video_id: track.video_id.clone(),
+        yt_url: track.yt_url.clone(),
+        title: pick.title.clone(),
+        artist: pick.artist.clone(),
+        album: if pick.album.is_empty() {
+            String::new()
+        } else {
+            pick.album.clone()
+        },
+        duration_ms: track.duration_ms,
+        local_path: Some(path.to_string_lossy().into_owned()),
+        file_size: Some(file_size),
+        file_mtime_ns: times,
+        status: TrackStatus::Downloaded,
+        metadata_score: Some(pick.confidence_or_zero()),
+        lyrics_status: if has_lyrics {
+            LyricsStatus::Synced
+        } else {
+            LyricsStatus::None
+        },
+        last_seen_yt_at: Some(updated_at),
+        last_error: None,
+        updated_at,
+    };
+    db.upsert_track(&record)
+        .map_err(|error| format!("no se pudo actualizar la pista: {error}"))?;
+    if let Err(error) = set_track_provider(db, &track.video_id, pick.source.as_str()) {
+        send_log(tx, LogLevel::Warning, error);
+    }
+
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string_lossy().into_owned());
+    send_log(
+        tx,
+        LogLevel::Success,
+        format!(
+            "Etiquetado {}: {} (score {:.0}%{})",
+            file_name,
+            track.title,
+            pick.confidence_or_zero() * 100.0,
+            if cover_embedded { ", portada" } else { "" }
+        ),
+    );
+    Ok(path.to_string_lossy().into_owned())
+}
+
 /// Descarga y etiqueta las pistas `new_pending` (status `Pending` sin `local_path`)
 /// en orden remoto, escribiendo metadatos cuando superan el umbral de auto-escritura.
 ///
-/// `cancelled` permite abortar la corrida entre pistas (una sola corrida a la vez).
+/// Usa el pipeline compartido de `soniq-metadata` (`prepare_for_write` +
+/// `write_metadata`): merge de campos, portada óptima (`>= 0.80`, Apple > Spotify >
+/// Deezer) y letras sincronizadas, **sin renombrar** el archivo y respetando el
+/// umbral configurable (`MetadataSettings`). Deduplica contra descargas manuales y
+/// pistas ya conocidas. `cancelled` permite abortar la corrida entre pistas.
 fn process_new_pending_downloads(
     db: &mut Database,
     playlist: &PlaylistRecord,
@@ -2212,7 +2366,7 @@ fn process_new_pending_downloads(
     yt_dlp: &str,
     cancelled: &AtomicBool,
     tx: &Sender<BackgroundMessage>,
-) -> Result<usize, String> {
+) -> Result<ProcessOutcome, String> {
     let output_dir = match &playlist.linked_folder {
         Some(folder) => PathBuf::from(folder),
         None => {
@@ -2221,7 +2375,7 @@ fn process_new_pending_downloads(
                 LogLevel::Warning,
                 "Sin carpeta vinculada; no se pueden descargar pistas nuevas.".to_string(),
             );
-            return Ok(0);
+            return Ok(ProcessOutcome::default());
         }
     };
     fs::create_dir_all(&output_dir).map_err(|error| {
@@ -2269,21 +2423,25 @@ fn process_new_pending_downloads(
     // Gestor de letras sincronizadas (BetterLyrics + LRCLIB, solo LRC).
     let mut lyrics_manager = LyricsManager::default();
 
-    let blocking_client = reqwest::blocking::Client::new();
+    // Umbral de auto-escritura configurable (default 80, estricto `>`).
+    let threshold = load_metadata_settings(db)
+        .map(|settings| settings.auto_write_threshold as f64)
+        .unwrap_or(AUTO_WRITE_THRESHOLD_PCT);
 
     // Pistas pendientes sin descargar, ordenadas por posición remota
     // (`yt_position`); si no hay estado remoto se usan las persistidas en DB.
     let positions = track_positions_map(db, playlist.id, remote)?;
-    let mut pending: Vec<TrackRecord> = db
+    let pending: Vec<TrackRecord> = db
         .list_playlist_tracks(playlist.id)
         .map_err(|error| format!("no se pudieron leer las pistas: {error}"))?
         .into_iter()
         .filter(|track| track.status == TrackStatus::Pending && track.local_path.is_none())
         .collect();
+    let mut pending = pending;
     pending.sort_by_key(|track| positions.get(&track.video_id).copied().unwrap_or(i64::MAX));
 
     let updated_at = now_unix_ms();
-    let mut processed = 0usize;
+    let mut outcome = ProcessOutcome::default();
 
     for track in pending {
         if cancelled.load(Ordering::Relaxed) {
@@ -2293,6 +2451,21 @@ fn process_new_pending_downloads(
                 "Descarga cancelada por el usuario; deteniendo entre pistas.".to_string(),
             );
             break;
+        }
+
+        // Dedupe con descargas manuales/conocidas: una pista ya descargada o
+        // presente en el historial con archivo válido no se vuelve a bajar.
+        if is_track_already_available(db, &track.video_id) {
+            outcome.skipped_existing += 1;
+            send_log(
+                tx,
+                LogLevel::Info,
+                format!(
+                    "Omitida {}: ya descargada o conocida (dedupe).",
+                    track.title
+                ),
+            );
+            continue;
         }
 
         let remote_track = remote
@@ -2320,8 +2493,8 @@ fn process_new_pending_downloads(
         );
         match result.status {
             TrackDownloadStatus::Failed => {
-                let _ =
-                    db.mark_track_failed(&track.video_id, result.last_error.as_deref(), updated_at);
+                outcome.failed += 1;
+                let _ = db.mark_track_failed(&track.video_id, result.last_error.as_deref(), updated_at);
                 send_log(
                     tx,
                     LogLevel::Error,
@@ -2347,12 +2520,16 @@ fn process_new_pending_downloads(
                 }
                 continue;
             }
-            TrackDownloadStatus::Skipped => continue,
+            TrackDownloadStatus::Skipped => {
+                outcome.skipped_existing += 1;
+                continue;
+            }
         }
 
         let local_path = match result.local_path {
             Some(path) => path,
             None => {
+                outcome.failed += 1;
                 let _ = db.mark_track_failed(
                     &track.video_id,
                     Some("archivo no encontrado tras la descarga"),
@@ -2362,7 +2539,7 @@ fn process_new_pending_downloads(
             }
         };
 
-        processed += 1;
+        outcome.processed += 1;
 
         // --- Metadatos -----------------------------------------------------
         let artist_for_search = normalize_artist(&track.artist);
@@ -2376,31 +2553,23 @@ fn process_new_pending_downloads(
             search_candidates(&rt, &mut registry, &artist_for_search, &track.title);
         score_and_sort(&file_info, &mut candidates);
 
-        let auto_pick = auto_write_pick(&candidates);
+        let auto_pick = candidates
+            .iter()
+            .position(|candidate| is_auto_write_eligible_with_threshold(candidate, threshold));
 
         match auto_pick {
-            Some(pick) => {
-                // Umbral superado (> 80): escribir tags, portada, letras y renombrar.
-                let cover_bytes = pick
-                    .cover_url
-                    .as_deref()
-                    .filter(|url| !url.is_empty())
-                    .and_then(|url| download_cover_bytes(&blocking_client, url).ok());
-
-                let lyrics = fetch_synced_lyrics(
-                    &rt,
-                    &mut lyrics_manager,
-                    &track.title,
-                    &artist_for_search,
-                    if track.duration_ms > 0 {
-                        Some(track.duration_ms as f64 / 1000.0)
-                    } else {
-                        None
-                    },
-                );
-
+            Some(index) => {
+                // Umbral superado (estricto `>`): pipeline compartido — merge de
+                // campos, portada óptima y letras sincronizadas, sin renombrar.
+                let prepare = rt.block_on(prepare_for_write(
+                    Some(Path::new(&local_path)),
+                    &candidates,
+                    index,
+                    true,
+                    Some(&mut lyrics_manager),
+                ));
                 if let Err(error) =
-                    apply_candidate_to_track(db, &track, pick, cover_bytes, lyrics, tx, updated_at)
+                    write_track_with_pipeline(db, &track, &prepare.matched, prepare.lyrics, tx, updated_at)
                 {
                     send_log(
                         tx,
@@ -2425,12 +2594,8 @@ fn process_new_pending_downloads(
                         if !candidate.has_cover() {
                             missing.push("portada");
                         }
-                        if confidence * 100.0 <= AUTO_WRITE_THRESHOLD_PCT {
-                            format!(
-                                "score {:.0}% ≤ {:.0}%",
-                                confidence * 100.0,
-                                AUTO_WRITE_THRESHOLD_PCT
-                            )
+                        if confidence * 100.0 <= threshold {
+                            format!("score {:.0}% ≤ {:.0}%", confidence * 100.0, threshold)
                         } else if !missing.is_empty() {
                             format!("faltan campos: {}", missing.join(", "))
                         } else {
@@ -2506,7 +2671,7 @@ fn process_new_pending_downloads(
         }
     }
 
-    Ok(processed)
+    Ok(outcome)
 }
 
 /// Reintenta las pistas con status `failed` de la playlist: las resetea a
@@ -2553,7 +2718,8 @@ pub fn retry_failed_downloads(
             .map_err(|error| format!("no se pudo resetear la pista {}: {error}", track.video_id))?;
     }
 
-    process_new_pending_downloads(db, playlist, remote, yt_dlp, cancelled, tx)
+    let outcome = process_new_pending_downloads(db, playlist, remote, yt_dlp, cancelled, tx)?;
+    Ok(outcome.processed)
 }
 
 /// Lanza `retry_failed_downloads` en un hilo de fondo.
@@ -2742,12 +2908,18 @@ pub fn apply_manual_candidate(
 ///
 /// Permite salir de `Pending` (needs_review) cuando la pista ya es correcta y
 /// no se quiere elegir un candidato del re-escaneo.
+#[allow(clippy::too_many_arguments)]
 pub fn accept_manual_metadata(
     db: &mut Database,
     track: &TrackRecord,
     title: String,
     artist: String,
     album: String,
+    album_artist: Option<String>,
+    genre: Option<String>,
+    year: Option<i64>,
+    track_number: Option<i64>,
+    disc_number: Option<i64>,
     tx: &Sender<BackgroundMessage>,
 ) -> Result<(), String> {
     if track.local_path.is_none() {
@@ -2764,6 +2936,11 @@ pub fn accept_manual_metadata(
         title: title.trim().to_string(),
         artist: artist.trim().to_string(),
         album: album.trim().to_string(),
+        album_artist: album_artist.filter(|value| !value.trim().is_empty()),
+        genre: genre.filter(|value| !value.trim().is_empty()),
+        year,
+        track_number,
+        disc_number,
         confidence: track.metadata_score,
         ..MatchCandidate::default()
     };
@@ -2772,12 +2949,18 @@ pub fn accept_manual_metadata(
 }
 
 /// Lanza la aceptación de metadatos manuales en un hilo de fondo.
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_accept_metadata(
     db_path: PathBuf,
     video_id: String,
     title: String,
     artist: String,
     album: String,
+    album_artist: Option<String>,
+    genre: Option<String>,
+    year: Option<i64>,
+    track_number: Option<i64>,
+    disc_number: Option<i64>,
     tx: Sender<BackgroundMessage>,
 ) {
     thread::spawn(move || {
@@ -2787,8 +2970,20 @@ pub fn spawn_accept_metadata(
                 .get_track(&video_id)
                 .map_err(|error| format!("no se pudo leer la pista: {error}"))?
                 .ok_or_else(|| format!("la pista {video_id} no existe"))?;
-            accept_manual_metadata(&mut db, &track, title, artist, album, &tx)
-                .map(|_| format!("Metadatos aceptados para '{video_id}'."))
+            accept_manual_metadata(
+                &mut db,
+                &track,
+                title,
+                artist,
+                album,
+                album_artist,
+                genre,
+                year,
+                track_number,
+                disc_number,
+                &tx,
+            )
+            .map(|_| format!("Metadatos aceptados para '{video_id}'."))
         })();
         let _ = tx.send(BackgroundMessage::MetadataApplied { video_id, result });
     });
@@ -4008,7 +4203,7 @@ mod tests {
                 duration_ms: 0,
             })
             .collect();
-        soniq_m3u::write_atomic(&m3u_path, &initial, WriteOptions::default()).unwrap();
+        soniq_m3u::write_atomic(&m3u_path, &initial, soniq_m3u::WriteOptions::default()).unwrap();
 
         let playlist = db.get_playlist(playlist_id).unwrap().unwrap();
         let (tx, _rx) = std::sync::mpsc::channel();
@@ -4087,7 +4282,7 @@ mod tests {
                 duration_ms: 0,
             })
             .collect();
-        soniq_m3u::write_atomic(&m3u_path, &initial, WriteOptions::default()).unwrap();
+        soniq_m3u::write_atomic(&m3u_path, &initial, soniq_m3u::WriteOptions::default()).unwrap();
         db.create_snapshot(playlist_id, now_unix_ms(), None, &[])
             .unwrap();
 

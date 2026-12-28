@@ -2,7 +2,7 @@
 
 Aplicación nativa en **Rust** (CLI + GUI de escritorio, referencia Sonora/GPUI) para gestión de playlists `.m3u`/`.m3u8`, descarga incremental desde YouTube, metadatos y caché local en SQLite.
 
-Estado actual: **Etapa 4 — CLI integrada y aplicación de escritorio oficial con GPUI** (núcleo, proveedores, descargas, sincronización y UI nativa).
+Estado actual: **Etapa Y9 — Integración Soniq: canciones nuevas automáticas, modal completo y pulido** (paridad completa con YouTube Downloader y función extra de detección automática de canciones nuevas).
 
 ## Aplicación de escritorio
 
@@ -25,8 +25,10 @@ Por defecto usa `soniq.db` en el directorio de ejecución; la variable `SONIQ_DB
 |---|---|
 | [`AGENTS.md`](AGENTS.md) | Reglas críticas, límites del workspace y estructura de crates. |
 | [`REQUIREMENTS_RUST.md`](REQUIREMENTS_RUST.md) | Visión, arquitectura, parámetros exactos heredados y esquema SQLite. |
-| [`STAGES_RUST.md`](STAGES_RUST.md) | Plan por etapas y criterios de aceptación. |
+| [`STAGES_RUST.md`](STAGES_RUST.md) | Plan por etapas y criterios de aceptación (etapas 0–8). |
+| [`STAGES_YTDL_PARITY_RUST.md`](STAGES_YTDL_PARITY_RUST.md) | Plan por etapas de paridad con YouTube Downloader (Y1–Y9). |
 | [`RUST_MIGRATION_CONTEXT.md`](RUST_MIGRATION_CONTEXT.md) | Contexto de paridad heredado (solo consulta). |
+| [`HALLAZGOS_REVISION.md`](HALLAZGOS_REVISION.md) | Hallazgos menores detectados en la revisión etapa por etapa. |
 
 ## Corpus de paridad (Etapa 0)
 
