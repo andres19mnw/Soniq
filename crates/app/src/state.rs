@@ -51,6 +51,7 @@ pub enum View {
     Playlist,
     Playlists,
     Metadata,
+    Inspect,
     Import,
     Logs,
     Settings,
@@ -64,6 +65,7 @@ impl View {
             View::Playlist => "Playlist",
             View::Playlists => "Playlists",
             View::Metadata => "Metadata",
+            View::Inspect => "Inspect",
             View::Import => "Importar",
             View::Logs => "Logs",
             View::Settings => "Ajustes",
@@ -77,6 +79,7 @@ impl View {
             View::Playlist => "playlist",
             View::Playlists => "playlists",
             View::Metadata => "metadata",
+            View::Inspect => "inspect",
             View::Import => "import",
             View::Logs => "logs",
             View::Settings => "settings",
@@ -291,6 +294,15 @@ pub enum BackgroundMessage {
     },
     MetadataOrderApplied {
         result: Result<ApplyOrderResult, String>,
+    },
+    // --- Vista Inspect (Etapa Y7) ---
+    InspectRead {
+        path: PathBuf,
+        result: Result<soniq_metadata::LocalMetadata, String>,
+    },
+    InspectScanned {
+        path: String,
+        result: Result<Vec<AudioFileEntry>, String>,
     },
 }
 
@@ -3227,6 +3239,40 @@ pub fn spawn_metadata_spotify(
         let _ = tx.send(BackgroundMessage::MetadataSpotifyLookedUp {
             path: path_for_message,
             result: result.map_err(|error| error.to_string()),
+        });
+    });
+}
+
+/// Escanea una carpeta para la vista Inspect (solo lectura de archivos, sin red).
+pub fn spawn_metadata_scan_inspect(
+    db_path: PathBuf,
+    folder: String,
+    tx: Sender<BackgroundMessage>,
+) {
+    let path_for_message = folder.clone();
+    thread::spawn(move || {
+        let _db = Database::open(&db_path);
+        let result = scan_folder(Path::new(&folder))
+            .map_err(|error| format!("no se pudo escanear la carpeta: {error}"));
+        let _ = tx.send(BackgroundMessage::InspectScanned {
+            path: path_for_message,
+            result,
+        });
+    });
+}
+
+/// Lee tags locales y portada embebida de un archivo (solo lectura, cero red).
+pub fn spawn_metadata_read_local(
+    path: PathBuf,
+    tx: Sender<BackgroundMessage>,
+) {
+    let path_for_message = path.clone();
+    thread::spawn(move || {
+        let result = soniq_metadata::read_local_metadata(&path)
+            .map_err(|error| format!("no se pudo leer el archivo: {error}"));
+        let _ = tx.send(BackgroundMessage::InspectRead {
+            path: path_for_message,
+            result,
         });
     });
 }

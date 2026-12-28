@@ -14,6 +14,7 @@ pub mod download_ui;
 pub mod downloads;
 mod icons;
 mod input;
+pub mod inspect_ui;
 pub mod metadata_queue;
 pub mod metadata_ui;
 mod net;
@@ -36,7 +37,7 @@ use crate::downloads::FolderItem;
 use crate::metadata_queue::{
     AutoLyricsAction, AutoLyricsStatus, FileSortBy, MetadataQueue, QueueEntryStatus, SortDir,
 };
-use soniq_metadata::AudioFileEntry;
+use soniq_metadata::{AudioFileEntry, LocalMetadata};
 
 use gpui::{
     actions, div, prelude::*, px, svg, AnyElement, App, ClickEvent, Context, Div, Entity,
@@ -227,6 +228,26 @@ pub struct SoniqApp {
     metadata_query: String,
     metadata_sort_by: FileSortBy,
     metadata_sort_dir: SortDir,
+    // --- Vista Inspect (Etapa Y7) ---
+    inspect_folder_input: Entity<TextInput>,
+    inspect_scan_loading: bool,
+    inspect_scan_error: Option<String>,
+    inspect_files: Vec<AudioFileEntry>,
+    inspect_page: usize,
+    inspect_page_size: u32,
+    inspect_page_size_input: Entity<TextInput>,
+    inspect_folder_browser_open: bool,
+    inspect_folder_browser_path: String,
+    inspect_folder_browser_parent: Option<String>,
+    inspect_folder_browser_folders: Vec<FolderItem>,
+    inspect_folder_browser_error: Option<String>,
+    inspect_m3u_input: Entity<TextInput>,
+    inspect_m3u_entries: Vec<M3uEntry>,
+    inspect_query: String,
+    inspect_sort_by: FileSortBy,
+    inspect_sort_dir: SortDir,
+    inspect_selected_index: Option<usize>,
+    inspect_local: Option<LocalMetadata>,
 }
 
 impl SoniqApp {
@@ -438,6 +459,12 @@ impl SoniqApp {
             )
         });
         let metadata_m3u_input = cx.new(|cx| TextInput::new("ruta al archivo .m3u", String::new(), cx));
+        let inspect_folder_input = cx.new(|cx| TextInput::new("carpeta de audio", String::new(), cx));
+        let inspect_page_size_default = metadata_settings.files_per_page;
+        let inspect_page_size_input = cx.new(|cx| {
+            TextInput::new("25-1000", inspect_page_size_default.to_string(), cx)
+        });
+        let inspect_m3u_input = cx.new(|cx| TextInput::new("ruta al archivo .m3u", String::new(), cx));
         let playlist_range_end_input = cx.new(|cx| TextInput::new("Fin", String::new(), cx));
         let playlist_page_size = playlist_settings.tracks_per_page;
         let download_opt_quality = download_settings.quality.clone();
@@ -580,6 +607,26 @@ impl SoniqApp {
             metadata_query: String::new(),
             metadata_sort_by: FileSortBy::Name,
             metadata_sort_dir: SortDir::Asc,
+            // --- Vista Inspect (Etapa Y7) ---
+            inspect_folder_input,
+            inspect_scan_loading: false,
+            inspect_scan_error: None,
+            inspect_files: Vec::new(),
+            inspect_page: 0,
+            inspect_page_size: inspect_page_size_default,
+            inspect_page_size_input,
+            inspect_folder_browser_open: false,
+            inspect_folder_browser_path: String::new(),
+            inspect_folder_browser_parent: None,
+            inspect_folder_browser_folders: Vec::new(),
+            inspect_folder_browser_error: None,
+            inspect_m3u_input,
+            inspect_m3u_entries: Vec::new(),
+            inspect_query: String::new(),
+            inspect_sort_by: FileSortBy::Name,
+            inspect_sort_dir: SortDir::Asc,
+            inspect_selected_index: None,
+            inspect_local: None,
         };
         Self::spawn_message_pump(rx, cx);
         app
@@ -1303,6 +1350,37 @@ impl SoniqApp {
                 }
                 cx.notify();
             }
+            BackgroundMessage::InspectRead { path, result } => {
+                match result {
+                    Ok(local) => {
+                        self.inspect_local = Some(local);
+                        self.inspect_scan_error = None;
+                    }
+                    Err(error) => {
+                        self.inspect_local = None;
+                        self.inspect_scan_error = Some(error);
+                    }
+                }
+                self.inspect_scan_loading = false;
+                cx.notify();
+            }
+            BackgroundMessage::InspectScanned { path, result } => {
+                self.inspect_scan_loading = false;
+                match result {
+                    Ok(files) => {
+                        self.inspect_scan_error = None;
+                        self.inspect_files = files;
+                        self.inspect_page = 0;
+                        self.inspect_selected_index = None;
+                        self.inspect_local = None;
+                        cx.notify();
+                    }
+                    Err(error) => {
+                        self.inspect_scan_error = Some(error);
+                        cx.notify();
+                    }
+                }
+            }
         }
     }
 
@@ -1924,6 +2002,12 @@ impl SoniqApp {
                         icons::MUSIC,
                         self.view == View::Metadata,
                         cx,
+                    ))
+                    .child(nav_item(
+                        View::Inspect,
+                        icons::INSPECTOR,
+                        self.view == View::Inspect,
+                        cx,
                     )),
             )
             .child(div().flex_1())
@@ -2011,6 +2095,7 @@ impl SoniqApp {
             View::Logs => self.render_logs(cx),
             View::Settings => self.render_settings(cx),
             View::Metadata => self.render_metadata(cx),
+            View::Inspect => self.render_inspect(cx),
         }
     }
 
