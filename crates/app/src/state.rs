@@ -3884,6 +3884,177 @@ mod tests {
     }
 
     // ------------------------------------------------------------------
+    // Etapa Y9: dedupe contra descargas manuales/conocidas
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn is_track_already_available_detects_downloaded_track() {
+        let db = Database::open_in_memory().unwrap();
+        let mut track = TrackRecord::pending("vid1", "Título");
+        track.status = TrackStatus::Downloaded;
+        track.local_path = Some("C:\\Music\\vid1.m4a".to_string());
+        db.upsert_track(&track).unwrap();
+
+        assert!(is_track_already_available(&db, "vid1"));
+        assert!(!is_track_already_available(&db, "vid2"));
+    }
+
+    #[test]
+    fn is_track_already_available_detects_history_with_existing_file() {
+        let root = temp_dir("dedupe-history");
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("vid1.m4a");
+        std::fs::write(&file, b"x").unwrap();
+
+        let db = Database::open_in_memory().unwrap();
+        let mut entry = soniq_storage::DownloadHistoryEntry::new("Título");
+        entry.video_id = Some("vid1".to_string());
+        entry.filepath = Some(file.to_string_lossy().into_owned());
+        entry.status = soniq_storage::DownloadHistoryStatus::Completed;
+        db.add_download_history(&entry).unwrap();
+
+        assert!(is_track_already_available(&db, "vid1"));
+        assert!(!is_track_already_available(&db, "vid2"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn is_track_already_available_ignores_history_without_file() {
+        let db = Database::open_in_memory().unwrap();
+        let mut entry = soniq_storage::DownloadHistoryEntry::new("Título");
+        entry.video_id = Some("vid1".to_string());
+        entry.filepath = Some("C:\\Music\\no-existe.m4a".to_string());
+        entry.status = soniq_storage::DownloadHistoryStatus::Completed;
+        db.add_download_history(&entry).unwrap();
+
+        // El archivo no existe: no cuenta como disponible.
+        assert!(!is_track_already_available(&db, "vid1"));
+    }
+
+    #[test]
+    fn is_track_already_available_ignores_failed_history() {
+        let root = temp_dir("dedupe-failed");
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("vid1.m4a");
+        std::fs::write(&file, b"x").unwrap();
+
+        let db = Database::open_in_memory().unwrap();
+        let mut entry = soniq_storage::DownloadHistoryEntry::new("Título");
+        entry.video_id = Some("vid1".to_string());
+        entry.filepath = Some(file.to_string_lossy().into_owned());
+        entry.status = soniq_storage::DownloadHistoryStatus::Failed;
+        db.add_download_history(&entry).unwrap();
+
+        // Historial fallido aunque el archivo exista: no cuenta.
+        assert!(!is_track_already_available(&db, "vid1"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // ------------------------------------------------------------------
+    // Etapa Y9: pipeline compartido de auto-escritura
+    // ------------------------------------------------------------------
+
+    /// Construye un WAV PCM 16-bit mono 44.1 kHz con un frame de silencio que
+    /// `lofty` puede leer y escribir (tags INFO/ID3). Se usa como archivo de
+    /// audio real en las pruebas del pipeline sin depender de muestras externas.
+    fn write_min_wav(path: &Path) {
+        let sample_rate: u32 = 44_100;
+        let num_channels: u16 = 1;
+        let bits_per_sample: u16 = 16;
+        // 1024 frames de silencio (2048 bytes) para que `lofty` parse el archivo.
+        let num_frames: u32 = 1024;
+        let data_size: u32 = num_frames * u32::from(num_channels) * u32::from(bits_per_sample) / 8;
+        let mut bytes = Vec::with_capacity(44 + data_size as usize);
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&(36 + data_size).to_le_bytes());
+        bytes.extend_from_slice(b"WAVE");
+        bytes.extend_from_slice(b"fmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes()); // PCM
+        bytes.extend_from_slice(&1u16.to_le_bytes()); // audio_format
+        bytes.extend_from_slice(&num_channels.to_le_bytes());
+        bytes.extend_from_slice(&sample_rate.to_le_bytes());
+        let byte_rate = sample_rate * num_channels as u32 * u32::from(bits_per_sample) / 8;
+        bytes.extend_from_slice(&byte_rate.to_le_bytes());
+        let block_align = num_channels * bits_per_sample / 8;
+        bytes.extend_from_slice(&block_align.to_le_bytes());
+        bytes.extend_from_slice(&bits_per_sample.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&data_size.to_le_bytes());
+        bytes.extend(std::iter::repeat_n(0u8, data_size as usize));
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn write_track_with_pipeline_marks_downloaded_without_renaming() {
+        let root = temp_dir("pipeline-write");
+        std::fs::create_dir_all(&root).unwrap();
+        // Archivo original con nombre que NO coincide con `Artista - Título`.
+        let original = root.join("descarga-original.wav");
+        write_min_wav(&original);
+
+        let db = Database::open_in_memory().unwrap();
+        let mut track = TrackRecord::pending("vid1", "Título");
+        track.status = TrackStatus::Downloaded;
+        track.local_path = Some(original.to_string_lossy().into_owned());
+        db.upsert_track(&track).unwrap();
+
+        let pick = MatchCandidate {
+            source: Provider::Apple,
+            title: "Título".into(),
+            artist: "Artista".into(),
+            album: "Álbum".into(),
+            cover_url: None,
+            confidence: Some(0.90),
+            ..MatchCandidate::default()
+        };
+        let tx = std::sync::mpsc::channel().0;
+        let updated_at = now_unix_ms();
+        let mut db = db;
+        let result = write_track_with_pipeline(&mut db, &track, &pick, None, &tx, updated_at);
+        assert!(result.is_ok(), "{:?}", result.err());
+
+        // El archivo NO se renombró (write_metadata escribe sin renombrar).
+        assert!(original.is_file());
+        let final_path = result.unwrap();
+        assert_eq!(
+            std::path::Path::new(&final_path),
+            original,
+            "la ruta final debe ser la original"
+        );
+
+        // El registro queda Downloaded con el score del candidato.
+        let updated = db.get_track("vid1").unwrap().unwrap();
+        assert_eq!(updated.status, TrackStatus::Downloaded);
+        assert_eq!(updated.title, "Título");
+        assert_eq!(updated.artist, "Artista");
+        assert_eq!(updated.album, "Álbum");
+        assert_eq!(updated.metadata_score, Some(0.90));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn write_track_with_pipeline_requires_local_path() {
+        let db = Database::open_in_memory().unwrap();
+        let track = TrackRecord::pending("vid1", "Título");
+        db.upsert_track(&track).unwrap();
+
+        let pick = MatchCandidate {
+            source: Provider::Apple,
+            title: "Título".into(),
+            artist: "Artista".into(),
+            ..MatchCandidate::default()
+        };
+        let tx = std::sync::mpsc::channel().0;
+        let mut db = db;
+        let result = write_track_with_pipeline(&mut db, &track, &pick, None, &tx, now_unix_ms());
+        assert!(result.is_err());
+        assert!(result.unwrap_err().contains("no tiene ruta local"));
+    }
+
+    // ------------------------------------------------------------------
     // Etapa 7: revisión manual de metadatos
     // ------------------------------------------------------------------
 
