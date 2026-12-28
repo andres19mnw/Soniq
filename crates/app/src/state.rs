@@ -313,6 +313,10 @@ pub enum BackgroundMessage {
     YtDlpVersionFetched {
         version: String,
     },
+    /// Última versión estable de `yt-dlp` en GitHub (consulta opcional).
+    YtDlpLatestVersionFetched {
+        version: String,
+    },
 }
 
 pub fn tone_for_track_status(status: TrackStatus) -> Tone {
@@ -3500,6 +3504,39 @@ pub fn spawn_check_yt_dlp_version(
             .map_err(|error| format!("no se pudo consultar la versión de yt-dlp: {error}"))
         };
         let _ = tx.send(BackgroundMessage::YtDlpVersionFetched {
+            version: result.unwrap_or_else(|e| format!("Error: {e}")),
+        });
+    });
+}
+
+/// Consulta la última versión estable de `yt-dlp` en GitHub (releases) en
+/// segundo plano. Devuelve el tag de la release (p. ej. `2024.12.13`) o un
+/// mensaje de error.
+pub fn spawn_check_yt_dlp_latest_version(tx: Sender<BackgroundMessage>) {
+    thread::spawn(move || {
+        let result: Result<String, String> = (|| {
+            let client = reqwest::blocking::Client::builder()
+                .timeout(Duration::from_secs(15))
+                .user_agent("Soniq/0.1")
+                .build()
+                .map_err(|error| error.to_string())?;
+            let response = client
+                .get("https://api.github.com/yt-dlp/yt-dlp/releases/latest")
+                .send()
+                .map_err(|error| error.to_string())?;
+            if !response.status().is_success() {
+                return Err(format!("GitHub respondió {}", response.status()));
+            }
+            let value: serde_json::Value = response
+                .json()
+                .map_err(|error| error.to_string())?;
+            Ok(value
+                .get("tag_name")
+                .and_then(|tag| tag.as_str())
+                .unwrap_or("desconocida")
+                .to_string())
+        })();
+        let _ = tx.send(BackgroundMessage::YtDlpLatestVersionFetched {
             version: result.unwrap_or_else(|e| format!("Error: {e}")),
         });
     });

@@ -72,7 +72,7 @@ cola, auto-write, auto-letras, orden y M3U. El problema está en la UI
 
 | # | Hallazgo | Dónde | Impacto |
 |---|---|---|---|
-| 1 | **Cargar un `.m3u` vacía la lista de archivos y la cola.** `metadata_load_m3u` envía `BackgroundMessage::MetadataScanned { result: Ok(vec![]) }` y el handler lo trata como escaneo de carpeta (`metadata_scan_done(vec![])` → `metadata_files = vec![]` + `queue.start(vec![])`). | `metadata_ui.rs:302-317` + `lib.rs:1285-1288` | Alto |
+| 1 | ~~**Cargar un `.m3u` vacía la lista de archivos y la cola.**~~ **Resuelto:** `metadata_load_m3u` ahora parsea el `.m3u` en el hilo de UI (archivo de texto pequeño) y guarda las entradas en `metadata_m3u_entries` sin enviar `MetadataScanned`, así que no toca `metadata_files` ni la cola. | `metadata_ui.rs:metadata_load_m3u` | — |
 | 2 | `metadata_apply_m3u_order` parsea el `.m3u` en el hilo de UI (bloqueante) y reconstruye `metadata_files` + cola desde cero, descartando el progreso previo de la cola. | `metadata_ui.rs:344-410` | Medio |
 | 3 | `metadata_apply_order_selection` usa `prefetch_delay_ms.max(2000)` como intervalo de estampado `mtime` (mezcla dos ajustes) y aplica el orden a **toda** la cola, no a una selección del usuario. | `metadata_ui.rs:412-419` | Medio |
 | 4 | `metadata_apply_page_size` no persiste `files_per_page` (a diferencia de Playlist, que sí guarda). | `metadata_ui.rs:240-252` | Bajo |
@@ -104,7 +104,7 @@ cero llamadas a proveedores y cero escrituras (`spawn_metadata_read_local` solo 
 
 | # | Hallazgo | Dónde | Impacto |
 |---|---|---|---|
-| 1 | **La portada embebida no se muestra**: el bloque de portada pinta un recuadro con el texto `"portada"`, nunca la imagen (`local.cover.data` / `data_url` existen pero no se usan). | `inspect_ui.rs:793-830` | Alto |
+| 1 | ~~**La portada embebida no se muestra**~~ **Resuelto:** el bloque de portada ahora usa `img()` con `Image::from_bytes` (decodifica el mime a `ImageFormat` y muestra la imagen real con `ObjectFit::Cover`), en vez del recuadro con texto `"portada"`. | `inspect_ui.rs:render_inspect_detail` | — |
 | 2 | **`inspect_apply_order_selection` usa `inspect_page_size` como intervalo `mtime`** (p. ej. 100 archivos por página → 100 ms entre pistas, en vez de 2000 ms) y aplica el orden a todos los archivos, no a una selección. | `inspect_ui.rs:284-294` | Medio |
 | 3 | El campo `.m3u` se llama "Cargar" pero `inspect_load_m3u` solo parsea y guarda entradas; el orden real se aplica con "Aplicar orden M3U", que además parsea el archivo otra vez en el hilo de UI (bloqueante). | `inspect_ui.rs:186-282` | Bajo |
 
@@ -132,11 +132,11 @@ en SQLite.
 
 | # | Hallazgo | Dónde | Impacto |
 |---|---|---|---|
-| 1 | **"Eliminar cookies" no borra nada**: solo vacía el campo de texto y loguea "Cookies eliminadas."; el archivo `cookies.txt` en disco sigue ahí y `save_settings` vuelve a guardar la ruta si el usuario guarda después. | `lib.rs:2142-2149` | Alto |
-| 2 | **"Importar cookies" tampoco importa**: solo comprueba que el archivo exista y cambia el estado a "Configurado"; no copia el archivo a la ubicación de Soniq ni lo registra en SQLite hasta que se pulse "Guardar ajustes". | `lib.rs:2161-2186` | Medio |
-| 3 | **La "consulta opcional de última versión (GitHub)" no existe**: `yt_dlp_latest_version` se declara y se inicializa a `None` pero nunca se rellena. El aviso de actualización compara la versión instalada contra la **ruta configurada** (`version != configured`), que casi siempre es distinta (p. ej. `yt-dlp` vs `C:/tools/yt-dlp.exe`), así que muestra "Hay una actualización disponible" de forma casi permanente. | `lib.rs:257`, `1472-1478`, `3728-3762` | Alto |
+| 1 | ~~**"Eliminar cookies" no borra nada**~~ **Resuelto:** `start_delete_cookies` ahora borra el archivo del disco (`std::fs::remove_file`), elimina la clave `KEY_COOKIES_TXT` de SQLite inmediatamente y actualiza el estado/en memoria. | `lib.rs:start_delete_cookies` | — |
+| 2 | ~~**"Importar cookies" tampoco importa**~~ **Resuelto:** `start_import_cookies` ahora copia el archivo a la carpeta de la base de datos (`cookies.txt` junto a `soniq.db`), registra la ruta destino en SQLite inmediatamente y actualiza el estado/en memoria. | `lib.rs:start_import_cookies` | — |
+| 3 | ~~**La "consulta opcional de última versión (GitHub)" no existe**~~ **Resuelto:** añadida `spawn_check_yt_dlp_latest_version` (consulta `https://api.github.com/yt-dlp/yt-dlp/releases/latest`); el aviso de actualización ahora compara la **versión instalada** contra la **última versión de GitHub** (antes comparaba contra la ruta configurada, casi siempre distinta). El botón "Comprobar versión" lanza ambas consultas. | `state.rs:spawn_check_yt_dlp_latest_version`, `lib.rs:handle_message`, `lib.rs:start_check_yt_dlp_version` | — |
 | 4 | **"Restablecer valores por defecto" no persiste**: rellena los inputs y structs en memoria pero no llama a `save_settings`, así que al reiniciar vuelven los valores guardados. Tampoco restablece las rutas (`yt_dlp`, `ffmpeg`, `cookies_txt`, `spotify_venv`) ni el umbral heredado. | `lib.rs:2096-2140` | Medio |
-| 5 | `start_check_yt_dlp_version` usa `self.settings.yt_dlp` (la última **guardada**) en vez del valor actual del input, así que consultar la versión tras escribir una ruta nueva comprueba la anterior. | `lib.rs:2151-2159` | Bajo |
+| 5 | ~~`start_check_yt_dlp_version` usa `self.settings.yt_dlp` (la última **guardada**) en vez del valor actual del input~~ **Resuelto:** ahora usa el valor actual del input `yt_dlp_input`. | `lib.rs:start_check_yt_dlp_version` | — |
 
 ### Entregables de la etapa que no están
 

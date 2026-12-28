@@ -5,8 +5,9 @@
 use std::path::{Path, PathBuf};
 
 use gpui::{
-    div, prelude::*, px, AnyElement, ClickEvent, Context, Div, FontWeight, InteractiveElement,
-    IntoElement, MouseButton, ParentElement, SharedString, Styled,
+    div, img, prelude::*, px, AnyElement, ClickEvent, Context, Div, FontWeight, Image,
+    ImageFormat, ImageSource, InteractiveElement, IntoElement, MouseButton, ObjectFit,
+    ParentElement, SharedString, Styled,
 };
 use soniq_metadata::{read_local_metadata, scan_folder, AudioFileEntry, LocalMetadata};
 
@@ -791,28 +792,20 @@ impl SoniqApp {
 
         // Portada embebida.
         let cover_block = if let Some(cover) = &local.cover {
+            let format = ImageFormat::from_mime_type(&cover.mime).unwrap_or(ImageFormat::Png);
+            let image = Image::from_bytes(format, cover.data.clone());
             div()
                 .flex()
                 .flex_col()
                 .items_center()
                 .gap(px(6.0))
                 .child(
-                    div()
+                    img(ImageSource::Image(std::sync::Arc::new(image)))
                         .size(px(88.0))
-                        .bg(theme::accent_soft())
                         .rounded(px(4.0))
-                        .overflow_hidden()
-                        .flex()
-                        .items_center()
-                        .justify_center()
+                        .object_fit(ObjectFit::Cover)
                         .border_1()
-                        .border_color(theme::border())
-                        .child(
-                            div()
-                                .text_size(px(8.0))
-                                .text_color(theme::text_disabled())
-                                .child("portada"),
-                        ),
+                        .border_color(theme::border()),
                 )
                 .child(
                     div()

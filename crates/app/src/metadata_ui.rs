@@ -291,29 +291,29 @@ impl SoniqApp {
         }
         let path_buf = PathBuf::from(&path);
         if !path_buf.is_file() {
-            self.metadata_scan_error =
-                Some(format!("El archivo '{}' no existe.", path));
+            self.metadata_scan_error = Some(format!("El archivo '{}' no existe.", path));
             cx.notify();
             return;
         }
-        self.metadata_scan_error = None;
-        let path_for_msg = path.clone();
-        let tx = self.tx.clone();
-        std::thread::spawn(move || {
-            let entries = soniq_m3u::parse_file(&path_buf)
-                .map_err(|error| error.to_string());
-            let _ = tx.send(BackgroundMessage::MetadataScanned {
-                path: path_for_msg,
-                result: entries.map(|entries| {
-                    // Convertimos M3uEntry en una lista sintética de nombres para
-                    // el orden M3U; los archivos reales ya están en metadata_files.
-                    let _ = entries;
-                    Vec::new()
-                }),
-            });
-        });
-        // Nota: el parseo real de .m3u se aplica al orden en
-        // metadata_apply_m3u_order una vez que los archivos están escaneados.
+        // Parseo rápido en el hilo de UI (archivo de texto pequeño): guarda las
+        // entradas como orden de referencia sin tocar `metadata_files` ni la cola.
+        match soniq_m3u::parse_file(&path_buf) {
+            Ok(entries) => {
+                self.metadata_m3u_entries = entries;
+                self.metadata_scan_error = None;
+                self.push_log(
+                    LogLevel::Info,
+                    format!(
+                        ".m3u cargado: {} entrada(s). Usa «Aplicar orden M3U» para reordenar.",
+                        self.metadata_m3u_entries.len()
+                    ),
+                );
+            }
+            Err(error) => {
+                self.metadata_scan_error =
+                    Some(format!("error al leer el .m3u: {error}"));
+            }
+        }
         cx.notify();
     }
 

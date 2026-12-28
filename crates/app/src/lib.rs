@@ -1641,9 +1641,28 @@ impl SoniqApp {
             BackgroundMessage::YtDlpVersionFetched { version } => {
                 self.yt_dlp_version = Some(version.clone());
                 self.yt_dlp_checking = false;
-                // Comparar con la versión configurada (simple: si es diferente, hay actualización).
-                let configured = self.settings.yt_dlp.trim().to_string();
-                self.yt_dlp_update_available = !configured.is_empty() && version != configured;
+                // Comparar la versión instalada contra la última de GitHub
+                // (cuando se conozca). Si no hay última versión, no hay aviso.
+                if let Some(latest) = self.yt_dlp_latest_version.as_deref() {
+                    if !latest.starts_with("Error") {
+                        self.yt_dlp_update_available = version != latest;
+                    }
+                }
+                cx.notify();
+            }
+            BackgroundMessage::YtDlpLatestVersionFetched { version } => {
+                if version.starts_with("Error") {
+                    self.yt_dlp_latest_version = None;
+                    self.yt_dlp_update_available = false;
+                } else {
+                    self.yt_dlp_latest_version = Some(version.clone());
+                    // Recalcular el aviso con la versión instalada conocida.
+                    if let Some(installed) = self.yt_dlp_version.as_deref() {
+                        if !installed.starts_with("Error") {
+                            self.yt_dlp_update_available = installed != version;
+                        }
+                    }
+                }
                 cx.notify();
             }
         }
@@ -2314,12 +2333,42 @@ impl SoniqApp {
     }
 
     fn start_delete_cookies(&mut self, cx: &mut Context<Self>) {
-        self.cookies_input
-            .update(cx, |input, cx| input.set_value(String::new(), cx));
-        self.cookies_status = "No configurado".to_string();
-        self.cookies_configured_at = None;
+        let path = self.cookies_input.read(cx).value().trim().to_string();
+        // Borrar el archivo del disco si existe.
+        if !path.is_empty() {
+            let file = Path::new(&path);
+            if file.is_file() {
+                if let Err(error) = std::fs::remove_file(file) {
+                    self.push_log(
+                        LogLevel::Error,
+                        format!("No se pudo eliminar '{}': {error}", file.display()),
+                    );
+                }
+            }
+        }
+        // Eliminar la configuración de SQLite inmediatamente (no esperar a
+        // «Guardar ajustes»).
+        let result = (|| -> Result<(), String> {
+            let mut db = Database::open(&self.db_path)
+                .map_err(|error| format!("no se pudo abrir la base de datos: {error}"))?;
+            soniq_storage::set_setting(&mut db, soniq_storage::KEY_COOKIES_TXT, "")
+                .map_err(|error| format!("no se pudo eliminar la configuración: {error}"))?;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => {
+                self.cookies_input
+                    .update(cx, |input, cx| input.set_value(String::new(), cx));
+                self.cookies_status = "No configurado".to_string();
+                self.cookies_configured_at = None;
+                self.settings.cookies_txt = String::new();
+                self.push_log(LogLevel::Info, "Cookies eliminadas.".to_string());
+            }
+            Err(error) => {
+                self.push_log(LogLevel::Error, error);
+            }
+        }
         cx.notify();
-        self.push_log(LogLevel::Info, "Cookies eliminadas.".to_string());
     }
 
     fn start_check_yt_dlp_version(&mut self, cx: &mut Context<Self>) {
@@ -2327,9 +2376,14 @@ impl SoniqApp {
         self.yt_dlp_version = None;
         self.yt_dlp_update_available = false;
         cx.notify();
-        let yt_dlp = self.settings.yt_dlp.clone();
+        // Usar el valor actual del input (no el guardado) para consultar la
+        // versión instalada (etapa Y8, hallazgo 5).
+        let yt_dlp = self.yt_dlp_input.read(cx).value().trim().to_string();
         let tx = self.tx.clone();
         state::spawn_check_yt_dlp_version(yt_dlp, tx);
+        // Consulta opcional de la última versión en GitHub.
+        let tx_latest = self.tx.clone();
+        state::spawn_check_yt_dlp_latest_version(tx_latest);
     }
 
     fn start_import_cookies(&mut self, cx: &mut Context<Self>) {
@@ -2342,19 +2396,45 @@ impl SoniqApp {
             cx.notify();
             return;
         }
-        if Path::new(&path).is_file() {
-            self.cookies_status = "Configurado".to_string();
-            self.cookies_configured_at = Some(now_clock());
-            self.push_log(
-                LogLevel::Success,
-                format!("Cookies importadas desde '{path}'."),
-            );
-        } else {
+        let source = Path::new(&path);
+        if !source.is_file() {
             self.cookies_status = "Archivo no encontrado".to_string();
             self.push_log(
                 LogLevel::Error,
                 format!("El archivo '{path}' no existe."),
             );
+            cx.notify();
+            return;
+        }
+        // Copiar el archivo a la carpeta de la base de datos (junto a soniq.db)
+        // y registrar la ruta destino en SQLite inmediatamente.
+        let db_dir = self.db_path.parent().unwrap_or(Path::new("."));
+        let dest = db_dir.join("cookies.txt");
+        let result = (|| -> Result<String, String> {
+            std::fs::copy(source, &dest)
+                .map_err(|error| format!("no se pudo copiar a '{}': {error}", dest.display()))?;
+            let dest_display = dest.to_string_lossy().into_owned();
+            let mut db = Database::open(&self.db_path)
+                .map_err(|error| format!("no se pudo abrir la base de datos: {error}"))?;
+            soniq_storage::set_setting(&mut db, soniq_storage::KEY_COOKIES_TXT, &dest_display)
+                .map_err(|error| format!("no se pudo registrar la ruta: {error}"))?;
+            Ok(dest_display)
+        })();
+        match result {
+            Ok(dest_display) => {
+                self.cookies_input
+                    .update(cx, |input, cx| input.set_value(dest_display.clone(), cx));
+                self.cookies_status = "Configurado".to_string();
+                self.cookies_configured_at = Some(now_clock());
+                self.settings.cookies_txt = dest_display.clone();
+                self.push_log(
+                    LogLevel::Success,
+                    format!("Cookies importadas a '{dest_display}'."),
+                );
+            }
+            Err(error) => {
+                self.push_log(LogLevel::Error, error);
+            }
         }
         cx.notify();
     }
@@ -3948,7 +4028,7 @@ impl SoniqApp {
                     }),
             )
             .child(hint(
-                "La versión instalada se consulta con `yt-dlp --version`. El aviso compara contra la versión configurada en las rutas.",
+                "La versión instalada se consulta con `yt-dlp --version`; el aviso compara contra la última release de GitHub.",
             ));
 
         // ===== Tarjeta: Mantenimiento =====
