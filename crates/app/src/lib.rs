@@ -5624,6 +5624,43 @@ impl SoniqApp {
                         format_minutes_seconds(candidate.duration_ms)
                     ));
                 }
+                // C7 (Y9): detalles completos del candidato (misma información
+                // relevante que la vista Metadata antes de aplicar).
+                let mut extra_details: Vec<String> = Vec::new();
+                if let Some(year) = candidate.year {
+                    extra_details.push(format!("año {year}"));
+                }
+                if let Some(album_artist) = candidate.album_artist.as_deref() {
+                    if !album_artist.trim().is_empty() {
+                        extra_details.push(format!("album artista {album_artist}"));
+                    }
+                }
+                if let Some(genre) = candidate.genre.as_deref() {
+                    if !genre.trim().is_empty() {
+                        extra_details.push(format!("género {genre}"));
+                    }
+                }
+                if let Some(track_number) = candidate.track_number {
+                    extra_details.push(format!("track {track_number}"));
+                }
+                if let Some(disc_number) = candidate.disc_number {
+                    extra_details.push(format!("disc {disc_number}"));
+                }
+                if let Some(isrc) = candidate.isrc.as_deref() {
+                    if !isrc.trim().is_empty() {
+                        extra_details.push(format!("ISRC {isrc}"));
+                    }
+                }
+                if let Some(composer) = candidate.composer.as_deref() {
+                    if !composer.trim().is_empty() {
+                        extra_details.push(format!("compositor {composer}"));
+                    }
+                }
+                if candidate.has_cover() {
+                    if let Some(cover_url) = candidate.cover_url.as_deref() {
+                        extra_details.push(format!("portada {}", cover_url.trim()));
+                    }
+                }
                 let mut meta_row = div()
                     .flex()
                     .flex_row()
@@ -5700,6 +5737,17 @@ impl SoniqApp {
                             .whitespace_normal()
                             .child(details),
                     )
+                    .when(!extra_details.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .text_size(px(10.0))
+                                .line_height(px(14.0))
+                                .font_family("Consolas")
+                                .text_color(theme::text_secondary())
+                                .whitespace_normal()
+                                .child(extra_details.join(" · ")),
+                        )
+                    })
                     .into_any_element();
                 rows.push(row);
             }
