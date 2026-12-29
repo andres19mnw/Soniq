@@ -216,6 +216,10 @@ pub struct SoniqApp {
     playlist_drag_last: Option<usize>,
     playlist_download_pending: Option<download_ui::PlaylistDownloadPending>,
     playlist_settings: PlaylistSettings,
+    playlist_opt_quality: String,
+    playlist_opt_container: String,
+    playlist_opt_embed_thumbnail: bool,
+    playlist_opt_embed_metadata: bool,
     playlist_scroll: ScrollHandle,
     // --- Vista Metadata (Etapa Y6) ---
     metadata_folder_input: Entity<TextInput>,
@@ -671,6 +675,10 @@ impl SoniqApp {
             playlist_drag_last: None,
             playlist_download_pending: None,
             playlist_settings: playlist_settings.clone(),
+            playlist_opt_quality: playlist_settings.quality.clone(),
+            playlist_opt_container: playlist_settings.container.clone(),
+            playlist_opt_embed_thumbnail: playlist_settings.embed_thumbnail,
+            playlist_opt_embed_metadata: playlist_settings.embed_metadata,
             playlist_scroll: ScrollHandle::new(),
             // --- Vista Metadata (Etapa Y6) ---
             metadata_folder_input,
@@ -2260,10 +2268,31 @@ impl SoniqApp {
         })();
         match result {
             Ok((downloads, playlists, metadata)) => {
+                let playlist_page_size = playlists.tracks_per_page;
+                let playlist_quality = playlists.quality.clone();
+                let playlist_container = playlists.container.clone();
+                let playlist_embed_thumbnail = playlists.embed_thumbnail;
+                let playlist_embed_metadata = playlists.embed_metadata;
+                let download_quality = downloads.quality.clone();
+                let download_container = downloads.container.clone();
+                let download_embed_thumbnail = downloads.embed_thumbnail;
+                let download_embed_metadata = downloads.embed_metadata;
                 self.settings = dto;
                 self.download_settings = downloads;
                 self.playlist_settings = playlists;
                 self.metadata_settings = metadata;
+                self.playlist_page_size = playlist_page_size;
+                self.playlist_opt_quality = playlist_quality;
+                self.playlist_opt_container = playlist_container;
+                self.playlist_opt_embed_thumbnail = playlist_embed_thumbnail;
+                self.playlist_opt_embed_metadata = playlist_embed_metadata;
+                self.download_opt_quality = download_quality;
+                self.download_opt_container = download_container;
+                self.download_opt_embed_thumbnail = download_embed_thumbnail;
+                self.download_opt_embed_metadata = download_embed_metadata;
+                self.playlist_page_size_input.update(cx, |input, cx| {
+                    input.set_value(playlist_page_size.to_string(), cx);
+                });
                 self.save_feedback = Some(SaveFeedback {
                     ok: true,
                     message: "Guardado en soniq.db".to_string(),

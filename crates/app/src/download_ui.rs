@@ -129,22 +129,38 @@ impl SoniqApp {
     }
 
     pub(crate) fn set_quality_option(&mut self, quality: &str, cx: &mut Context<Self>) {
-        self.download_opt_quality = quality.to_string();
+        if self.playlist_download_pending.is_some() {
+            self.playlist_opt_quality = quality.to_string();
+        } else {
+            self.download_opt_quality = quality.to_string();
+        }
         cx.notify();
     }
 
     pub(crate) fn set_container_option(&mut self, container: &str, cx: &mut Context<Self>) {
-        self.download_opt_container = container.to_string();
+        if self.playlist_download_pending.is_some() {
+            self.playlist_opt_container = container.to_string();
+        } else {
+            self.download_opt_container = container.to_string();
+        }
         cx.notify();
     }
 
     pub(crate) fn toggle_embed_thumbnail(&mut self, cx: &mut Context<Self>) {
-        self.download_opt_embed_thumbnail = !self.download_opt_embed_thumbnail;
+        if self.playlist_download_pending.is_some() {
+            self.playlist_opt_embed_thumbnail = !self.playlist_opt_embed_thumbnail;
+        } else {
+            self.download_opt_embed_thumbnail = !self.download_opt_embed_thumbnail;
+        }
         cx.notify();
     }
 
     pub(crate) fn toggle_embed_metadata(&mut self, cx: &mut Context<Self>) {
-        self.download_opt_embed_metadata = !self.download_opt_embed_metadata;
+        if self.playlist_download_pending.is_some() {
+            self.playlist_opt_embed_metadata = !self.playlist_opt_embed_metadata;
+        } else {
+            self.download_opt_embed_metadata = !self.download_opt_embed_metadata;
+        }
         cx.notify();
     }
 
@@ -200,10 +216,10 @@ impl SoniqApp {
             }
             let options = DownloadJobOptions {
                 output_dir: output_dir.clone(),
-                quality: self.download_opt_quality.clone(),
-                container: self.download_opt_container.clone(),
-                embed_thumbnail: self.download_opt_embed_thumbnail,
-                embed_metadata: self.download_opt_embed_metadata,
+                quality: self.playlist_opt_quality.clone(),
+                container: self.playlist_opt_container.clone(),
+                embed_thumbnail: self.playlist_opt_embed_thumbnail,
+                embed_metadata: self.playlist_opt_embed_metadata,
                 skip_existing: self.playlist_settings.skip_existing,
                 overwrite: false,
                 retries: self.playlist_settings.retries,
@@ -774,10 +790,27 @@ impl SoniqApp {
             .value()
             .trim()
             .is_empty();
-        let quality = self.download_opt_quality.clone();
-        let container = self.download_opt_container.clone();
-        let embed_thumbnail = self.download_opt_embed_thumbnail;
-        let embed_metadata = self.download_opt_embed_metadata;
+        let playlist_context = playlist_pending.is_some();
+        let quality = if playlist_context {
+            self.playlist_opt_quality.clone()
+        } else {
+            self.download_opt_quality.clone()
+        };
+        let container = if playlist_context {
+            self.playlist_opt_container.clone()
+        } else {
+            self.download_opt_container.clone()
+        };
+        let embed_thumbnail = if playlist_context {
+            self.playlist_opt_embed_thumbnail
+        } else {
+            self.download_opt_embed_thumbnail
+        };
+        let embed_metadata = if playlist_context {
+            self.playlist_opt_embed_metadata
+        } else {
+            self.download_opt_embed_metadata
+        };
         let recent_folders = self.download_recent_folders.clone();
 
         let mut quality_row = div()

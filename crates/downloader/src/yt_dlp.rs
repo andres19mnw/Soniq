@@ -859,13 +859,16 @@ pub fn parse_playlist_json(stdout: &str) -> Result<PlaylistInfo, DownloadError> 
         .map(str::to_string);
 
     let mut entries = Vec::new();
-    for (index, info) in raw.entries.iter().enumerate() {
+    for info in &raw.entries {
         let fallback_id = if raw.kind.as_deref() == Some("playlist") && raw.entries.len() == 1 {
             raw.id.as_deref().unwrap_or("")
         } else {
             ""
         };
-        if let Some(entry) = info.to_playlist_entry(index + 1, fallback_id) {
+        // Las entradas descartadas (por ejemplo sin `id`) no deben dejar huecos
+        // en las posiciones: la UI selecciona y pagina usando posiciones 1..=N.
+        let position = entries.len() + 1;
+        if let Some(entry) = info.to_playlist_entry(position, fallback_id) {
             entries.push(entry);
         }
     }
@@ -1163,9 +1166,11 @@ mod tests {
         let playlist = parse_playlist_json(stdout).unwrap();
         assert_eq!(playlist.total_tracks, 2);
         assert_eq!(playlist.entries[0].title, "v1");
+        assert_eq!(playlist.entries[0].position, 1);
         assert_eq!(playlist.entries[0].artist, None);
         assert_eq!(playlist.entries[0].duration_seconds, None);
         assert_eq!(playlist.entries[1].video_id, "v3");
+        assert_eq!(playlist.entries[1].position, 2);
         assert_eq!(playlist.entries[1].title, "Three");
 
         let search = r#"{"id":"s","title":"Search","entries":[{"id":"v4","title":null,"thumbnails":null}]}"#;

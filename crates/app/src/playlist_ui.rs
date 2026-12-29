@@ -109,9 +109,14 @@ impl SoniqApp {
         if !self.playlist_dragging || self.playlist_drag_last == Some(position) {
             return;
         }
+        let previous = self.playlist_drag_last.unwrap_or(position);
         self.playlist_drag_last = Some(position);
         let selecting = self.playlist_drag_selecting;
-        self.apply_playlist_selection(position, selecting);
+        let lo = previous.min(position);
+        let hi = previous.max(position);
+        for candidate in lo..=hi {
+            self.apply_playlist_selection(candidate, selecting);
+        }
         self.playlist_download_pending = None;
         cx.notify();
     }
@@ -165,10 +170,25 @@ impl SoniqApp {
             .trim()
             .parse::<usize>();
         let (Ok(start), Ok(end)) = (start, end) else {
+            self.push_log(
+                LogLevel::Warning,
+                format!(
+                    "Escribe un rango numérico válido entre 1 y {total} para seleccionar pistas."
+                ),
+            );
+            cx.notify();
             return;
         };
-        let lo = start.min(end).clamp(1, total);
-        let hi = start.max(end).clamp(1, total);
+        let raw_lo = start.min(end);
+        let raw_hi = start.max(end);
+        let lo = raw_lo.clamp(1, total);
+        let hi = raw_hi.clamp(1, total);
+        if raw_lo < 1 || raw_hi > total {
+            self.push_log(
+                LogLevel::Warning,
+                format!("Rango ajustado a las pistas disponibles (1–{total})."),
+            );
+        }
         for position in lo..=hi {
             self.playlist_selected.insert(position);
         }
