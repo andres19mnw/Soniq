@@ -105,6 +105,23 @@ struct SaveFeedback {
     at: Instant,
 }
 
+/// C8 (Y9): copia de los campos del modal de revisión para restaurarlos al
+/// pulsar "Ninguno – editar manualmente".
+#[derive(Debug, Clone, Default)]
+struct PendingModalSnapshot {
+    title: String,
+    artist: String,
+    album: String,
+    album_artist: String,
+    genre: String,
+    year: String,
+    track_number: String,
+    disc_number: String,
+    cover_url: String,
+    lyrics: String,
+    clear_cover: bool,
+}
+
 /// Estado completo de la ventana de Soniq.
 pub struct SoniqApp {
     db_path: PathBuf,
@@ -163,6 +180,10 @@ pub struct SoniqApp {
     /// C4 (Y9): evita que la lectura local tardía pise lo que el usuario
     /// escribió antes de que llegara `PendingModalLocalRead`.
     pending_modal_user_edited: bool,
+    /// C8 (Y9): copia de los campos del modal para restaurarlos al pulsar
+    /// "Ninguno – editar manualmente" (se toma al abrir y al seleccionar
+    /// candidato).
+    pending_modal_snapshot: Option<PendingModalSnapshot>,
     /// C2b (Y9): el usuario pidió quitar la portada embebida al guardar.
     pending_modal_clear_cover: bool,
     pending_modal_candidates: Option<Vec<MatchCandidate>>,
@@ -715,6 +736,7 @@ impl SoniqApp {
             pending_modal_cover_url,
             pending_modal_lyrics,
             pending_modal_user_edited: false,
+            pending_modal_snapshot: None,
             pending_modal_clear_cover: false,
             pending_modal_candidates: None,
             pending_modal_candidate_video_id: None,
@@ -1095,6 +1117,7 @@ impl SoniqApp {
         // `pending_modal_user_edited` se marca en `select_pending_candidate` y
         // en la lectura local no se vuelca nada si está a `true`.
         self.pending_modal_user_edited = false;
+        self.pending_modal_snapshot = None;
         self.pending_modal_title
             .update(cx, |input, cx| input.set_value(track.title.clone(), cx));
         self.pending_modal_artist
@@ -1118,6 +1141,8 @@ impl SoniqApp {
             .update(cx, |input, cx| input.set_value(String::new(), cx));
         self.pending_modal_clear_cover = false;
         self.pending_modal_user_edited = false;
+        // C8 (Y9): snapshot de los campos iniciales para "Ninguno".
+        self.capture_pending_modal_snapshot(cx);
         self.pending_modal_candidates = None;
         self.pending_modal_candidate_video_id = None;
         self.pending_modal_selected_candidate = None;
@@ -1161,6 +1186,9 @@ impl SoniqApp {
         else {
             return;
         };
+        // C8 (Y9): snapshot antes de volcar el candidato, para que "Ninguno"
+        // restaure los campos previos.
+        self.capture_pending_modal_snapshot(cx);
         self.pending_modal_title
             .update(cx, |input, cx| input.set_value(candidate.title.clone(), cx));
         self.pending_modal_artist.update(cx, |input, cx| {
@@ -1203,6 +1231,24 @@ impl SoniqApp {
         cx.notify();
     }
 
+    /// C8 (Y9): captura los campos actuales del modal como snapshot (se llama
+    /// al abrir y antes de volcar un candidato).
+    fn capture_pending_modal_snapshot(&mut self, cx: &mut Context<Self>) {
+        self.pending_modal_snapshot = Some(PendingModalSnapshot {
+            title: self.pending_modal_title.read(cx).value(),
+            artist: self.pending_modal_artist.read(cx).value(),
+            album: self.pending_modal_album.read(cx).value(),
+            album_artist: self.pending_modal_album_artist.read(cx).value(),
+            genre: self.pending_modal_genre.read(cx).value(),
+            year: self.pending_modal_year.read(cx).value(),
+            track_number: self.pending_modal_track_number.read(cx).value(),
+            disc_number: self.pending_modal_disc_number.read(cx).value(),
+            cover_url: self.pending_modal_cover_url.read(cx).value(),
+            lyrics: self.pending_modal_lyrics.read(cx).value(),
+            clear_cover: self.pending_modal_clear_cover,
+        });
+    }
+
     /// Selecciona un candidato, vuelca sus campos y lo aplica de inmediato.
     fn apply_pending_candidate(&mut self, index: usize, cx: &mut Context<Self>) {
         if self.busy.is_some() {
@@ -1214,9 +1260,37 @@ impl SoniqApp {
 
     /// "Ninguno – editar manualmente": limpia la selección de candidato y
     /// conserva los campos actuales para que el usuario los corrija a mano.
+    ///
+    /// C8 (Y9): si hay una copia de los campos previos (al abrir el modal o
+    /// al elegir un candidato), los restaura para no perder lo que el usuario
+    /// tenía antes de seleccionar.
     fn clear_pending_candidate(&mut self, cx: &mut Context<Self>) {
         self.pending_modal_selected_candidate = None;
         self.pending_modal_error = None;
+        if let Some(snapshot) = self.pending_modal_snapshot.clone() {
+            self.pending_modal_title
+                .update(cx, |input, cx| input.set_value(snapshot.title, cx));
+            self.pending_modal_artist
+                .update(cx, |input, cx| input.set_value(snapshot.artist, cx));
+            self.pending_modal_album
+                .update(cx, |input, cx| input.set_value(snapshot.album, cx));
+            self.pending_modal_album_artist
+                .update(cx, |input, cx| input.set_value(snapshot.album_artist, cx));
+            self.pending_modal_genre
+                .update(cx, |input, cx| input.set_value(snapshot.genre, cx));
+            self.pending_modal_year
+                .update(cx, |input, cx| input.set_value(snapshot.year, cx));
+            self.pending_modal_track_number
+                .update(cx, |input, cx| input.set_value(snapshot.track_number, cx));
+            self.pending_modal_disc_number
+                .update(cx, |input, cx| input.set_value(snapshot.disc_number, cx));
+            self.pending_modal_cover_url
+                .update(cx, |input, cx| input.set_value(snapshot.cover_url, cx));
+            self.pending_modal_lyrics
+                .update(cx, |input, cx| input.set_value(snapshot.lyrics, cx));
+            self.pending_modal_clear_cover = snapshot.clear_cover;
+            self.pending_modal_user_edited = false;
+        }
         cx.notify();
     }
 
