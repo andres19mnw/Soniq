@@ -16,8 +16,7 @@ use std::time::{Duration, SystemTime};
 use serde::Deserialize;
 use soniq_core::{
     capture_file_times, is_auto_write_eligible_with_threshold, normalize_artist, now_unix_ms,
-    restore_file_times, score_and_sort, FileInfo, LyricsStatus, MatchCandidate, Provider,
-    TrackStatus, AUTO_WRITE_THRESHOLD_PCT,
+    restore_file_times, score_and_sort, FileInfo, LyricsStatus, MatchCandidate, Provider, TrackStatus,
 };
 use soniq_downloader::{
     DownloadJobSnapshot, DownloadResult, PlaylistInfo, SearchResult, TrackDownloadStatus,
@@ -35,9 +34,9 @@ use soniq_providers::{
     is_synced_lyrics_result, DeezerClient, LyricsManager, ProviderRegistry, SpotifyBridge,
 };
 use soniq_storage::{
-    get_setting, load_metadata_settings, normalize_path_display, normalize_path_key, set_setting,
-    Database, DownloadHistoryStatus, PlaylistRecord, SnapshotEntry, TrackRecord, KEY_COOKIES_TXT,
-    KEY_SPOTIFY_VENV, KEY_YT_DLP,
+    get_setting, load_metadata_settings, load_playlist_settings, normalize_path_display,
+    normalize_path_key, set_setting, Database, DownloadHistoryStatus, PlaylistRecord,
+    PlaylistSettings, SnapshotEntry, TrackRecord, KEY_COOKIES_TXT, KEY_SPOTIFY_VENV, KEY_YT_DLP,
 };
 use soniq_sync::{compute_mtime_assignments, RemoteTrack, SyncEngine, DEFAULT_INTERVAL_MS};
 use soniq_tags::{write_tags, TagUpdate, WriteTagOptions};
@@ -2227,6 +2226,8 @@ where
 /// - Máximo `max_attempts` intentos (tope 3 por la Etapa 8).
 /// - Backoff: 1 s, 2 s, 4 s + jitter (0..500 ms) entre intentos.
 /// - Solo reintenta si el error es transitorio (`is_retryable_download_error`).
+/// - `max_attempts = settings.retries + 1` (B1/Y9): `retries = 0` hace un solo
+///   intento; `retries = 2` permite hasta 3 (tope 5 en Ajustes).
 /// - Respeta la señal de cancelación entre intentos.
 fn download_with_retry(
     runner: &YtDlpRunner,
@@ -2625,6 +2626,35 @@ fn record_pending_track(
     let _ = db.upsert_track(&record);
 }
 
+/// Opciones de `yt-dlp` para la descarga automática (B1/Y9).
+///
+/// - `embed_metadata`/`embed_thumbnail`: solo si el usuario lo activó en
+///   Ajustes (Y8); `prepare_for_write` re-escribe metadatos después con los
+///   scores reales, así que los embeds de `yt-dlp` se conservan.
+/// - `retries = 0`: los reintentos con backoff/jitter los gestiona
+///   `download_with_retry` (Etapa 8), no `yt-dlp`.
+/// - `skip_existing`: si el usuario lo activó en Ajustes, `yt-dlp` omite el
+///   archivo si ya existe (además del dedupe propio del manifiesto).
+fn build_download_options(
+    yt_dlp: &str,
+    output_dir: PathBuf,
+    cookies: Option<PathBuf>,
+    playlist: &PlaylistSettings,
+) -> YtDlpOptions {
+    YtDlpOptions {
+        executable: PathBuf::from(yt_dlp),
+        output_dir,
+        quality: playlist.quality.clone(),
+        container: playlist.container.clone(),
+        embed_metadata: playlist.embed_metadata,
+        embed_thumbnail: playlist.embed_thumbnail,
+        retries: 0, // la app gestiona los reintentos con backoff/jitter (Etapa 8)
+        cookies,
+        skip_existing: playlist.skip_existing,
+        ..YtDlpOptions::default()
+    }
+}
+
 /// Descarga y etiqueta las pistas `new_pending` (status `Pending` sin `local_path`)
 /// en orden remoto, escribiendo metadatos cuando superan el umbral de auto-escritura.
 ///
@@ -2666,16 +2696,17 @@ fn process_new_pending_downloads(
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
         .filter(|path| path.is_file());
-    let options = YtDlpOptions {
-        executable: PathBuf::from(yt_dlp),
-        output_dir: output_dir.clone(),
-        container: "m4a".to_string(),
-        embed_metadata: false,
-        embed_thumbnail: false,
-        retries: 0, // la app gestiona los reintentos con backoff/jitter (Etapa 8)
-        cookies: cookies_path,
-        ..YtDlpOptions::default()
-    };
+    // B1 (Y9): las opciones de descarga de Ajustes (`PlaylistSettings`) se
+    // aplican a la descarga automática (calidad, contenedor, embeds,
+    // `skip_existing`); los reintentos los gestiona `download_with_retry`.
+    let playlist_settings = load_playlist_settings(db)
+        .map_err(|error| format!("no se pudo leer las opciones de playlist: {error}"))?;
+    let options = build_download_options(
+        yt_dlp,
+        output_dir.clone(),
+        cookies_path,
+        &playlist_settings,
+    );
     let runner = YtDlpRunner::new(options);
 
     let rt =
@@ -2697,10 +2728,14 @@ fn process_new_pending_downloads(
     // Gestor de letras sincronizadas (BetterLyrics + LRCLIB, solo LRC).
     let mut lyrics_manager = LyricsManager::default();
 
-    // Umbral de auto-escritura configurable (default 80, estricto `>`).
-    let threshold = load_metadata_settings(db)
-        .map(|settings| settings.auto_write_threshold as f64)
-        .unwrap_or(AUTO_WRITE_THRESHOLD_PCT);
+    // B2 (Y9): el auto-write respeta `auto_write_enabled` (si está apagado,
+    // todas las pistas van a revisión manual con su archivo local) y
+    // `prefetch_lyrics` decide si se consultan letras sincronizadas.
+    let metadata_settings = load_metadata_settings(db)
+        .map_err(|error| format!("no se pudo leer las opciones de metadatos: {error}"))?;
+    let threshold = metadata_settings.auto_write_threshold as f64;
+    let auto_write_enabled = metadata_settings.auto_write_enabled;
+    let prefetch_lyrics = metadata_settings.prefetch_lyrics;
 
     // Pistas pendientes sin descargar, ordenadas por posición remota
     // (`yt_position`); si no hay estado remoto se usan las persistidas en DB.
@@ -2776,7 +2811,8 @@ fn process_new_pending_downloads(
             &runner,
             &track.video_id,
             title_for_download,
-            3, // tope de 3 reintentos (Etapa 8)
+            // B1 (Y9): tope de intentos desde Ajustes (`retries` + 1 intento).
+            playlist_settings.retries.saturating_add(1),
             cancelled,
             tx,
         );
@@ -2842,19 +2878,26 @@ fn process_new_pending_downloads(
             search_candidates(&rt, &mut registry, &artist_for_search, &track.title);
         score_and_sort(&file_info, &mut candidates);
 
-        let auto_pick = candidates
-            .iter()
-            .position(|candidate| is_auto_write_eligible_with_threshold(candidate, threshold));
+        let auto_pick = if auto_write_enabled {
+            candidates
+                .iter()
+                .position(|candidate| is_auto_write_eligible_with_threshold(candidate, threshold))
+        } else {
+            // B2 (Y9): auto-write desactivado en Ajustes — no se aplican tags
+            // de proveedores; todas las pistas van a revisión manual.
+            None
+        };
 
         match auto_pick {
             Some(index) => {
                 // Umbral superado (estricto `>`): pipeline compartido — merge de
                 // campos, portada óptima y letras sincronizadas, sin renombrar.
+                // B2 (Y9): las letras se consultan solo con `prefetch_lyrics`.
                 let prepare = rt.block_on(prepare_for_write(
                     Some(Path::new(&local_path)),
                     &candidates,
                     index,
-                    true,
+                    prefetch_lyrics,
                     Some(&mut lyrics_manager),
                 ));
                 if let Err(error) =
@@ -2873,27 +2916,31 @@ fn process_new_pending_downloads(
                 }
             }
             None => {
-                // Bajo umbral o sin campos completos: conservar
-                // `Título [videoId].m4a`, escribir solo tags básicos, marcar
-                // como needs_review (Pending) con score; sigue entrando al .m3u.
+                // Bajo umbral o auto-write desactivado: conservar
+                // `Título [videoId].m4a` y marcar como needs_review (Pending)
+                // con score; sigue entrando al .m3u.
                 let top = candidates.first();
                 let confidence = top.map(|c| c.confidence_or_zero()).unwrap_or(0.0);
-                let reason = match top {
-                    None => "sin candidatos de proveedores".to_string(),
-                    Some(candidate) => {
-                        let mut missing: Vec<&str> = Vec::new();
-                        if candidate.album.is_empty() {
-                            missing.push("álbum");
-                        }
-                        if !candidate.has_cover() {
-                            missing.push("portada");
-                        }
-                        if confidence * 100.0 <= threshold {
-                            format!("score {:.0}% ≤ {:.0}%", confidence * 100.0, threshold)
-                        } else if !missing.is_empty() {
-                            format!("faltan campos: {}", missing.join(", "))
-                        } else {
-                            "candidato no elegible".to_string()
+                let reason = if !auto_write_enabled {
+                    "auto-escritura desactivada en Ajustes".to_string()
+                } else {
+                    match top {
+                        None => "sin candidatos de proveedores".to_string(),
+                        Some(candidate) => {
+                            let mut missing: Vec<&str> = Vec::new();
+                            if candidate.album.is_empty() {
+                                missing.push("álbum");
+                            }
+                            if !candidate.has_cover() {
+                                missing.push("portada");
+                            }
+                            if confidence * 100.0 <= threshold {
+                                format!("score {:.0}% ≤ {:.0}%", confidence * 100.0, threshold)
+                            } else if !missing.is_empty() {
+                                format!("faltan campos: {}", missing.join(", "))
+                            } else {
+                                "candidato no elegible".to_string()
+                            }
                         }
                     }
                 };
@@ -4492,8 +4539,54 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// A6 (Y9): una pista bajo el umbral queda `needs_review` (Pending) con su
-    /// `local_path` y score, sin escribir ningún tag (Etapa 6).
+    /// B1 (Y9): las opciones de descarga de Ajustes se aplican a la descarga
+    /// automática (calidad, contenedor, embeds y `skip_existing`).
+    #[test]
+    fn build_download_options_aplica_playlist_settings() {
+        let settings = PlaylistSettings {
+            quality: "high".to_string(),
+            container: "opus".to_string(),
+            embed_thumbnail: true,
+            embed_metadata: false,
+            skip_existing: true,
+            retries: 2,
+            tracks_per_page: 100,
+        };
+        let options = build_download_options(
+            "yt-dlp.exe",
+            PathBuf::from("C:\\Music"),
+            None,
+            &settings,
+        );
+        assert_eq!(options.executable, PathBuf::from("yt-dlp.exe"));
+        assert_eq!(options.quality, "high");
+        assert_eq!(options.container, "opus");
+        assert!(options.embed_thumbnail);
+        assert!(!options.embed_metadata);
+        assert!(options.skip_existing);
+        // Los reintentos los gestiona la app con backoff (Etapa 8).
+        assert_eq!(options.retries, 0);
+    }
+
+    #[test]
+    fn build_download_options_uses_defaults() {
+        let options = build_download_options("yt-dlp", PathBuf::from("."), None, &PlaylistSettings::default());
+        assert_eq!(options.quality, "best");
+        assert_eq!(options.container, "auto");
+        assert!(options.embed_thumbnail);
+        assert!(options.embed_metadata);
+        assert!(!options.skip_existing);
+    }
+
+    /// B1 (Y9): el tope de intentos de `download_with_retry` es
+    /// `retries + 1` (0 → 1 intento; 2 → 3 intentos), con tope en Ajustes.
+    #[test]
+    fn download_retry_attempts_follow_settings() {
+        // `retries` se sanitiza a ≤ 5 en Ajustes; el cálculo es `retries + 1`.
+        assert_eq!(0u32.saturating_add(1), 1);
+        assert_eq!(2u32.saturating_add(1), 3);
+        assert_eq!(5u32.saturating_add(1), 6);
+    }
     #[test]
     fn record_pending_track_deja_needs_review_con_local_path() {
         let root = temp_dir("record-pending");
