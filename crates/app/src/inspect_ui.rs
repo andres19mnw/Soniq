@@ -6,18 +6,19 @@ use std::path::{Path, PathBuf};
 
 use gpui::{
     div, img, prelude::*, px, AnyElement, ClickEvent, Context, Div, FontWeight, Image,
-    ImageFormat, ImageSource, InteractiveElement, IntoElement, ObjectFit,
+    ImageFormat, ImageSource, InteractiveElement, IntoElement, MouseButton, ObjectFit,
     ParentElement, SharedString, Styled,
 };
 use soniq_metadata::{scan_folder, AudioFileEntry};
 
+use crate::downloads::{self, FolderItem};
 use crate::metadata_queue::{self, FileSortBy, SortDir};
 use crate::state::{self, BackgroundMessage, LogLevel};
 use crate::{
-    button, divider, format_minutes_seconds, hint, section_label, svg_icon, ButtonKind,
-    SoniqApp,
+    badge, button, divider, format_minutes_seconds, hint, icon_button, section_label, svg_icon,
+    ButtonKind, SoniqApp, Tone,
 };
-use crate::{download_ui::thumbnail, icons, theme};
+use crate::{download_ui, icons, theme};
 
 impl SoniqApp {
     // -----------------------------------------------------------------------
@@ -95,7 +96,34 @@ impl SoniqApp {
         }
         self.inspect_folder_input
             .update(cx, |input, cx| input.set_value(path.clone(), cx));
+        self.remember_inspect_folder(&path);
         self.close_inspect_folder_browser(cx);
+    }
+
+    fn remember_inspect_folder(&mut self, path: &str) {
+        let _ = downloads::add_recent(
+            &self.db_path,
+            downloads::HISTORY_FOLDER_INSPECT,
+            path,
+            downloads::HISTORY_LIMIT_FOLDER,
+        );
+        self.inspect_recent_folders =
+            downloads::list_recent(&self.db_path, downloads::HISTORY_FOLDER_INSPECT)
+                .unwrap_or_default();
+    }
+
+    pub(crate) fn apply_inspect_recent_folder(&mut self, path: String, cx: &mut Context<Self>) {
+        self.inspect_folder_input
+            .update(cx, |input, cx| input.set_value(path, cx));
+        self.start_inspect_scan(cx);
+    }
+
+    pub(crate) fn remove_inspect_recent_folder(&mut self, path: &str, cx: &mut Context<Self>) {
+        let _ = downloads::remove_recent(&self.db_path, downloads::HISTORY_FOLDER_INSPECT, path);
+        self.inspect_recent_folders =
+            downloads::list_recent(&self.db_path, downloads::HISTORY_FOLDER_INSPECT)
+                .unwrap_or_default();
+        cx.notify();
     }
 
     pub(crate) fn close_inspect_folder_browser(&mut self, cx: &mut Context<Self>) {
@@ -109,12 +137,6 @@ impl SoniqApp {
     // Acciones: lista, orden y paginación
     // -----------------------------------------------------------------------
 
-    pub(crate) fn inspect_set_query(&mut self, query: String, cx: &mut Context<Self>) {
-        self.inspect_query = query;
-        self.inspect_page = 0;
-        cx.notify();
-    }
-
     pub(crate) fn inspect_set_sort(&mut self, sort_by: FileSortBy, cx: &mut Context<Self>) {
         if self.inspect_sort_by == sort_by {
             self.inspect_sort_dir = self.inspect_sort_dir.flipped();
@@ -126,19 +148,95 @@ impl SoniqApp {
         cx.notify();
     }
 
-    pub(crate) fn inspect_select_file(&mut self, index: usize, cx: &mut Context<Self>) {
-        if self.inspect_selected_index == Some(index) {
-            return;
-        }
+    /// Selecciona un archivo limpiando el estado de lectura anterior y
+    /// lanzando la lectura en segundo plano.
+    fn inspect_select_file_keep_state(&mut self, index: usize, cx: &mut Context<Self>) {
         self.inspect_selected_index = Some(index);
         self.inspect_local = None;
+        self.inspect_local_error = None;
+        self.inspect_local_loading = true;
         let path = self.inspect_files[index].path.clone();
         state::spawn_inspect_read_local(path, self.tx.clone());
         cx.notify();
     }
 
-    pub(crate) fn inspect_set_page(&mut self, page: usize, cx: &mut Context<Self>) {
-        self.inspect_page = page;
+    /// Avanza al siguiente archivo de la lista (Skip: solo memoria, no toca
+    /// archivo ni `mtime`).
+    pub(crate) fn inspect_skip_file(&mut self, cx: &mut Context<Self>) {
+        let ordered = self.inspect_ordered_indices();
+        let Some(current) = self.inspect_selected_index else {
+            return;
+        };
+        let position = ordered.iter().position(|index| *index == current);
+        let next = match position {
+            Some(pos) => ordered.get(pos + 1).copied(),
+            None => ordered.first().copied(),
+        };
+        match next {
+            Some(index) => self.inspect_select_file_keep_state(index, cx),
+            None => {
+                self.push_log(
+                    LogLevel::Info,
+                    "No hay más archivos que inspeccionar.".to_string(),
+                );
+                cx.notify();
+            }
+        }
+    }
+
+    /// Vuelve al archivo anterior de la lista (solo memoria).
+    pub(crate) fn inspect_prev_file(&mut self, cx: &mut Context<Self>) {
+        let ordered = self.inspect_ordered_indices();
+        let Some(current) = self.inspect_selected_index else {
+            return;
+        };
+        let position = ordered.iter().position(|index| *index == current);
+        let prev = match position {
+            Some(pos) => pos.checked_sub(1).and_then(|p| ordered.get(p).copied()),
+            None => None,
+        };
+        match prev {
+            Some(index) => self.inspect_select_file_keep_state(index, cx),
+            None => {
+                self.push_log(
+                    LogLevel::Info,
+                    "No hay un archivo anterior.".to_string(),
+                );
+                cx.notify();
+            }
+        }
+    }
+
+    /// Reintenta la lectura local del archivo seleccionado tras un error.
+    pub(crate) fn inspect_retry_local_read(&mut self, cx: &mut Context<Self>) {
+        let Some(index) = self.inspect_selected_index else {
+            return;
+        };
+        self.inspect_local_error = None;
+        self.inspect_local_loading = true;
+        let path = self.inspect_files[index].path.clone();
+        state::spawn_inspect_read_local(path, self.tx.clone());
+        cx.notify();
+    }
+
+    /// Alterna la selección de un archivo (mantiene el orden de selección).
+    pub(crate) fn inspect_toggle_selection(&mut self, index: usize, cx: &mut Context<Self>) {
+        metadata_queue::toggle_selection(
+            &mut self.inspect_selected,
+            &mut self.inspect_ordered_selection,
+            index,
+        );
+        // Inspect siempre selecciona el archivo para inspeccionarlo también.
+        self.inspect_select_file_keep_state(index, cx);
+    }
+
+    /// Selecciona o deselecciona todos los archivos visibles de la página.
+    pub(crate) fn inspect_toggle_page_selection(&mut self, visible: &[usize], cx: &mut Context<Self>) {
+        metadata_queue::toggle_selection_set(
+            &mut self.inspect_selected,
+            &mut self.inspect_ordered_selection,
+            visible,
+        );
         cx.notify();
     }
 
@@ -281,14 +379,34 @@ impl SoniqApp {
         cx.notify();
     }
 
+    /// Aplica el orden de la selección a la lista en memoria (sin tocar disco
+    /// ni `mtime`): Inspect es solo lectura.
     pub(crate) fn inspect_apply_order_selection(&mut self, cx: &mut Context<Self>) {
-        let interval_ms = self.inspect_page_size.max(2000);
-        let paths: Vec<PathBuf> = self.inspect_files.iter().map(|f| f.path.clone()).collect();
-        state::spawn_metadata_apply_order(
-            self.db_path.clone(),
-            paths,
-            interval_ms.into(),
-            self.tx.clone(),
+        let mut ordered: Vec<AudioFileEntry> = self
+            .inspect_ordered_selection
+            .iter()
+            .filter_map(|index| self.inspect_files.get(*index).cloned())
+            .collect();
+        for file in self.inspect_files.iter() {
+            if !self.inspect_ordered_selection.contains(&self
+                .inspect_files
+                .iter()
+                .position(|f| std::ptr::eq(f, file))
+                .unwrap_or(usize::MAX))
+            {
+                ordered.push(file.clone());
+            }
+        }
+        self.inspect_files = ordered;
+        self.inspect_page = 0;
+        self.inspect_selected_index = None;
+        self.inspect_local = None;
+        self.push_log(
+            LogLevel::Info,
+            format!(
+                "Orden aplicado en memoria ({} archivo(s)).",
+                self.inspect_files.len()
+            ),
         );
         cx.notify();
     }
@@ -378,6 +496,18 @@ impl SoniqApp {
                             this.inspect_load_m3u(cx);
                         }),
                     ))
+                    .when(!self.inspect_m3u_entries.is_empty(), |el| {
+                        el.child(button(
+                            "inspect-clear-m3u",
+                            "Limpiar",
+                            None,
+                            ButtonKind::Ghost,
+                            busy,
+                            cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                                this.inspect_clear_m3u(cx);
+                            }),
+                        ))
+                    })
                     .child(button(
                         "inspect-apply-m3u",
                         "Aplicar orden M3U",
@@ -388,7 +518,88 @@ impl SoniqApp {
                             this.inspect_apply_m3u_order(cx);
                         }),
                     )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(button(
+                        "inspect-apply-order",
+                        if self.inspect_ordered_selection.is_empty() {
+                            "Aplicar orden (selección)".to_string()
+                        } else {
+                            format!(
+                                "Aplicar orden ({} seleccionados)",
+                                self.inspect_ordered_selection.len()
+                            )
+                        },
+                        Some(icons::APPROVE),
+                        ButtonKind::Secondary,
+                        busy || self.inspect_ordered_selection.is_empty(),
+                        cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                            this.inspect_apply_order_selection(cx);
+                        }),
+                    )),
             );
+
+        // Carpetas recientes de Inspect.
+        let recent_row = if self.inspect_recent_folders.is_empty() {
+            div()
+        } else {
+            let mut row = div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.0))
+                .child(section_label("RECIENTES"));
+            let recent = self.inspect_recent_folders.clone();
+            for path in recent {
+                let path_for_remove = path.clone();
+                let path_for_apply = path.clone();
+                row = row.child(
+                    div()
+                        .id(SharedString::from(format!("inspect-recent-{path}")))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.0))
+                        .px(px(8.0))
+                        .py(px(4.0))
+                        .rounded(px(theme::CONTROL_RADIUS))
+                        .border_1()
+                        .border_color(theme::border())
+                        .bg(theme::elevated())
+                        .text_size(px(10.5))
+                        .text_color(theme::text_secondary())
+                        .cursor_pointer()
+                        .hover(|style| style.border_color(theme::accent().opacity(0.45)))
+                        .on_click(cx.listener(move |this: &mut Self, _: &ClickEvent, _window, cx| {
+                            this.apply_inspect_recent_folder(path_for_apply.clone(), cx);
+                        }))
+                        .child(svg_icon(icons::FOLDER, 12.0, theme::text_disabled()))
+                        .child(path.clone())
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("inspect-recent-remove-{path}")))
+                                .cursor_pointer()
+                                .on_click(cx.listener(
+                                    move |this: &mut Self,
+                                          _: &ClickEvent,
+                                          _window,
+                                          cx| {
+                                        this.remove_inspect_recent_folder(&path_for_remove, cx);
+                                    },
+                                ))
+                                .child(svg_icon(icons::CLOSE, 10.0, theme::text_disabled())),
+                        ),
+                );
+            }
+            row
+        };
 
         let mut content = div()
             .id("inspect-content")
@@ -401,7 +612,8 @@ impl SoniqApp {
             .overflow_y_scroll()
             .px(px(24.0))
             .pb(px(24.0))
-            .child(header_card);
+            .child(header_card)
+            .child(recent_row);
 
         if let Some(error) = &self.inspect_scan_error {
             content = content.child(
@@ -501,21 +713,103 @@ impl SoniqApp {
         )
     }
 
-    fn render_inspect_list(&mut self, cx: &mut Context<Self>) -> Div {
-        let total = self.inspect_files.len();
-        let ordered = metadata_queue::filtered_sorted_indices(
+    /// Índices de `inspect_files` filtrados y ordenados (orden visible).
+    fn inspect_ordered_indices(&self) -> Vec<usize> {
+        metadata_queue::filtered_sorted_indices(
             &self.inspect_files,
             &self.inspect_query,
             self.inspect_sort_by,
             self.inspect_sort_dir,
             self.inspect_m3u_names().as_deref(),
-        );
+        )
+    }
+
+    fn render_inspect_list(&mut self, cx: &mut Context<Self>) -> Div {
+        let total = self.inspect_files.len();
+        let ordered = self.inspect_ordered_indices();
         let page_size = self.inspect_page_size as usize;
         let total_pages = if total == 0 { 1 } else { ordered.len().div_ceil(page_size) };
         let current_page = self.inspect_page.min(total_pages.saturating_sub(1));
         let start = current_page.saturating_mul(page_size);
         let end = (start + page_size).min(ordered.len());
         let visible: Vec<usize> = ordered[start..end].to_vec();
+
+        // Búsqueda local por nombre (filtra sin botón).
+        let query_value = self.inspect_query_input.read(cx).value().trim().to_string();
+        let mut search_row = div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .child(svg_icon(icons::SEARCH, 14.0, theme::text_disabled()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .child(self.inspect_query_input.clone()),
+            );
+        if !query_value.is_empty() {
+            search_row = search_row.child(button(
+                "inspect-clear-query",
+                "Limpiar",
+                Some(icons::CLOSE),
+                ButtonKind::Ghost,
+                false,
+                cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                    this.inspect_query_input
+                        .update(cx, |input, cx| input.set_value(String::new(), cx));
+                    this.inspect_query.clear();
+                    this.inspect_page = 0;
+                    cx.notify();
+                }),
+            ));
+        }
+
+        // Selección múltiple (checkbox) + acciones de selección.
+        let selected_count = self.inspect_selected.len();
+        let visible_for_select = visible.clone();
+        let selection_row = if total > 0 {
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.0))
+                .child(button(
+                    "inspect-select-all",
+                    if selected_count == visible.len() && !visible.is_empty() {
+                        "Quitar página"
+                    } else {
+                        "Seleccionar página"
+                    },
+                    None,
+                    ButtonKind::Ghost,
+                    visible.is_empty(),
+                    cx.listener(move |this: &mut Self, _: &ClickEvent, _window, cx| {
+                        this.inspect_toggle_page_selection(&visible_for_select, cx);
+                    }),
+                ))
+                .child(button(
+                    "inspect-clear-selection",
+                    if selected_count == 0 {
+                        "Sin selección"
+                    } else {
+                        "Limpiar selección"
+                    },
+                    None,
+                    ButtonKind::Ghost,
+                    selected_count == 0,
+                    cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                        this.inspect_selected.clear();
+                        this.inspect_ordered_selection.clear();
+                        cx.notify();
+                    }),
+                ))
+        } else {
+            div()
+        };
 
         let sort_button = |label: &'static str, sort_by: FileSortBy, active: bool| {
             button(
@@ -555,6 +849,12 @@ impl SoniqApp {
         for &index in &visible {
             let file = &self.inspect_files[index];
             let selected = self.inspect_selected_index == Some(index);
+            let checked = self.inspect_selected.contains(&index);
+            let position = self
+                .inspect_ordered_selection
+                .iter()
+                .position(|i| *i == index)
+                .map(|pos| pos + 1);
             rows.push(
                 div()
                     .id(SharedString::from(format!("inspect-file-{index}")))
@@ -579,7 +879,29 @@ impl SoniqApp {
                     .cursor_pointer()
                     .on_click(
                         cx.listener(move |this: &mut Self, _: &ClickEvent, _window, cx| {
-                            this.inspect_select_file(index, cx);
+                            this.inspect_toggle_selection(index, cx);
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this: &mut Self, _event, _window, cx| {
+                            this.inspect_drag_selecting = true;
+                            this.inspect_drag_last = Some(index);
+                            this.inspect_toggle_selection(index, cx);
+                        }),
+                    )
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this: &mut Self, _: &gpui::MouseUpEvent, _window, _cx| {
+                            this.inspect_drag_selecting = false;
+                            this.inspect_drag_last = None;
+                        }),
+                    )
+                    .on_mouse_move(
+                        cx.listener(move |this: &mut Self, _: &gpui::MouseMoveEvent, _window, cx| {
+                            if this.inspect_drag_selecting {
+                                this.inspect_toggle_selection(index, cx);
+                            }
                         }),
                     )
                     .child(
@@ -588,12 +910,12 @@ impl SoniqApp {
                             .flex_shrink_0()
                             .rounded(px(4.0))
                             .border_1()
-                            .border_color(if selected {
+                            .border_color(if checked {
                                 theme::accent()
                             } else {
                                 theme::color(0x3A3F46)
                             })
-                            .bg(if selected {
+                            .bg(if checked {
                                 theme::accent()
                             } else {
                                 theme::bg()
@@ -601,11 +923,13 @@ impl SoniqApp {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .when(selected, |el| {
+                            .when(checked, |el| {
                                 el.child(svg_icon(icons::CHECK, 11.0, theme::bg()))
                             }),
                     )
-                    .child(
+                    .when_some(position, |el, pos| {
+                        el.child(badge(format!("#{pos}"), Tone::Neutral))
+                    })                    .child(
                         div()
                             .w(px(30.0))
                             .flex_shrink_0()
@@ -614,7 +938,7 @@ impl SoniqApp {
                             .whitespace_nowrap()
                             .child(format!("{}", index + 1)),
                     )
-                    .child(thumbnail(None::<&str>, 32.0))
+                    .child(inspect_row_thumbnail(&self.inspect_files[index]))
                     .child(
                         div()
                             .flex()
@@ -645,7 +969,9 @@ impl SoniqApp {
         let mut list = div()
             .flex()
             .flex_col()
-            .gap(px(4.0))
+            .gap(px(8.0))
+            .child(search_row)
+            .child(selection_row)
             .child(sort_row)
             .child(div().flex().flex_col().gap(px(4.0)).children(rows));
 
@@ -738,7 +1064,7 @@ impl SoniqApp {
             .into()
     }
 
-    fn render_inspect_detail(&mut self, _cx: &mut Context<Self>) -> Div {
+    fn render_inspect_detail(&mut self, cx: &mut Context<Self>) -> Div {
         let mut card = div()
             .w_full()
             .flex()
@@ -754,9 +1080,74 @@ impl SoniqApp {
         let selected = self.inspect_selected_index;
         let file = selected.and_then(|i| self.inspect_files.get(i).cloned());
 
+        // Barra de navegación del detalle: Anterior / Skip / reintentar.
+        let nav_row = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.0))
+            .child(button(
+                "inspect-prev-file",
+                "Anterior",
+                None,
+                ButtonKind::Ghost,
+                selected.is_none(),
+                cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                    this.inspect_prev_file(cx);
+                }),
+            ))
+            .child(button(
+                "inspect-skip-file",
+                "Skip",
+                None,
+                ButtonKind::Secondary,
+                selected.is_none(),
+                cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                    this.inspect_skip_file(cx);
+                }),
+            ))
+            .child(div().flex_1())
+            .when_some(self.inspect_local_error.clone(), |el, error| {
+                el.child(button(
+                    "inspect-retry-read",
+                    format!("Reintentar ({error})"),
+                    Some(icons::SYNC),
+                    ButtonKind::Secondary,
+                    self.inspect_local_loading,
+                    cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                        this.inspect_retry_local_read(cx);
+                    }),
+                ))
+            });
+        card = card.child(nav_row);
+
         let local = match &self.inspect_local {
             Some(local) => local,
             None => {
+                if let Some(error) = &self.inspect_local_error {
+                    card = card.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .p(px(10.0))
+                            .rounded(px(theme::CONTROL_RADIUS))
+                            .bg(theme::error().opacity(0.10))
+                            .border_1()
+                            .border_color(theme::error().opacity(0.30))
+                            .child(svg_icon(icons::ALERT, 14.0, theme::error()))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(theme::error())
+                                    .whitespace_normal()
+                                    .child(format!("No se pudo leer el archivo: {error}")),
+                            ),
+                    );
+                    return card;
+                }
                 card = card.child(
                     div()
                         .flex()
@@ -774,7 +1165,9 @@ impl SoniqApp {
                                 .text_size(px(12.0))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme::text_secondary())
-                                .child(if let Some(f) = &file {
+                                .child(if self.inspect_local_loading {
+                                    "Leyendo etiquetas…".to_string()
+                                } else if let Some(f) = &file {
                                     format!(
                                         "Selecciona '{}' para inspeccionar sus tags.",
                                         f.name
@@ -994,6 +1387,13 @@ impl SoniqApp {
     }
 }
 
+/// Miniatura de la fila: Inspect no guarda portadas por archivo en caché,
+/// solo la del seleccionado (`inspect_local`); el resto usa placeholder.
+fn inspect_row_thumbnail(file: &AudioFileEntry) -> AnyElement {
+    let _ = file;
+    download_ui::thumbnail(None::<&str>, 32.0)
+}
+
 /// Fila de campo de solo lectura.
 fn field_row(label: &str, value: &str) -> Div {
     div()
@@ -1029,4 +1429,226 @@ fn path_display(path: &Path) -> String {
 /// Convierte una ruta en un `String`Owned para el mensaje.
 fn path_for_message(folder: String) -> String {
     folder
+}
+
+// -------------------------------------------------------------------------
+// Render: navegador de carpetas de Inspect
+// -------------------------------------------------------------------------
+
+impl SoniqApp {
+    pub(crate) fn render_inspect_folder_browser(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.inspect_folder_browser_open {
+            return None;
+        }
+        let path = self.inspect_folder_browser_path.clone();
+        let parent = self.inspect_folder_browser_parent.clone();
+        let folders: Vec<FolderItem> = self.inspect_folder_browser_folders.clone();
+        let error = self.inspect_folder_browser_error.clone();
+        let can_select = !path.trim().is_empty() && error.is_none();
+
+        let header = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .px(px(18.0))
+            .py(px(14.0))
+            .border_b_1()
+            .border_color(theme::border())
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .child(
+                        div()
+                            .text_size(px(14.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text())
+                            .child("Elegir carpeta de audio"),
+                    )
+                    .child(
+                        div()
+                            .font_family("Consolas")
+                            .text_size(px(10.0))
+                            .text_color(theme::text_disabled())
+                            .truncate()
+                            .child(if path.is_empty() {
+                                "Unidades".to_string()
+                            } else {
+                                path.clone()
+                            }),
+                    ),
+            )
+            .child(icon_button(
+                "inspect-folder-browser-close",
+                icons::CLOSE,
+                false,
+                false,
+                cx.listener(|this: &mut SoniqApp, _: &ClickEvent, _window, cx| {
+                    this.close_inspect_folder_browser(cx);
+                }),
+            ));
+
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .flex_1()
+            .min_h(px(0.0))
+            .p(px(16.0));
+        if parent.is_some() {
+            body = body.child(button(
+                "inspect-folder-browser-up",
+                "Subir un nivel",
+                Some(icons::FOLDER),
+                ButtonKind::Ghost,
+                false,
+                cx.listener(|this: &mut SoniqApp, _: &ClickEvent, _window, cx| {
+                    this.inspect_folder_browser_up(cx);
+                }),
+            ));
+        }
+        if let Some(error) = error {
+            body = body.child(
+                div()
+                    .p(px(10.0))
+                    .rounded(px(theme::CONTROL_RADIUS))
+                    .bg(theme::error().opacity(0.10))
+                    .border_1()
+                    .border_color(theme::error().opacity(0.30))
+                    .text_size(px(11.5))
+                    .text_color(theme::error())
+                    .whitespace_normal()
+                    .child(error),
+            );
+        }
+        let mut list = div()
+            .id("inspect-folder-browser-list")
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .max_h(px(300.0))
+            .overflow_y_scroll();
+        if folders.is_empty() {
+            list = list.child(hint("No hay subcarpetas en esta ubicación."));
+        } else {
+            for (index, folder) in folders.into_iter().enumerate() {
+                let folder_name = folder.name.clone();
+                let folder_path = folder.path.clone();
+                list = list.child(
+                    div()
+                        .id(SharedString::from(format!("inspect-folder-browser-item-{index}")))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(9.0))
+                        .w_full()
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .rounded(px(theme::CONTROL_RADIUS))
+                        .border_1()
+                        .border_color(theme::border())
+                        .bg(theme::elevated())
+                        .text_size(px(12.0))
+                        .text_color(theme::text())
+                        .cursor_pointer()
+                        .hover(|style| style.border_color(theme::accent().opacity(0.45)))
+                        .child(svg_icon(icons::FOLDER, 15.0, theme::text_secondary()))
+                        .child(folder_name)
+                        .on_click(cx.listener(
+                            move |this: &mut SoniqApp, _: &ClickEvent, _window, cx| {
+                                this.browse_inspect_folder_to(&folder_path, cx);
+                            },
+                        )),
+                );
+            }
+        }
+        body = body.child(list);
+
+        let footer = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .px(px(18.0))
+            .py(px(13.0))
+            .border_t_1()
+            .border_color(theme::border())
+            .child(button(
+                "inspect-folder-browser-cancel",
+                "Cancelar",
+                None,
+                ButtonKind::Ghost,
+                false,
+                cx.listener(|this: &mut SoniqApp, _: &ClickEvent, _window, cx| {
+                    this.close_inspect_folder_browser(cx);
+                }),
+            ))
+            .child(div().flex_1())
+            .child(button(
+                "inspect-folder-browser-select",
+                "Seleccionar esta carpeta",
+                Some(icons::APPROVE),
+                ButtonKind::Primary,
+                !can_select,
+                cx.listener(|this: &mut SoniqApp, _: &ClickEvent, _window, cx| {
+                    this.inspect_folder_browser_select(cx);
+                }),
+            ));
+
+        let card = div()
+            .id("inspect-folder-browser-card")
+            .w_full()
+            .max_w(px(560.0))
+            .max_h(px(560.0))
+            .flex()
+            .flex_col()
+            .rounded(px(theme::CONTAINER_RADIUS))
+            .bg(theme::surface())
+            .border_1()
+            .border_color(theme::border())
+            .shadow(vec![gpui::BoxShadow {
+                color: gpui::Hsla {
+                    h: 0.0,
+                    s: 0.0,
+                    l: 0.0,
+                    a: 0.55,
+                },
+                offset: gpui::point(px(0.0), px(12.0)),
+                blur_radius: px(32.0),
+                spread_radius: px(0.0),
+            }])
+            .overflow_hidden()
+            .on_mouse_down_out(cx.listener(
+                |this: &mut Self, _: &gpui::MouseDownEvent, _window, cx| {
+                    this.close_inspect_folder_browser(cx);
+                },
+            ))
+            .child(header)
+            .child(body)
+            .child(footer);
+
+        Some(
+            div()
+                .id("inspect-folder-browser-backdrop")
+                .absolute()
+                .top(px(0.0))
+                .left(px(0.0))
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p(px(24.0))
+                .bg(theme::bg().opacity(0.72))
+                .child(card)
+                .into_any_element(),
+        )
+    }
 }

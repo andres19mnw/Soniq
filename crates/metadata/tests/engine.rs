@@ -145,6 +145,24 @@ fn reads_local_metadata_with_embedded_cover_and_fallback_title() {
 }
 
 #[test]
+fn read_local_metadata_does_not_modify_file_or_mtime() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = temp_wav_named(&directory, "inspect.wav");
+    let before = std::fs::metadata(&path).unwrap();
+    let before_mtime = before.modified().unwrap();
+    let before_len = before.len();
+
+    // Lectura pura de Inspect: no debe tocar el archivo ni su mtime.
+    let local = read_local_metadata(&path).unwrap();
+    assert_eq!(local.tags.title, "inspect");
+
+    let after = std::fs::metadata(&path).unwrap();
+    assert_eq!(after.modified().unwrap(), before_mtime);
+    assert_eq!(after.len(), before_len);
+    assert_eq!(local.path, path);
+}
+
+#[test]
 fn read_local_metadata_falls_back_on_corrupt_audio() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("corrupto.wav");

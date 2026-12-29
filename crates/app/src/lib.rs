@@ -291,13 +291,22 @@ pub struct SoniqApp {
     inspect_folder_browser_parent: Option<String>,
     inspect_folder_browser_folders: Vec<FolderItem>,
     inspect_folder_browser_error: Option<String>,
+    inspect_recent_folders: Vec<String>,
     inspect_m3u_input: Entity<TextInput>,
     inspect_m3u_entries: Vec<M3uEntry>,
     inspect_query: String,
+    inspect_query_input: Entity<TextInput>,
+    inspect_query_sub: Option<gpui::Subscription>,
     inspect_sort_by: FileSortBy,
     inspect_sort_dir: SortDir,
     inspect_selected_index: Option<usize>,
+    inspect_selected: HashSet<usize>,
+    inspect_ordered_selection: Vec<usize>,
+    inspect_drag_selecting: bool,
+    inspect_drag_last: Option<usize>,
     inspect_local: Option<LocalMetadata>,
+    inspect_local_error: Option<String>,
+    inspect_local_loading: bool,
     download_settings: DownloadSettings,
     // --- Vista Ajustes (Etapa Y8) ---
     cookies_status: String,
@@ -577,6 +586,10 @@ impl SoniqApp {
             TextInput::new("25-1000", inspect_page_size_default.to_string(), cx)
         });
         let inspect_m3u_input = cx.new(|cx| TextInput::new("ruta al archivo .m3u", String::new(), cx));
+        let inspect_query_input = cx.new(|cx| TextInput::new("buscar por nombre", String::new(), cx));
+        let inspect_recent_folders =
+            downloads::list_recent(&db_path, downloads::HISTORY_FOLDER_INSPECT)
+                .unwrap_or_default();
         // Entradas de preferencias de Ajustes (Etapa Y8).
         let settings_download_quality_input = cx.new(|cx| {
             TextInput::new("calidad (best/high/medium/low)", download_settings.quality.clone(), cx)
@@ -821,13 +834,22 @@ impl SoniqApp {
             inspect_folder_browser_parent: None,
             inspect_folder_browser_folders: Vec::new(),
             inspect_folder_browser_error: None,
+            inspect_recent_folders,
             inspect_m3u_input,
             inspect_m3u_entries: Vec::new(),
             inspect_query: String::new(),
+            inspect_query_input,
+            inspect_query_sub: None,
             inspect_sort_by: FileSortBy::Name,
             inspect_sort_dir: SortDir::Asc,
             inspect_selected_index: None,
+            inspect_selected: HashSet::new(),
+            inspect_ordered_selection: Vec::new(),
+            inspect_drag_selecting: false,
+            inspect_drag_last: None,
             inspect_local: None,
+            inspect_local_error: None,
+            inspect_local_loading: false,
             yt_dlp_version: None,
             yt_dlp_latest_version: None,
             yt_dlp_checking: false,
@@ -853,6 +875,18 @@ impl SoniqApp {
             }
         });
         app.metadata_query_sub = Some(query_sub);
+
+        // Observa cambios del buscador local de Inspect (filtra sin botón).
+        let inspect_query_sub =
+            cx.observe(&app.inspect_query_input, |this: &mut Self, input, cx| {
+                let value = input.read(cx).value();
+                if this.inspect_query != value {
+                    this.inspect_query = value;
+                    this.inspect_page = 0;
+                    cx.notify();
+                }
+            });
+        app.inspect_query_sub = Some(inspect_query_sub);
 
         // Consultar versión de yt-dlp al iniciar (sin consola).
         let yt_dlp_for_version = app.settings.yt_dlp.clone();
@@ -1583,14 +1617,16 @@ impl SoniqApp {
                 self.metadata_handle_order_applied(result, cx);
             }
             BackgroundMessage::InspectRead { path: _, result } => {
+                self.inspect_local_loading = false;
                 match result {
                     Ok(local) => {
                         self.inspect_local = Some(local);
+                        self.inspect_local_error = None;
                         self.inspect_scan_error = None;
                     }
                     Err(error) => {
                         self.inspect_local = None;
-                        self.inspect_scan_error = Some(error);
+                        self.inspect_local_error = Some(error);
                     }
                 }
                 self.inspect_scan_loading = false;
@@ -5470,6 +5506,7 @@ impl Render for SoniqApp {
         let pending_modal = self.render_pending_modal(cx);
         let folder_browser = self.render_folder_browser(cx);
         let metadata_folder_browser = self.render_metadata_folder_browser(cx);
+        let inspect_folder_browser = self.render_inspect_folder_browser(cx);
 
         div()
             .relative()
@@ -5505,6 +5542,7 @@ impl Render for SoniqApp {
             .when_some(pending_modal, |el, modal| el.child(modal))
             .when_some(folder_browser, |el, modal| el.child(modal))
             .when_some(metadata_folder_browser, |el, modal| el.child(modal))
+            .when_some(inspect_folder_browser, |el, modal| el.child(modal))
     }
 }
 
