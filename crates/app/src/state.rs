@@ -2555,6 +2555,76 @@ fn adopt_local_entry(
     Ok(true)
 }
 
+/// Registra un archivo recién descargado en el manifiesto con estado `Failed`
+/// (A5/Y9): conserva `local_path`, tamaño y `mtime` para que "Reintentar
+/// fallidas" o el próximo sync lo retomen **sin re-descargarlo**.
+fn record_failed_track(
+    db: &Database,
+    track: &TrackRecord,
+    local_path: &Path,
+    error: &str,
+    updated_at: i64,
+) {
+    let times = capture_file_times(local_path).ok().map(|t| t.mtime_ns as i64);
+    let file_size = std::fs::metadata(local_path).ok().map(|m| m.len() as i64);
+    let record = TrackRecord {
+        video_id: track.video_id.clone(),
+        yt_url: Some(format!(
+            "https://www.youtube.com/watch?v={}",
+            track.video_id
+        )),
+        title: track.title.clone(),
+        artist: track.artist.clone(),
+        album: String::new(),
+        duration_ms: track.duration_ms,
+        local_path: Some(local_path.to_string_lossy().into_owned()),
+        file_size,
+        file_mtime_ns: times,
+        status: TrackStatus::Failed,
+        metadata_score: None,
+        lyrics_status: LyricsStatus::None,
+        last_seen_yt_at: Some(updated_at),
+        last_error: Some(error.to_string()),
+        updated_at,
+    };
+    let _ = db.upsert_track(&record);
+}
+
+/// Registra una pista bajo el umbral como `needs_review` (A6/Y9): estado
+/// `Pending` con `local_path`, tamaño/`mtime` del archivo y **sin escribir
+/// ningún tag** (Etapa 6 de `STAGES_RUST.md`); entra al `.m3u` vía delta.
+fn record_pending_track(
+    db: &Database,
+    track: &TrackRecord,
+    local_path: &Path,
+    confidence: f64,
+    updated_at: i64,
+) {
+    let times = capture_file_times(local_path).ok().map(|t| t.mtime_ns as i64);
+    let file_size = std::fs::metadata(local_path).ok().map(|m| m.len() as i64);
+    let record = TrackRecord {
+        video_id: track.video_id.clone(),
+        yt_url: Some(format!(
+            "https://www.youtube.com/watch?v={}",
+            track.video_id
+        )),
+        title: track.title.clone(),
+        artist: track.artist.clone(),
+        album: String::new(),
+        duration_ms: track.duration_ms,
+        local_path: Some(local_path.to_string_lossy().into_owned()),
+        file_size,
+        file_mtime_ns: times,
+        status: TrackStatus::Pending, // needs_review
+        metadata_score: Some(confidence),
+        lyrics_status: LyricsStatus::None,
+        last_seen_yt_at: Some(updated_at),
+        last_error: None,
+        updated_at,
+    };
+    let _ = db.upsert_track(&record);
+}
+
 /// Descarga y etiqueta las pistas `new_pending` (status `Pending` sin `local_path`)
 /// en orden remoto, escribiendo metadatos cuando superan el umbral de auto-escritura.
 ///
@@ -2790,6 +2860,11 @@ fn process_new_pending_downloads(
                 if let Err(error) =
                     write_track_with_pipeline(db, &track, &prepare.matched, prepare.lyrics, tx, updated_at)
                 {
+                    outcome.failed += 1;
+                    // A5 (Y9): el archivo ya está descargado; conservamos su
+                    // `local_path`/tamaño/`mtime` en el registro (estado
+                    // `Failed`) para que el reintento no lo re-descargue.
+                    record_failed_track(db, &track, Path::new(&local_path), &error, updated_at);
                     send_log(
                         tx,
                         LogLevel::Error,
@@ -2823,59 +2898,10 @@ fn process_new_pending_downloads(
                     }
                 };
 
-                // Aunque la pista quede para revisión manual, escribe tags
-                // básicos para que el archivo no quede sin metadatos.
-                if !track.title.trim().is_empty() || !track.artist.trim().is_empty() {
-                    let basic_update = TagUpdate {
-                        title: (!track.title.trim().is_empty()).then(|| track.title.clone()),
-                        artist: (!track.artist.trim().is_empty()).then(|| track.artist.clone()),
-                        ..TagUpdate::default()
-                    };
-                    if let Err(error) = write_tags(
-                        Path::new(&local_path),
-                        &basic_update,
-                        WriteTagOptions::default(),
-                    ) {
-                        send_log(
-                            tx,
-                            LogLevel::Warning,
-                            format!(
-                                "no se pudieron escribir tags básicos para {}: {error}",
-                                track.title
-                            ),
-                        );
-                    }
-                }
-
-                let times = capture_file_times(Path::new(&local_path))
-                    .ok()
-                    .map(|t| t.mtime_ns as i64);
-                let file_size = std::fs::metadata(&local_path)
-                    .ok()
-                    .map(|m| m.len() as i64)
-                    .unwrap_or(0);
-
-                let track_record = TrackRecord {
-                    video_id: track.video_id.clone(),
-                    yt_url: Some(format!(
-                        "https://www.youtube.com/watch?v={}",
-                        track.video_id
-                    )),
-                    title: track.title.clone(),
-                    artist: track.artist.clone(),
-                    album: String::new(),
-                    duration_ms: track.duration_ms,
-                    local_path: Some(local_path.clone()),
-                    file_size: Some(file_size),
-                    file_mtime_ns: times,
-                    status: TrackStatus::Pending, // needs_review
-                    metadata_score: Some(confidence),
-                    lyrics_status: LyricsStatus::None,
-                    last_seen_yt_at: Some(updated_at),
-                    last_error: None,
-                    updated_at,
-                };
-                let _ = db.upsert_track(&track_record);
+                // A6 (Y9): bajo el umbral NO se escribe ningún tag (Etapa 6 de
+                // `STAGES_RUST.md`): el archivo conserva `Título [videoId].m4a`
+                // y queda `needs_review` (Pending) con el score del candidato.
+                record_pending_track(db, &track, Path::new(&local_path), confidence, updated_at);
 
                 send_log(
                     tx,
@@ -4425,6 +4451,74 @@ mod tests {
         let result = write_track_with_pipeline(&mut db, &track, &pick, None, &tx, now_unix_ms());
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("no tiene ruta local"));
+    }
+
+    /// A5 (Y9): un fallo al escribir metadatos deja el archivo descargado con
+    /// su `local_path`/tamaño/`mtime` en el registro (estado `Failed`), para
+    /// que el reintento no lo re-descargue.
+    #[test]
+    fn record_failed_track_conserva_archivo_descargado() {
+        let root = temp_dir("record-failed");
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("Título [vid1].m4a");
+        std::fs::write(&file, b"audio").unwrap();
+
+        let db = Database::open_in_memory().unwrap();
+        let track = TrackRecord::pending("vid1", "Título");
+        db.upsert_track(&track).unwrap();
+
+        record_failed_track(
+            &db,
+            &track,
+            &file,
+            "no se pudieron escribir los metadatos: fallo simulado",
+            now_unix_ms(),
+        );
+
+        let stored = db.get_track("vid1").unwrap().unwrap();
+        assert_eq!(stored.status, TrackStatus::Failed);
+        assert_eq!(
+            stored.local_path.as_deref(),
+            Some(file.to_string_lossy().as_ref())
+        );
+        assert_eq!(stored.file_size, Some(5));
+        assert!(stored.file_mtime_ns.is_some());
+        assert!(stored
+            .last_error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("fallo simulado"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A6 (Y9): una pista bajo el umbral queda `needs_review` (Pending) con su
+    /// `local_path` y score, sin escribir ningún tag (Etapa 6).
+    #[test]
+    fn record_pending_track_deja_needs_review_con_local_path() {
+        let root = temp_dir("record-pending");
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("Título [vid1].m4a");
+        std::fs::write(&file, b"audio").unwrap();
+
+        let db = Database::open_in_memory().unwrap();
+        let track = TrackRecord::pending("vid1", "Título");
+        db.upsert_track(&track).unwrap();
+
+        record_pending_track(&db, &track, &file, 0.55, now_unix_ms());
+
+        let stored = db.get_track("vid1").unwrap().unwrap();
+        assert_eq!(stored.status, TrackStatus::Pending);
+        assert_eq!(
+            stored.local_path.as_deref(),
+            Some(file.to_string_lossy().as_ref())
+        );
+        assert_eq!(stored.metadata_score, Some(0.55));
+        assert_eq!(stored.file_size, Some(5));
+        assert!(stored.file_mtime_ns.is_some());
+        assert_eq!(stored.lyrics_status, LyricsStatus::None);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     // ------------------------------------------------------------------
