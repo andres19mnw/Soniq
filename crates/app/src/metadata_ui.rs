@@ -679,17 +679,27 @@ impl SoniqApp {
         self.metadata_lyrics_loading = false;
         if self.metadata_queue.is_active() && !self.metadata_queue.is_done() {
             let current = self.metadata_queue.current().cloned();
-            if let Some(entry) = current {
-                if entry.fields.is_none()
-                    && matches!(
-                        entry.status,
-                        QueueEntryStatus::Pending | QueueEntryStatus::Error
-                    )
-                {
-                    self.start_metadata_analyze_current(cx);
-                } else {
-                    self.metadata_sync_form_inputs(cx);
-                    self.metadata_run_current_effects(cx);
+            match current {
+                Some(entry) => {
+                    if entry.fields.is_none()
+                        && matches!(
+                            entry.status,
+                            QueueEntryStatus::Pending | QueueEntryStatus::Error
+                        )
+                    {
+                        self.start_metadata_analyze_current(cx);
+                    } else {
+                        self.metadata_sync_form_inputs(cx);
+                        self.metadata_run_current_effects(cx);
+                    }
+                }
+                // La cola sigue activa pero no hay entrada actual (índice fuera
+                // de rango con entradas Error/Deferred sin envolver): en vez de
+                // quedar atrapado en "No hay entradas en la cola", se vuelve a
+                // la lista de archivos.
+                None => {
+                    self.metadata_back_to_files(cx);
+                    return;
                 }
             }
         } else {
@@ -1233,6 +1243,13 @@ impl SoniqApp {
         };
         self.metadata_queue.finish_current(QueueEntryStatus::Skipped);
         self.metadata_after_queue_advance(cx);
+    }
+
+    /// «Cancelar»: descarta la edición actual (sin escribir nada, el mtime no
+    /// se toca) y vuelve a la lista de archivos. Las canciones ya escritas
+    /// conservan sus tags en disco; las faltantes dejan de procesarse.
+    pub(crate) fn metadata_cancel_current(&mut self, cx: &mut Context<Self>) {
+        self.metadata_back_to_files(cx);
     }
 
     pub(crate) fn metadata_defer_current(&mut self, cx: &mut Context<Self>) {
@@ -1810,7 +1827,10 @@ impl SoniqApp {
                 }
             }
             MetadataStep::Processing => {
-                top = top.child(self.render_metadata_processing(cx));
+                // La tarjeta de procesamiento es hijo directo del root (como la
+                // de archivos) para que su pie de botones quede fijo abajo y
+                // solo el contenido interno (candidatos/formulario) scrollee.
+                list_card = Some(self.render_metadata_processing(cx));
             }
             MetadataStep::Done => {
                 top = top.child(self.render_metadata_done(cx));
@@ -2701,7 +2721,9 @@ impl SoniqApp {
             .rounded(px(theme::CONTAINER_RADIUS))
             .bg(theme::surface())
             .border_1()
-            .border_color(theme::border());
+            .border_color(theme::border())
+            .flex_1()
+            .min_h(px(0.0));
 
         let Some(entry) = current else {
             return card.child(hint("No hay entradas en la cola."));
@@ -2749,6 +2771,16 @@ impl SoniqApp {
                             .child(entry.file.name.clone()),
                     ),
             )
+            .child(button(
+                "metadata-cancel-current",
+                "Cancelar",
+                Some(icons::CLOSE),
+                ButtonKind::Ghost,
+                false,
+                cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                    this.metadata_cancel_current(cx);
+                }),
+            ))
             .child(button(
                 "metadata-back-to-files-top",
                 "Volver a archivos",
@@ -2885,8 +2917,20 @@ impl SoniqApp {
 
         let analyzing = entry.status == QueueEntryStatus::Analyzing && entry.matches.is_empty();
         let no_matches = entry.matches.is_empty() && entry.selected_index.is_none();
+
+        // Contenido variable (analizando / sin candidatos / lista / formulario)
+        // en un scroller: el pie de botones queda fijo abajo de la tarjeta.
+        let mut body = div()
+            .id("metadata-processing-body")
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .flex_1()
+            .min_h(px(0.0))
+            .overflow_y_scroll();
         if analyzing {
-            card = card.child(
+            body = body.child(
                 div()
                     .w_full()
                     .flex()
@@ -2902,9 +2946,8 @@ impl SoniqApp {
                             .child("Buscando candidatos en Apple Music, Deezer y Spotify…"),
                     ),
             );
-            card = card.child(self.render_processing_footer_buttons(&entry, cx, false));
         } else if no_matches {
-            card = card.child(
+            body = body.child(
                 div()
                     .w_full()
                     .flex()
@@ -2923,17 +2966,14 @@ impl SoniqApp {
                         el.child(hint(error))
                     }),
             );
-            card = card.child(self.render_select_none_and_spotify(cx, true));
-            card = card.child(self.render_processing_footer_buttons(&entry, cx, false));
+            body = body.child(self.render_select_none_and_spotify(cx, true));
         } else if entry.selected_index.is_none() {
-            card = card.child(self.render_metadata_candidates(&entry, cx));
-            card = card.child(self.render_select_none_and_spotify(cx, false));
-            card = card.child(self.render_processing_footer_buttons(&entry, cx, false));
+            body = body.child(self.render_metadata_candidates(&entry, cx));
+            body = body.child(self.render_select_none_and_spotify(cx, false));
         } else {
-            card = card.child(self.render_metadata_form(&entry, cx));
-            card = card.child(self.render_processing_footer_buttons(&entry, cx, true));
+            body = body.child(self.render_metadata_form(&entry, cx));
             if let Some(error) = self.metadata_write_error.clone() {
-                card = card.child(
+                body = body.child(
                     div()
                         .flex()
                         .flex_row()
@@ -2955,6 +2995,11 @@ impl SoniqApp {
                 );
             }
         }
+        card = card.child(body);
+
+        // Pie fijo de la tarjeta (siempre visible, sin scrollear).
+        let footer = self.render_processing_footer_buttons(&entry, cx, entry.selected_index.is_some());
+        card = card.child(footer);
         card
     }
 
