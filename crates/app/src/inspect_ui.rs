@@ -6,16 +6,16 @@ use std::path::{Path, PathBuf};
 
 use gpui::{
     div, img, prelude::*, px, AnyElement, ClickEvent, Context, Div, FontWeight, Image,
-    ImageFormat, ImageSource, InteractiveElement, IntoElement, MouseButton, ObjectFit,
+    ImageFormat, ImageSource, InteractiveElement, IntoElement, ObjectFit,
     ParentElement, SharedString, Styled,
 };
-use soniq_metadata::{read_local_metadata, scan_folder, AudioFileEntry, LocalMetadata};
+use soniq_metadata::{scan_folder, AudioFileEntry};
 
 use crate::metadata_queue::{self, FileSortBy, SortDir};
 use crate::state::{self, BackgroundMessage, LogLevel};
 use crate::{
-    badge, button, divider, format_minutes_seconds, hint, icon_button, inspector_label,
-    section_label, svg_icon, ButtonKind, SoniqApp, Tone,
+    button, divider, format_minutes_seconds, hint, section_label, svg_icon, ButtonKind,
+    SoniqApp,
 };
 use crate::{download_ui::thumbnail, icons, theme};
 
@@ -48,7 +48,6 @@ impl SoniqApp {
         cx.notify();
 
         let tx = self.tx.clone();
-        let db_path = self.db_path.clone();
         std::thread::spawn(move || {
             let _ = tx.send(BackgroundMessage::InspectScanned {
                 path: path_for_message(folder.clone()),
@@ -134,7 +133,7 @@ impl SoniqApp {
         self.inspect_selected_index = Some(index);
         self.inspect_local = None;
         let path = self.inspect_files[index].path.clone();
-        state::spawn_metadata_read_local(path, self.tx.clone());
+        state::spawn_inspect_read_local(path, self.tx.clone());
         cx.notify();
     }
 
@@ -739,7 +738,7 @@ impl SoniqApp {
             .into()
     }
 
-    fn render_inspect_detail(&mut self, cx: &mut Context<Self>) -> Div {
+    fn render_inspect_detail(&mut self, _cx: &mut Context<Self>) -> Div {
         let mut card = div()
             .w_full()
             .flex()

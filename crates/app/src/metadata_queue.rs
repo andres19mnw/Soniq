@@ -96,6 +96,8 @@ pub struct MetadataFields {
     pub disc: String,
     pub lyrics: String,
     pub cover_url: String,
+    /// Pide eliminar la portada embebida al escribir.
+    pub clear_cover: bool,
 }
 
 impl MetadataFields {
@@ -118,6 +120,7 @@ impl MetadataFields {
                 .unwrap_or_default(),
             lyrics: lyrics.unwrap_or_default().to_string(),
             cover_url: candidate.cover_url.clone().unwrap_or_default(),
+            clear_cover: false,
         }
     }
 
@@ -156,6 +159,7 @@ impl MetadataFields {
                 .unwrap_or_default(),
             lyrics: tags.lyrics.clone(),
             cover_url: String::new(),
+            clear_cover: false,
         }
     }
 
@@ -207,9 +211,13 @@ impl MetadataFields {
             isrc: None,
             composer: None,
             lyrics,
-            cover_url: non_empty(&self.cover_url),
+            cover_url: if self.clear_cover {
+                None
+            } else {
+                non_empty(&self.cover_url)
+            },
             cover_bytes: None,
-            clear_cover: false,
+            clear_cover: self.clear_cover,
         })
     }
 }
@@ -386,6 +394,67 @@ impl MetadataQueueEntry {
         self.prepared_lyrics_provider = None;
         self.auto_lyrics_status = AutoLyricsStatus::Idle;
         self.status = QueueEntryStatus::Analyzing;
+    }
+
+    /// Fallback de edición de candidato si `prepare_for_write` falla: aplica el
+    /// candidato sin merge ni letras (paridad con YouTube Downloader).
+    pub fn apply_prepared_fallback(&mut self, index: usize, candidate: &MatchCandidate) {
+        self.selected_index = Some(index as i32);
+        self.manual_edit = false;
+        self.lyrics_cleared = false;
+        self.fields = Some(MetadataFields::from_match(candidate, None));
+        self.lyrics = None;
+        self.lyrics_provider = None;
+        self.file_lyrics = None;
+        self.error = None;
+        self.status = QueueEntryStatus::Ready;
+    }
+
+    /// Añade un candidato de Spotify al inicio y lo selecciona en el formulario.
+    pub fn apply_spotify_candidate(&mut self, candidate: MatchCandidate) {
+        self.fields = Some(MetadataFields::from_match(&candidate, None));
+        self.matches.insert(0, candidate);
+        self.selected_index = Some(0);
+        self.manual_edit = false;
+        self.lyrics_cleared = false;
+        self.lyrics = None;
+        self.lyrics_provider = None;
+        self.error = None;
+        self.status = QueueEntryStatus::Ready;
+    }
+
+    /// Fusiona detalles de Deezer en el candidato y en los campos del formulario
+    /// (solo valores presentes; no toca la portada).
+    pub fn apply_deezer_details(&mut self, candidate_index: usize, enriched: &MatchCandidate) {
+        if let Some(slot) = self.matches.get_mut(candidate_index) {
+            *slot = enriched.clone();
+        }
+        let Some(fields) = self.fields.as_mut() else {
+            return;
+        };
+        if !enriched.title.trim().is_empty() {
+            fields.title = enriched.title.clone();
+        }
+        if !enriched.artist.trim().is_empty() {
+            fields.artist = enriched.artist.clone();
+        }
+        if !enriched.album.trim().is_empty() {
+            fields.album = enriched.album.clone();
+        }
+        if let Some(album_artist) = enriched.album_artist.clone() {
+            if !album_artist.trim().is_empty() {
+                fields.album_artist = album_artist;
+            }
+        }
+        if let Some(year) = enriched.year {
+            fields.year = year.to_string();
+        }
+        if let Some(track) = enriched.track_number {
+            fields.track = track.to_string();
+        }
+        if let Some(disc) = enriched.disc_number {
+            fields.disc = disc.to_string();
+        }
     }
 }
 
@@ -856,6 +925,116 @@ pub fn apply_manual_order(base: &[usize], display_order: Option<&[usize]>) -> Ve
     result
 }
 
+/// Alterna la selección de un archivo (índice en `metadata_files`). Mantiene
+/// `ordered` en orden de selección (`#1, #2, ...`): al seleccionar añade al
+/// final; al deseleccionar elimina conservando el orden del resto.
+pub fn toggle_selection(
+    selected: &mut HashSet<usize>,
+    ordered: &mut Vec<usize>,
+    index: usize,
+) -> bool {
+    if selected.remove(&index) {
+        ordered.retain(|value| *value != index);
+        false
+    } else {
+        selected.insert(index);
+        if !ordered.contains(&index) {
+            ordered.push(index);
+        }
+        true
+    }
+}
+
+/// Selecciona o deselecciona un grupo de índices (página o lista filtrada).
+/// Si todos estaban seleccionados los quita; si falta alguno, añade los que
+/// falten al final del orden de selección.
+pub fn toggle_selection_set(
+    selected: &mut HashSet<usize>,
+    ordered: &mut Vec<usize>,
+    indices: &[usize],
+) {
+    if indices.is_empty() {
+        return;
+    }
+    let all_selected = indices.iter().all(|index| selected.contains(index));
+    if all_selected {
+        let to_remove: HashSet<usize> = indices.iter().copied().collect();
+        selected.retain(|index| !to_remove.contains(index));
+        ordered.retain(|index| !to_remove.contains(index));
+    } else {
+        for index in indices {
+            selected.insert(*index);
+            if !ordered.contains(index) {
+                ordered.push(*index);
+            }
+        }
+    }
+}
+
+/// Vacía la selección y el orden de selección.
+pub fn clear_selection(selected: &mut HashSet<usize>, ordered: &mut Vec<usize>) {
+    selected.clear();
+    ordered.clear();
+}
+
+/// Mapa índice original → posición 1-based dentro del orden de selección.
+pub fn selection_positions(ordered: &[usize]) -> HashMap<usize, usize> {
+    ordered
+        .iter()
+        .enumerate()
+        .map(|(position, index)| (*index, position + 1))
+        .collect()
+}
+
+/// Índices de archivo que inician la cola, con la misma precedencia que
+/// `handleStartQueue`: lista explícita > `orderedSelection` filtrado por
+/// seleccionados > conjunto de seleccionados > todos los archivos.
+pub fn queue_start_indices(
+    explicit: Option<&[usize]>,
+    selected: &HashSet<usize>,
+    ordered: &[usize],
+    total: usize,
+) -> Vec<usize> {
+    if let Some(list) = explicit {
+        if !list.is_empty() {
+            return list.to_vec();
+        }
+    }
+    let from_order: Vec<usize> = ordered
+        .iter()
+        .copied()
+        .filter(|index| selected.contains(index))
+        .collect();
+    if !from_order.is_empty() {
+        return from_order;
+    }
+    if !selected.is_empty() {
+        let mut from_set: Vec<usize> = selected.iter().copied().collect();
+        from_set.sort_unstable();
+        return from_set;
+    }
+    (0..total).collect()
+}
+
+/// Aplica un reordenamiento manual (drag & drop): mueve el elemento en la
+/// posición visible `from` a la posición `to` y devuelve el `display_order`
+/// completo resultante (índices originales de `metadata_files`).
+pub fn reorder_display_order(
+    base: &[usize],
+    display_order: Option<&[usize]>,
+    from: usize,
+    to: usize,
+) -> Vec<usize> {
+    let mut current = apply_manual_order(base, display_order);
+    if current.is_empty() || from >= current.len() {
+        return current;
+    }
+    let to = to.min(current.len().saturating_sub(1));
+    let item = current.remove(from);
+    current.insert(to, item);
+    current
+}
+
 /// Cuenta cuántas entradas del `.m3u` coinciden por nombre con los archivos.
 pub fn m3u_matched_count(files: &[AudioFileEntry], m3u_order: &[String]) -> usize {
     let names: HashSet<String> = files.iter().map(|file| file.name.to_lowercase()).collect();
@@ -1134,5 +1313,133 @@ mod tests {
 
         // `WriteOptions` default conserva mtime (verificación de contrato).
         assert!(WriteOptions::default().preserve_mtime);
+    }
+
+    #[test]
+    fn quitar_portada_se_refleja_en_final_metadata() {
+        let fields = MetadataFields {
+            title: "T".into(),
+            cover_url: "https://img/cover.jpg".into(),
+            clear_cover: true,
+            ..MetadataFields::default()
+        };
+        let meta = fields.to_final_metadata(false).unwrap();
+        assert!(meta.clear_cover);
+        assert_eq!(meta.cover_url, None);
+
+        let keep = MetadataFields {
+            title: "T".into(),
+            cover_url: "https://img/cover.jpg".into(),
+            ..MetadataFields::default()
+        };
+        let meta = keep.to_final_metadata(false).unwrap();
+        assert!(!meta.clear_cover);
+        assert_eq!(meta.cover_url.as_deref(), Some("https://img/cover.jpg"));
+    }
+
+    #[test]
+    fn seleccion_mantiene_orden_y_precedencia_de_cola() {
+        let mut selected = HashSet::new();
+        let mut ordered = Vec::new();
+        assert!(toggle_selection(&mut selected, &mut ordered, 5));
+        assert!(toggle_selection(&mut selected, &mut ordered, 2));
+        assert!(toggle_selection(&mut selected, &mut ordered, 7));
+        assert_eq!(ordered, vec![5, 2, 7]);
+        assert_eq!(selection_positions(&ordered).get(&2), Some(&2));
+
+        // Deseleccionar quita y conserva el orden relativo del resto.
+        assert!(!toggle_selection(&mut selected, &mut ordered, 2));
+        assert_eq!(ordered, vec![5, 7]);
+        assert_eq!(selected.len(), 2);
+
+        // Seleccionar grupo añade solo los que faltan.
+        toggle_selection_set(&mut selected, &mut ordered, &[7, 1, 5]);
+        assert_eq!(ordered, vec![5, 7, 1]);
+        // Si todos ya estaban, el grupo se deselecciona.
+        toggle_selection_set(&mut selected, &mut ordered, &[7, 1]);
+        assert_eq!(ordered, vec![5]);
+        assert_eq!(selected.len(), 1);
+
+        // Precedencia: explícito > orderedSelection ∩ selected > selected > todos.
+        let mut sel = HashSet::new();
+        let mut ord = Vec::new();
+        toggle_selection(&mut sel, &mut ord, 3);
+        toggle_selection(&mut sel, &mut ord, 1);
+        assert_eq!(queue_start_indices(None, &sel, &ord, 5), vec![3, 1]);
+        assert_eq!(queue_start_indices(Some(&[4, 0]), &sel, &ord, 5), vec![4, 0]);
+        // orderedSelection con elemento no seleccionado se filtra.
+        ord.push(9);
+        assert_eq!(queue_start_indices(None, &sel, &ord, 5), vec![3, 1]);
+        // Sin orden pero con conjunto: orden ascendente estable.
+        assert_eq!(queue_start_indices(None, &sel, &[], 5), vec![1, 3]);
+        // Sin nada: todos.
+        clear_selection(&mut sel, &mut ord);
+        assert_eq!(queue_start_indices(None, &sel, &ord, 3), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn reorden_manual_mueve_posicion_en_lista_visible() {
+        let base = vec![0, 1, 2, 3];
+        let moved = reorder_display_order(&base, None, 0, 2);
+        assert_eq!(moved, vec![1, 2, 0, 3]);
+        let moved_again = reorder_display_order(&base, Some(&moved), 3, 1);
+        assert_eq!(moved_again, vec![1, 3, 2, 0]);
+        // Lista filtrada: solo se reordena lo presente y se conserva la base.
+        let filtered = vec![1, 3];
+        let moved_filtered = reorder_display_order(&filtered, Some(&moved), 1, 0);
+        assert_eq!(moved_filtered, vec![3, 1]);
+    }
+
+    #[test]
+    fn spotify_deezer_y_fallback_de_edicion() {
+        let mut entry = MetadataQueueEntry::new(entry("a.mp3", 1, 1, 1));
+        let apple = candidate(Provider::Apple, "Apple T", "Alb", 0.9);
+        entry.apply_analysis(&analysis(vec![apple]));
+        let spotify = MatchCandidate {
+            source: Provider::Spotify,
+            title: "Spot T".into(),
+            artist: "Spot A".into(),
+            album: "Spot Alb".into(),
+            cover_url: Some("https://img/spot.jpg".into()),
+            confidence: Some(0.99),
+            ..MatchCandidate::default()
+        };
+        entry.apply_spotify_candidate(spotify);
+        assert_eq!(entry.matches.len(), 2);
+        assert_eq!(entry.matches[0].source, Provider::Spotify);
+        assert_eq!(entry.selected_index, Some(0));
+        let fields = entry.fields.clone().unwrap();
+        assert_eq!(fields.title, "Spot T");
+        assert!(!fields.lyrics.contains("no"));
+
+        let enriched = MatchCandidate {
+            source: Provider::Deezer,
+            title: "Deezer T".into(),
+            artist: "Deezer A".into(),
+            album: "Deezer Alb".into(),
+            album_artist: Some("AA".into()),
+            year: Some(2020),
+            track_number: Some(4),
+            disc_number: Some(1),
+            ..MatchCandidate::default()
+        };
+        entry.apply_deezer_details(0, &enriched);
+        let fields = entry.fields.clone().unwrap();
+        assert_eq!(fields.title, "Deezer T");
+        assert_eq!(fields.year, "2020");
+        assert_eq!(fields.track, "4");
+        assert_eq!(fields.disc, "1");
+        assert_eq!(fields.album_artist, "AA");
+        assert_eq!(entry.matches[0].source, Provider::Deezer);
+
+        // Fallback de edición de candidato: sin merge ni letras.
+        let fallback = candidate(Provider::Apple, "Solo T", "Solo Alb", 0.5);
+        entry.apply_prepared_fallback(1, &fallback);
+        assert_eq!(entry.selected_index, Some(1));
+        let fields = entry.fields.clone().unwrap();
+        assert_eq!(fields.title, "Solo T");
+        assert_eq!(fields.lyrics, "");
+        assert!(entry.lyrics.is_none());
+        assert_eq!(entry.status, QueueEntryStatus::Ready);
     }
 }

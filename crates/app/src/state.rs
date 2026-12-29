@@ -25,7 +25,7 @@ use soniq_downloader::{
 };
 use soniq_m3u::{path_key, M3uEntry, WriteEntry};
 use soniq_metadata::{
-    analyze_file, apply_order, apply_order_from_m3u, enrich_deezer_details, lookup_spotify_track,
+    analyze_file, apply_order, enrich_deezer_details, lookup_spotify_track,
     prepare_for_write, read_local_metadata, scan_folder, write_metadata, AnalyzeOverrides,
     ApplyOrderResult, AnalysisResult, AudioFileEntry, FinalMetadata, PrepareResult,
     WriteOptions as MetadataWriteOptions,
@@ -278,6 +278,18 @@ pub enum BackgroundMessage {
         path: PathBuf,
         kind: MetadataWriteKind,
         result: Result<String, String>,
+    },
+    /// Resultado de preparar un candidato para auto-write (sin letras; se usa
+    /// la letra ya preparada por auto-letras si existe).
+    MetadataAutoWritePrepared {
+        path: PathBuf,
+        candidate_index: usize,
+        result: Result<PrepareResult, String>,
+    },
+    /// Lectura local de tags para «Ninguno – editar manualmente».
+    MetadataLocalRead {
+        path: PathBuf,
+        result: Result<soniq_metadata::LocalMetadata, String>,
     },
     MetadataAutoWriteDeferred {
         path: PathBuf,
@@ -3122,7 +3134,7 @@ async fn run_metadata_prepare_edit_async(
     include_lyrics: bool,
     db: &Database,
 ) -> Result<MetadataEditData, String> {
-    let (mut registry, mut lyrics_manager) = metadata_providers(db)?;
+    let (_registry, mut lyrics_manager) = metadata_providers(db)?;
     let prepare = prepare_for_write(
         Some(&path),
         &matches,
@@ -3158,18 +3170,10 @@ fn run_metadata_apply_order(
     Ok(apply_order(&paths, interval_ms))
 }
 
-/// Aplica el orden de un `.m3u` sobre los archivos escaneados y estampa el `mtime`.
-fn run_metadata_apply_order_from_m3u(
-    m3u_path: &Path,
-    scanned_files: Vec<PathBuf>,
-    interval_ms: u64,
-) -> Result<ApplyOrderResult, String> {
-    let mut stamper = soniq_metadata::MtimeStamper::new();
-    apply_order_from_m3u(&mut stamper, m3u_path, &scanned_files, interval_ms)
-        .map_err(|error| format!("no se pudo aplicar el orden M3U: {error}"))
-}
-
 /// Enriquece el candidato seleccionado con detalles de Deezer bajo demanda.
+///
+/// Un `warning` no es un error fatal: se devuelve el candidato tal cual con el
+/// aviso, igual que YouTube Downloader (que ignora el resultado si hay warning).
 async fn run_metadata_deezer_async(
     matches: Vec<MatchCandidate>,
     candidate_index: usize,
@@ -3181,12 +3185,8 @@ async fn run_metadata_deezer_async(
         http,
         Duration::from_millis(500),
     ));
-    let (enriched, error) = enrich_deezer_details(&matches, candidate_index, &mut deezer).await;
-    if let Some(message) = error {
-        Err(message)
-    } else {
-        Ok((enriched, None))
-    }
+    let (enriched, warning) = enrich_deezer_details(&matches, candidate_index, &mut deezer).await;
+    Ok((enriched, warning))
 }
 
 /// Lookup de una pista de Spotify por ID o URL vía puente aislado (`uv`/`venv`).
@@ -3223,7 +3223,7 @@ fn open_metadata_db(db_path: &Path) -> Result<Database, String> {
 // -----------------------------------------------------------------------------
 
 pub fn spawn_metadata_scan(
-    db_path: PathBuf,
+    _db_path: PathBuf,
     folder: String,
     tx: Sender<BackgroundMessage>,
 ) {
@@ -3242,10 +3242,10 @@ pub fn spawn_metadata_analyze(
     path: PathBuf,
     overrides: Option<AnalyzeOverrides>,
     origin: MetadataAnalysisOrigin,
+    prefetch_lyrics: bool,
     tx: Sender<BackgroundMessage>,
 ) {
     let path_for_message = path.clone();
-    let prefetch_lyrics = true;
     thread::spawn(move || {
         let result = (|| -> Result<(AnalysisResult, Option<Result<(String, String), String>>), String> {
             let rt = Runtime::new()
@@ -3256,26 +3256,43 @@ pub fn spawn_metadata_analyze(
                 overrides,
                 &db,
             ))?;
+            // Prefetch de letras opcional: solo si el mejor candidato supera
+            // estrictamente 0.80 (paridad con YouTube Downloader).
             let prefetched = if prefetch_lyrics {
-                let file_info = &analysis.file_info;
-                let title = file_info.title.clone();
-                let artist = file_info.artist.clone();
-                let duration = if file_info.duration_ms > 0 {
-                    Some(file_info.duration_ms as f64 / 1000.0)
-                } else {
-                    None
-                };
-                let isrc: Option<String> = None;
-                let lyr_result = rt.block_on(run_metadata_lyrics_async(
-                    title,
-                    artist,
-                    duration,
-                    isrc.as_deref().map(|v| v.to_string()),
-                ));
-                match lyr_result {
-                    Ok(Some((lyrics, provider))) => Some(Ok((lyrics, provider))),
-                    Ok(None) => None,
-                    Err(error) => Some(Err(error)),
+                let best = analysis
+                    .matches
+                    .iter()
+                    .enumerate()
+                    .fold(None::<(usize, f64)>, |best, (index, candidate)| {
+                        let conf = candidate.confidence_or_zero();
+                        match best {
+                            Some((_, best_conf)) if conf <= best_conf => best,
+                            _ => Some((index, conf)),
+                        }
+                    })
+                    .map(|(index, conf)| (index, conf));
+                match best {
+                    Some((best_index, conf)) if conf > 0.80 => {
+                        let candidate = &analysis.matches[best_index];
+                        let duration = if candidate.duration_ms > 0 {
+                            Some(candidate.duration_ms as f64 / 1000.0)
+                        } else {
+                            None
+                        };
+                        let isrc = candidate.isrc.clone();
+                        let lyr_result = rt.block_on(run_metadata_lyrics_async(
+                            candidate.title.clone(),
+                            candidate.artist.clone(),
+                            duration,
+                            isrc,
+                        ));
+                        match lyr_result {
+                            Ok(Some((lyrics, provider))) => Some(Ok((lyrics, provider))),
+                            Ok(None) => None,
+                            Err(error) => Some(Err(error)),
+                        }
+                    }
+                    _ => None,
                 }
             } else {
                 None
@@ -3392,6 +3409,40 @@ pub fn spawn_metadata_write(
     });
 }
 
+/// Escritura directa de un candidato desde su tarjeta (sin formulario):
+/// prepara el candidato (`include_lyrics = true`, como YTDL) y escribe el
+/// resultado. El fallo se reporta como `MetadataWriteKind::Direct`.
+pub fn spawn_metadata_direct_write(
+    db_path: PathBuf,
+    path: PathBuf,
+    matches: Vec<MatchCandidate>,
+    candidate_index: usize,
+    tx: Sender<BackgroundMessage>,
+) {
+    let path_for_message = path.clone();
+    thread::spawn(move || {
+        let result = (|| -> Result<String, String> {
+            let rt = Runtime::new()
+                .map_err(|error| format!("no se pudo iniciar el runtime async: {error}"))?;
+            let db = open_metadata_db(&db_path)?;
+            let prepare = rt.block_on(run_metadata_prepare_edit_async(
+                path.clone(),
+                matches,
+                candidate_index,
+                true,
+                &db,
+            ))?;
+            let metadata = FinalMetadata::from_prepare(&prepare.prepare);
+            rt.block_on(run_metadata_write_async(path, metadata))
+        })();
+        let _ = tx.send(BackgroundMessage::MetadataWriteDone {
+            path: path_for_message,
+            kind: MetadataWriteKind::Direct,
+            result,
+        });
+    });
+}
+
 pub fn spawn_metadata_apply_order(
     _db_path: PathBuf,
     paths: Vec<PathBuf>,
@@ -3406,20 +3457,47 @@ pub fn spawn_metadata_apply_order(
     });
 }
 
-pub fn spawn_metadata_apply_order_from_m3u(
+/// Prepara un candidato para auto-write (`include_lyrics = false`, igual que
+/// YouTube Downloader: no espera una segunda búsqueda de letras).
+pub fn spawn_metadata_auto_write_prepare(
     db_path: PathBuf,
-    m3u_path: String,
-    scanned_files: Vec<PathBuf>,
-    interval_ms: u64,
+    path: PathBuf,
+    matches: Vec<MatchCandidate>,
+    candidate_index: usize,
     tx: Sender<BackgroundMessage>,
 ) {
+    let path_for_message = path.clone();
     thread::spawn(move || {
-        let result = (|| -> Result<ApplyOrderResult, String> {
-            let _db = open_metadata_db(&db_path)?;
-            run_metadata_apply_order_from_m3u(Path::new(&m3u_path), scanned_files, interval_ms)
+        let result = (|| -> Result<PrepareResult, String> {
+            let rt = Runtime::new()
+                .map_err(|error| format!("no se pudo iniciar el runtime async: {error}"))?;
+            let db = open_metadata_db(&db_path)?;
+            let (_registry, mut lyrics_manager) = metadata_providers(&db)?;
+            let prepared = rt.block_on(prepare_for_write(
+                Some(&path),
+                &matches,
+                candidate_index,
+                false,
+                Some(&mut lyrics_manager),
+            ));
+            Ok(prepared)
         })();
-        let _ = tx.send(BackgroundMessage::MetadataOrderApplied {
+        let _ = tx.send(BackgroundMessage::MetadataAutoWritePrepared {
+            path: path_for_message,
+            candidate_index,
             result: result.map_err(|error| error.to_string()),
+        });
+    });
+}
+
+/// Lee tags locales de un archivo (para «Ninguno – editar manualmente»).
+pub fn spawn_metadata_read_local(path: PathBuf, tx: Sender<BackgroundMessage>) {
+    let path_for_message = path.clone();
+    thread::spawn(move || {
+        let result = read_local_metadata(&path).map_err(|error| error.to_string());
+        let _ = tx.send(BackgroundMessage::MetadataLocalRead {
+            path: path_for_message,
+            result,
         });
     });
 }
@@ -3543,7 +3621,7 @@ pub fn spawn_check_yt_dlp_latest_version(tx: Sender<BackgroundMessage>) {
 }
 
 /// Lee tags locales y portada embebida de un archivo (solo lectura, cero red).
-pub fn spawn_metadata_read_local(
+pub fn spawn_inspect_read_local(
     path: PathBuf,
     tx: Sender<BackgroundMessage>,
 ) {

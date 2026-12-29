@@ -4,37 +4,37 @@
 //! tareas de fondo y se pinta el estado.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use gpui::{
-    div, prelude::*, px, AnyElement, App, ClickEvent, Context, Div, FontWeight, InteractiveElement,
-    IntoElement, MouseButton, ParentElement, SharedString, Styled, Window,
+    div, prelude::*, px, AnyElement, ClickEvent, Context, Div, FontWeight, InteractiveElement,
+    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement,
+    SharedString, Styled,
 };
-use soniq_core::{FileInfo, MatchCandidate, Provider};
-use soniq_metadata::{FinalMetadata, scan_folder};
+use soniq_core::MatchCandidate;
 use soniq_m3u::M3uEntry;
+use soniq_metadata::{AnalyzeOverrides, AudioFileEntry};
 use soniq_storage::{Database, MetadataSettings};
 
+use crate::downloads::{
+    self, FolderItem, HISTORY_FOLDER_METADATA, HISTORY_LIMIT_FOLDER,
+};
 use crate::metadata_queue::{
-    self, AutoLyricsStatus, AutoWriteDecision, FileSortBy, MetadataQueue, MetadataQueueEntry,
-    MetadataFields, QueueEntryStatus, SortDir,
+    self, AutoLyricsAction, AutoLyricsStatus, AutoWriteDecision, FileSortBy, MetadataFields,
+    MetadataQueueEntry, QueueEntryStatus, SortDir,
 };
 use crate::state::{
     self, BackgroundMessage, LogLevel, MetadataAnalysisOrigin, MetadataLyricsKind,
     MetadataWriteKind,
 };
 use crate::{
-    badge, button, format_minutes_seconds, hint, icon_button, inspector_label, section_label,
-    svg_icon, ButtonKind, SoniqApp, Tone,
+    badge, button, divider, hint, icon_button, inspector_label, section_label, svg_icon,
+    ButtonKind, SoniqApp, Tone,
 };
 use crate::{download_ui::thumbnail, icons, theme};
-use crate::divider;
 
-/// Fila de la lista de archivos: índice dentro de la entrada de la cola y si
-/// está seleccionada como la entrada activa del formulario.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FileRow {
-    queue_index: usize,
-}
+/// Intervalo fijo (ms) para estampar el orden `mtime` desde Metadata (paridad YTDL).
+const METADATA_ORDER_INTERVAL_MS: u64 = 2000;
 
 impl SoniqApp {
     // -----------------------------------------------------------------------
@@ -60,12 +60,17 @@ impl SoniqApp {
             cx.notify();
             return;
         }
+        self.remember_metadata_folder(&folder);
         self.metadata_scan_error = None;
         self.metadata_scan_loading = true;
         self.metadata_scan_path = folder.clone();
         self.metadata_files.clear();
         self.metadata_queue.reset();
+        self.metadata_selected.clear();
+        self.metadata_ordered_selection.clear();
+        self.metadata_display_order = None;
         self.metadata_page = 0;
+        self.metadata_prefetch_generation = self.metadata_prefetch_generation.wrapping_add(1);
         cx.notify();
 
         let tx = self.tx.clone();
@@ -74,17 +79,48 @@ impl SoniqApp {
             let _db = Database::open(&db_path); // valida que se abra
             let _ = tx.send(BackgroundMessage::MetadataScanned {
                 path: path_for_message(folder.clone()),
-                result: scan_folder(Path::new(&folder))
-                    .map_err(|error| error.to_string()),
+                result: scan_files(Path::new(&folder)),
             });
         });
     }
 
-    pub(crate) fn metadata_scan_done(&mut self, files: Vec<soniq_metadata::AudioFileEntry>, cx: &mut Context<Self>) {
+    pub(crate) fn metadata_scan_done(&mut self, files: Vec<AudioFileEntry>, cx: &mut Context<Self>) {
         self.metadata_scan_loading = false;
-        self.metadata_files = files.clone();
+        self.metadata_files = files;
         self.metadata_page = 0;
-        self.metadata_queue.start(files);
+        self.metadata_selected.clear();
+        self.metadata_ordered_selection.clear();
+        self.metadata_display_order = None;
+        self.metadata_queue.reset();
+        self.metadata_prefetch_generation = self.metadata_prefetch_generation.wrapping_add(1);
+        self.metadata_auto_writing = false;
+        self.metadata_auto_write_error = None;
+        self.metadata_write_error = None;
+        self.metadata_clear_form(cx);
+        cx.notify();
+    }
+
+    fn remember_metadata_folder(&mut self, path: &str) {
+        let _ = downloads::add_recent(
+            &self.db_path,
+            HISTORY_FOLDER_METADATA,
+            path,
+            HISTORY_LIMIT_FOLDER,
+        );
+        self.metadata_recent_folders =
+            downloads::list_recent(&self.db_path, HISTORY_FOLDER_METADATA).unwrap_or_default();
+    }
+
+    pub(crate) fn apply_metadata_recent_folder(&mut self, path: String, cx: &mut Context<Self>) {
+        self.metadata_folder_input
+            .update(cx, |input, cx| input.set_value(path, cx));
+        self.start_metadata_scan(cx);
+    }
+
+    pub(crate) fn remove_metadata_recent_folder(&mut self, path: &str, cx: &mut Context<Self>) {
+        let _ = downloads::remove_recent(&self.db_path, HISTORY_FOLDER_METADATA, path);
+        self.metadata_recent_folders =
+            downloads::list_recent(&self.db_path, HISTORY_FOLDER_METADATA).unwrap_or_default();
         cx.notify();
     }
 
@@ -99,7 +135,7 @@ impl SoniqApp {
     }
 
     pub(crate) fn browse_metadata_folder_to(&mut self, path: &str, cx: &mut Context<Self>) {
-        match crate::downloads::browse_folders(path) {
+        match downloads::browse_folders(path) {
             Ok(result) => {
                 self.metadata_folder_browser_path = result.path;
                 self.metadata_folder_browser_parent = result.parent;
@@ -127,6 +163,7 @@ impl SoniqApp {
         }
         self.metadata_folder_input
             .update(cx, |input, cx| input.set_value(path.clone(), cx));
+        self.remember_metadata_folder(&path);
         self.close_metadata_folder_browser(cx);
     }
 
@@ -138,13 +175,26 @@ impl SoniqApp {
     }
 
     // -----------------------------------------------------------------------
-    // Acciones: lista, orden y paginación
+    // Acciones: lista, selección, orden y paginación
     // -----------------------------------------------------------------------
 
-    pub(crate) fn metadata_set_query(&mut self, query: String, cx: &mut Context<Self>) {
-        self.metadata_query = query;
-        self.metadata_page = 0;
-        cx.notify();
+    /// Índices de `metadata_files` filtrados, ordenados y con el reorden manual
+    /// aplicado (orden visible final).
+    fn metadata_ordered_indices(&self) -> Vec<usize> {
+        let base = metadata_queue::filtered_sorted_indices(
+            &self.metadata_files,
+            &self.metadata_query,
+            self.metadata_sort_by,
+            self.metadata_sort_dir,
+            self.metadata_m3u_names().as_deref(),
+        );
+        metadata_queue::apply_manual_order(&base, self.metadata_display_order.as_deref())
+    }
+
+    fn metadata_visible_position(&self, file_index: usize) -> Option<usize> {
+        self.metadata_ordered_indices()
+            .iter()
+            .position(|index| *index == file_index)
     }
 
     pub(crate) fn metadata_set_sort(&mut self, sort_by: FileSortBy, cx: &mut Context<Self>) {
@@ -155,99 +205,134 @@ impl SoniqApp {
             self.metadata_sort_dir = SortDir::Asc;
         }
         self.metadata_page = 0;
+        self.metadata_display_order = None;
         cx.notify();
     }
 
-    pub(crate) fn metadata_select_file(&mut self, queue_index: usize, cx: &mut Context<Self>) {
-        // Pone la entrada seleccionada como actual de la cola y la analiza si
-        // aún está pendiente.
-        if let Some(entry) = self.metadata_queue.entry_by_path(
-            &self.metadata_queue.entries[queue_index].file.path,
-        ) {
-            let _ = entry;
-        }
-        self.metadata_queue.current_index = queue_index;
-        self.metadata_page = self.page_for_queue_index(queue_index);
-        if let Some(entry) = self.metadata_queue.current_mut() {
-            if entry.status == QueueEntryStatus::Pending {
-                self.start_metadata_analyze_current(cx);
+    pub(crate) fn metadata_toggle_sort_dir(&mut self, cx: &mut Context<Self>) {
+        self.metadata_sort_dir = self.metadata_sort_dir.flipped();
+        self.metadata_page = 0;
+        self.metadata_display_order = None;
+        cx.notify();
+    }
+
+    pub(crate) fn metadata_toggle_file_selection(&mut self, index: usize, cx: &mut Context<Self>) {
+        metadata_queue::toggle_selection(
+            &mut self.metadata_selected,
+            &mut self.metadata_ordered_selection,
+            index,
+        );
+        cx.notify();
+    }
+
+    pub(crate) fn metadata_select_page(&mut self, indices: &[usize], cx: &mut Context<Self>) {
+        metadata_queue::toggle_selection_set(
+            &mut self.metadata_selected,
+            &mut self.metadata_ordered_selection,
+            indices,
+        );
+        cx.notify();
+    }
+
+    pub(crate) fn metadata_deselect_all(&mut self, cx: &mut Context<Self>) {
+        metadata_queue::clear_selection(
+            &mut self.metadata_selected,
+            &mut self.metadata_ordered_selection,
+        );
+        cx.notify();
+    }
+
+    pub(crate) fn metadata_begin_drag_select(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.metadata_reorder_enabled {
+            if let Some(position) = self.metadata_visible_position(index) {
+                self.metadata_reorder_from = Some(position);
             }
         }
+        let now_selected = metadata_queue::toggle_selection(
+            &mut self.metadata_selected,
+            &mut self.metadata_ordered_selection,
+            index,
+        );
+        self.metadata_drag_active = true;
+        self.metadata_drag_selecting = now_selected;
+        self.metadata_drag_last = Some(index);
         cx.notify();
     }
 
-    fn page_for_queue_index(&self, queue_index: usize) -> usize {
-        let page_size = self.metadata_page_size as usize;
-        if page_size == 0 {
-            return 0;
-        }
-        // Contamos cuántas entradas filtradas/ordenadas preceden a queue_index.
-        let ordered = metadata_queue::filtered_sorted_indices(
-            &self.metadata_files,
-            &self.metadata_query,
-            self.metadata_sort_by,
-            self.metadata_sort_dir,
-            self.metadata_m3u_names().as_deref(),
-        );
-        let position = ordered.iter().position(|&i| i == queue_index).unwrap_or(0);
-        position / page_size
-    }
-
-    pub(crate) fn metadata_toggle_all(&mut self, cx: &mut Context<Self>) {
-        let ordered = metadata_queue::filtered_sorted_indices(
-            &self.metadata_files,
-            &self.metadata_query,
-            self.metadata_sort_by,
-            self.metadata_sort_dir,
-            self.metadata_m3u_names().as_deref(),
-        );
-        let pending_count = ordered
-            .iter()
-            .filter(|&&i| self.metadata_queue.entries[i].status == QueueEntryStatus::Pending)
-            .count();
-        let all_pending = pending_count > 0
-            && ordered
-                .iter()
-                .all(|&i| self.metadata_queue.entries[i].status.is_terminal()
-                    || self.metadata_queue.entries[i].status == QueueEntryStatus::Pending);
-        for &i in &ordered {
-            if all_pending
-                && self.metadata_queue.entries[i].status == QueueEntryStatus::Pending
-            {
-                // Analizar cada una en orden; la UI las procesará de a una.
+    pub(crate) fn metadata_drag_over(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(from) = self.metadata_reorder_from {
+            if let Some(to) = self.metadata_visible_position(index) {
+                if to != from {
+                    let base = metadata_queue::filtered_sorted_indices(
+                        &self.metadata_files,
+                        &self.metadata_query,
+                        self.metadata_sort_by,
+                        self.metadata_sort_dir,
+                        self.metadata_m3u_names().as_deref(),
+                    );
+                    let new_order = metadata_queue::reorder_display_order(
+                        &base,
+                        self.metadata_display_order.as_deref(),
+                        from,
+                        to,
+                    );
+                    self.metadata_display_order = Some(new_order);
+                    self.metadata_reorder_from = Some(to);
+                    self.metadata_reorder_over = Some(to);
+                    cx.notify();
+                }
             }
+            return;
         }
-        // Seleccionar la primera pendiente como actual.
-        if let Some(&first) = ordered.iter().find(|&&i| {
-            self.metadata_queue.entries[i].status == QueueEntryStatus::Pending
-        }) {
-            self.metadata_select_file(first, cx);
+        if !self.metadata_drag_active {
+            return;
         }
+        let Some(last) = self.metadata_drag_last else {
+            return;
+        };
+        if last == index {
+            return;
+        }
+        let already = self.metadata_selected.contains(&index);
+        let wants_select = self.metadata_drag_selecting;
+        if (wants_select && !already) || (!wants_select && already) {
+            metadata_queue::toggle_selection(
+                &mut self.metadata_selected,
+                &mut self.metadata_ordered_selection,
+                index,
+            );
+        }
+        self.metadata_drag_last = Some(index);
         cx.notify();
     }
 
-    pub(crate) fn metadata_clear_selection(&mut self, cx: &mut Context<Self>) {
-        self.metadata_queue.current_index = 0;
-        self.metadata_queue.advance_to_actionable();
+    pub(crate) fn metadata_end_drag(&mut self, cx: &mut Context<Self>) {
+        if self.metadata_drag_active
+            || self.metadata_reorder_from.is_some()
+            || self.metadata_reorder_over.is_some()
+        {
+            self.metadata_drag_active = false;
+            self.metadata_drag_last = None;
+            self.metadata_reorder_from = None;
+            self.metadata_reorder_over = None;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn metadata_toggle_reorder(&mut self, cx: &mut Context<Self>) {
+        self.metadata_reorder_enabled = !self.metadata_reorder_enabled;
+        self.metadata_reorder_from = None;
+        self.metadata_reorder_over = None;
+        cx.notify();
+    }
+
+    pub(crate) fn metadata_toggle_expanded(&mut self, cx: &mut Context<Self>) {
+        self.metadata_expanded = !self.metadata_expanded;
         cx.notify();
     }
 
     pub(crate) fn metadata_set_page(&mut self, page: usize, cx: &mut Context<Self>) {
         self.metadata_page = page;
-        cx.notify();
-    }
-
-    pub(crate) fn metadata_apply_page_size(&mut self, cx: &mut Context<Self>) {
-        let raw = self.metadata_page_size_input.read(cx).value();
-        let size = raw
-            .trim()
-            .parse::<u32>()
-            .map(|value| value.clamp(25, 1000))
-            .unwrap_or(self.metadata_page_size.clamp(25, 1000));
-        self.metadata_page_size = size;
-        self.metadata_page = 0;
-        self.metadata_page_size_input
-            .update(cx, |input, cx| input.set_value(size.to_string(), cx));
         cx.notify();
     }
 
@@ -259,14 +344,8 @@ impl SoniqApp {
     }
 
     pub(crate) fn metadata_next_page(&mut self, cx: &mut Context<Self>) {
-        let ordered = metadata_queue::filtered_sorted_indices(
-            &self.metadata_files,
-            &self.metadata_query,
-            self.metadata_sort_by,
-            self.metadata_sort_dir,
-            self.metadata_m3u_names().as_deref(),
-        );
-        let page_size = self.metadata_page_size as usize;
+        let ordered = self.metadata_ordered_indices();
+        let page_size = (self.metadata_page_size.max(1)) as usize;
         let total_pages = if ordered.is_empty() {
             1
         } else {
@@ -276,6 +355,28 @@ impl SoniqApp {
             self.metadata_page += 1;
             cx.notify();
         }
+    }
+
+    pub(crate) fn metadata_apply_page_size(&mut self, cx: &mut Context<Self>) {
+        let raw = self.metadata_page_size_input.read(cx).value();
+        let size = raw
+            .trim()
+            .parse::<u32>()
+            .map(|value| value.clamp(25, 1000))
+            .unwrap_or(self.metadata_page_size.clamp(25, 1000));
+        self.metadata_page_size = size;
+        self.metadata_settings.files_per_page = size;
+        self.metadata_page = 0;
+        self.metadata_display_order = None;
+        self.metadata_page_size_input
+            .update(cx, |input, cx| input.set_value(size.to_string(), cx));
+        if let Err(error) = save_page_size(&self.db_path, &self.metadata_settings) {
+            self.push_log(
+                LogLevel::Warning,
+                format!("No se pudo guardar archivos por página: {error}"),
+            );
+        }
+        cx.notify();
     }
 
     // -----------------------------------------------------------------------
@@ -295,17 +396,27 @@ impl SoniqApp {
             cx.notify();
             return;
         }
-        // Parseo rápido en el hilo de UI (archivo de texto pequeño): guarda las
-        // entradas como orden de referencia sin tocar `metadata_files` ni la cola.
         match soniq_m3u::parse_file(&path_buf) {
             Ok(entries) => {
-                self.metadata_m3u_entries = entries;
+                let count = entries.len();
+                let name = path_buf
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned());
+                let (sort_by, sort_dir, page, display_order, loaded, name) =
+                    m3u_load_state(entries, name);
+                self.metadata_m3u_entries = loaded;
+                self.metadata_m3u_name = name;
                 self.metadata_scan_error = None;
+                // Igual que la lista de YTDL: al cargar un M3U se ordena por M3U asc.
+                self.metadata_sort_by = sort_by;
+                self.metadata_sort_dir = sort_dir;
+                self.metadata_page = page;
+                self.metadata_display_order = display_order;
                 self.push_log(
                     LogLevel::Info,
                     format!(
-                        ".m3u cargado: {} entrada(s). Usa «Aplicar orden M3U» para reordenar.",
-                        self.metadata_m3u_entries.len()
+                        ".m3u cargado: {} entrada(s). Usa «Aplicar orden M3U» para estampar el orden.",
+                        count
                     ),
                 );
             }
@@ -323,98 +434,108 @@ impl SoniqApp {
         if self.metadata_m3u_entries.is_empty() {
             return None;
         }
-        Some(
-            self.metadata_m3u_entries
-                .iter()
-                .filter_map(|entry| {
-                    entry.path.file_name().map(|name| name.to_string_lossy().into_owned())
-                })
-                .collect(),
-        )
+        Some(metadata_queue::m3u_entry_names(&self.metadata_m3u_entries))
     }
 
     pub(crate) fn metadata_clear_m3u(&mut self, cx: &mut Context<Self>) {
         self.metadata_m3u_input
             .update(cx, |input, cx| input.set_value(String::new(), cx));
-        self.metadata_m3u_entries.clear();
+        let (sort_by, sort_dir, page, display_order, entries, name) =
+            m3u_clear_state(self.metadata_sort_by, self.metadata_sort_dir);
+        self.metadata_m3u_entries = entries;
+        self.metadata_m3u_name = name;
         self.metadata_scan_error = None;
+        self.metadata_sort_by = sort_by;
+        self.metadata_sort_dir = sort_dir;
+        self.metadata_page = page;
+        self.metadata_display_order = display_order;
         cx.notify();
     }
 
     pub(crate) fn metadata_apply_m3u_order(&mut self, cx: &mut Context<Self>) {
+        if self.metadata_order_applying.is_some() {
+            return;
+        }
         if self.metadata_files.is_empty() {
             self.push_log(LogLevel::Warning, "Escanea una carpeta primero.".to_string());
             cx.notify();
             return;
         }
-        let m3u_path = self.metadata_m3u_input.read(cx).value().trim().to_string();
-        if m3u_path.is_empty() {
+        if self.metadata_m3u_entries.is_empty() {
             self.push_log(
                 LogLevel::Warning,
-                "Indica un archivo .m3u para aplicar el orden.".to_string(),
+                "Carga primero un archivo .m3u.".to_string(),
             );
             cx.notify();
             return;
         }
-        let path_buf = PathBuf::from(&m3u_path);
-        if !path_buf.is_file() {
-            self.push_log(
-                LogLevel::Error,
-                format!("El archivo '{}' no existe.", m3u_path),
-            );
+        let names = metadata_queue::m3u_entry_names(&self.metadata_m3u_entries);
+        // `m3u_paths_in_order` devuelve las pistas de la M3U primero (en orden de
+        // playlist) y luego los no listados. El estampador de Rust da el `mtime`
+        // más reciente a la primera ruta, así que la primera pista M3U queda
+        // arriba al ordenar por fecha modificada descendente (paridad YTDL).
+        let paths = metadata_queue::m3u_paths_in_order(&self.metadata_files, &names);
+        if paths.is_empty() {
             cx.notify();
             return;
         }
-        let entries = match soniq_m3u::parse_file(&path_buf) {
-            Ok(entries) => entries,
-            Err(error) => {
-                self.push_log(LogLevel::Error, format!("error al leer el .m3u: {error}"));
-                cx.notify();
-                return;
-            }
-        };
-        self.metadata_m3u_entries = entries.clone();
-        let scanned_paths: Vec<PathBuf> = self
-            .metadata_files
-            .iter()
-            .map(|file| file.path.clone())
-            .collect();
-        let names = metadata_queue::m3u_entry_names(&entries);
-        let ordered_paths =
-            metadata_queue::m3u_paths_in_order(&self.metadata_files, &names);
-        let mut ordered_files: Vec<soniq_metadata::AudioFileEntry> = Vec::new();
-        let mut used = vec![false; self.metadata_files.len()];
-        for path in &ordered_paths {
-            if let Some(pos) = self.metadata_files.iter().position(|f| &f.path == path) {
-                if !used[pos] {
-                    used[pos] = true;
-                    ordered_files.push(self.metadata_files[pos].clone());
-                }
-            }
+        let matched = metadata_queue::m3u_matched_count(&self.metadata_files, &names);
+        self.metadata_order_applying = Some("m3u");
+        if self.metadata_auto_write_error.is_some() {
+            self.metadata_auto_write_error = None;
         }
-        for (i, file) in self.metadata_files.iter().enumerate() {
-            if !used[i] {
-                ordered_files.push(file.clone());
-            }
-        }
-        self.metadata_queue.start(ordered_files);
-        self.metadata_page = 0;
+        state::spawn_metadata_apply_order(
+            self.db_path.clone(),
+            paths,
+            METADATA_ORDER_INTERVAL_MS,
+            self.tx.clone(),
+        );
         self.push_log(
-            LogLevel::Success,
+            LogLevel::Info,
             format!(
-                "Orden M3U aplicado: {} entrada(s) coincidente(s).",
-                metadata_queue::m3u_matched_count(&self.metadata_files, &names)
+                "Aplicando orden M3U a {} archivo(s) ({} coincidencias)…",
+                self.metadata_files.len(),
+                matched
             ),
         );
         cx.notify();
     }
 
     pub(crate) fn metadata_apply_order_selection(&mut self, cx: &mut Context<Self>) {
-        let interval_ms = self.metadata_settings.prefetch_delay_ms.max(2000);
-        let paths: Vec<PathBuf> = self.metadata_queue.entries.iter().map(|e| e.file.path.clone()).collect();
-        let tx = self.tx.clone();
-        let db_path = self.db_path.clone();
-        state::spawn_metadata_apply_order(db_path, paths, interval_ms.into(), tx);
+        if self.metadata_order_applying.is_some() {
+            return;
+        }
+        let mut paths: Vec<PathBuf> = self
+            .metadata_ordered_selection
+            .iter()
+            .filter(|index| self.metadata_selected.contains(index))
+            .filter_map(|index| self.metadata_files.get(*index))
+            .map(|file| file.path.clone())
+            .collect();
+        if paths.is_empty() {
+            self.push_log(
+                LogLevel::Warning,
+                "Selecciona archivos para aplicar el orden.".to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        // Paridad YTDL: el último seleccionado recibe el `mtime` más reciente
+        // (el backend Python estampa en orden ascendente). El estampador de
+        // Rust da el más reciente a la primera ruta, por eso se invierte.
+        paths.reverse();
+        let count = paths.len();
+        self.metadata_order_applying = Some("selection");
+        state::spawn_metadata_apply_order(
+            self.db_path.clone(),
+            paths,
+            METADATA_ORDER_INTERVAL_MS,
+            self.tx.clone(),
+        );
+        self.push_log(
+            LogLevel::Info,
+            format!("Aplicando orden mtime a {} archivo(s)…", count),
+        );
         cx.notify();
     }
 
@@ -422,21 +543,86 @@ impl SoniqApp {
     // Acciones: cola de procesamiento
     // -----------------------------------------------------------------------
 
+    pub(crate) fn metadata_start_queue(&mut self, cx: &mut Context<Self>) {
+        if self.metadata_files.is_empty() {
+            return;
+        }
+        let indices = metadata_queue::queue_start_indices(
+            None,
+            &self.metadata_selected,
+            &self.metadata_ordered_selection,
+            self.metadata_files.len(),
+        );
+        if indices.is_empty() {
+            return;
+        }
+        let files: Vec<AudioFileEntry> = indices
+            .iter()
+            .filter_map(|index| self.metadata_files.get(*index).cloned())
+            .collect();
+        if files.is_empty() {
+            return;
+        }
+        self.metadata_queue.reset();
+        self.metadata_queue.start(files);
+        // Igual que YTDL: el orden de selección se consume al iniciar la cola.
+        self.metadata_ordered_selection.clear();
+        self.metadata_write_error = None;
+        self.metadata_auto_write_error = None;
+        self.metadata_auto_writing = false;
+        self.metadata_expanded_candidate = None;
+        self.metadata_after_queue_advance(cx);
+    }
+
+    pub(crate) fn metadata_after_queue_advance(&mut self, cx: &mut Context<Self>) {
+        // Cancela cualquier prefetch diferido pendiente.
+        self.metadata_prefetch_generation = self.metadata_prefetch_generation.wrapping_add(1);
+        self.metadata_prepare_loading = false;
+        self.metadata_direct_writing = None;
+        self.metadata_write_loading = false;
+        self.metadata_write_error = None;
+        self.metadata_expanded_candidate = None;
+        self.metadata_deezer_loading = false;
+        self.metadata_spotify_loading = false;
+        self.metadata_lyrics_loading = false;
+        if self.metadata_queue.is_active() && !self.metadata_queue.is_done() {
+            let current = self.metadata_queue.current().cloned();
+            if let Some(entry) = current {
+                if entry.fields.is_none()
+                    && matches!(
+                        entry.status,
+                        QueueEntryStatus::Pending | QueueEntryStatus::Error
+                    )
+                {
+                    self.start_metadata_analyze_current(cx);
+                } else {
+                    self.metadata_sync_form_inputs(cx);
+                    self.metadata_run_current_effects(cx);
+                }
+            }
+        } else {
+            self.metadata_clear_form(cx);
+        }
+        cx.notify();
+    }
+
     pub(crate) fn start_metadata_analyze_current(&mut self, cx: &mut Context<Self>) {
         let Some(entry) = self.metadata_queue.current().cloned() else {
             return;
         };
-        if entry.status != QueueEntryStatus::Pending && entry.status != QueueEntryStatus::Ready {
-            return;
+        if let Some(current) = self.metadata_queue.current_mut() {
+            current.status = QueueEntryStatus::Analyzing;
+            current.error = None;
+            current.auto_lyrics_status = AutoLyricsStatus::Idle;
+            current.prepared_lyrics = None;
+            current.prepared_lyrics_provider = None;
         }
-        self.metadata_queue.current_mut().map(|e| e.status = QueueEntryStatus::Analyzing);
-        let path = entry.file.path.clone();
-        let overrides = None; // sin overrides en el análisis inicial
         state::spawn_metadata_analyze(
             self.db_path.clone(),
-            path,
-            overrides,
+            entry.file.path,
+            None,
             MetadataAnalysisOrigin::Initial,
+            false,
             self.tx.clone(),
         );
         cx.notify();
@@ -444,53 +630,250 @@ impl SoniqApp {
 
     pub(crate) fn start_metadata_analyze_with_overrides(
         &mut self,
-        overrides: soniq_metadata::AnalyzeOverrides,
+        overrides: AnalyzeOverrides,
         cx: &mut Context<Self>,
     ) {
         let Some(entry) = self.metadata_queue.current().cloned() else {
             return;
         };
-        let path = entry.file.path.clone();
-        self.metadata_queue.current_mut().map(|e| {
-            e.status = QueueEntryStatus::Analyzing;
-        });
         state::spawn_metadata_analyze(
             self.db_path.clone(),
-            path,
+            entry.file.path,
             Some(overrides),
             MetadataAnalysisOrigin::Rescan,
+            false,
             self.tx.clone(),
         );
         cx.notify();
     }
 
-    pub(crate) fn start_metadata_lyrics_current(&mut self, cx: &mut Context<Self>) {
-        let Some(entry) = self.metadata_queue.current().cloned() else {
+    /// Efectos automáticos de la entrada actual: auto-letras y auto-write.
+    pub(crate) fn metadata_run_current_effects(&mut self, cx: &mut Context<Self>) {
+        if !self.metadata_queue.is_active() || self.metadata_queue.is_done() {
             return;
-        };
-        let best = metadata_queue::best_confidence_index(&entry.matches);
-        let Some(best) = best else {
-            self.push_log(
-                LogLevel::Warning,
-                "No hay candidatos para consultar letras.".to_string(),
-            );
-            cx.notify();
-            return;
-        };
-        let candidate = &entry.matches[best];
-        let path = entry.file.path.clone();
-        state::spawn_metadata_lyrics(
-            self.db_path.clone(),
-            path,
-            candidate.title.clone(),
-            candidate.artist.clone(),
-            candidate.duration_ms,
-            candidate.isrc.clone(),
-            MetadataLyricsKind::AutoInitial,
-            self.tx.clone(),
-        );
+        }
+        match self.metadata_queue.auto_lyrics_action() {
+            AutoLyricsAction::None => {}
+            AutoLyricsAction::MarkNotFound => {
+                if let Some(entry) = self.metadata_queue.current_mut() {
+                    entry.auto_lyrics_status = AutoLyricsStatus::NotFound;
+                }
+            }
+            AutoLyricsAction::Fetch {
+                title,
+                artist,
+                duration_ms,
+            } => {
+                let Some(entry) = self.metadata_queue.current().cloned() else {
+                    return;
+                };
+                let isrc = metadata_queue::best_confidence_index(&entry.matches)
+                    .and_then(|index| entry.matches.get(index))
+                    .and_then(|candidate| candidate.isrc.clone());
+                if let Some(current) = self.metadata_queue.current_mut() {
+                    current.auto_lyrics_status = AutoLyricsStatus::Loading;
+                }
+                state::spawn_metadata_lyrics(
+                    self.db_path.clone(),
+                    entry.file.path,
+                    title,
+                    artist,
+                    duration_ms,
+                    isrc,
+                    MetadataLyricsKind::AutoInitial,
+                    self.tx.clone(),
+                );
+            }
+        }
+        self.metadata_maybe_auto_write(cx);
         cx.notify();
     }
+
+    fn metadata_schedule_prefetch(&mut self, cx: &mut Context<Self>) {
+        if !self.metadata_queue.is_active() || self.metadata_queue.is_done() {
+            return;
+        }
+        let count = self.metadata_settings.prefetch_count.max(1) as usize;
+        let delay_ms = self.metadata_settings.prefetch_delay_ms as u64;
+        let prefetch_lyrics = self.metadata_settings.prefetch_lyrics;
+        self.metadata_prefetch_generation = self.metadata_prefetch_generation.wrapping_add(1);
+        let generation = self.metadata_prefetch_generation;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(delay_ms.max(1)))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.metadata_prefetch_generation == generation {
+                    app.metadata_run_prefetch(count, prefetch_lyrics, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn metadata_run_prefetch(
+        &mut self,
+        count: usize,
+        prefetch_lyrics: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.metadata_queue.is_active() || self.metadata_queue.is_done() {
+            return;
+        }
+        let indices = self.metadata_queue.prefetch_pending_indices(count);
+        for index in indices {
+            let Some(entry) = self.metadata_queue.entries.get_mut(index) else {
+                continue;
+            };
+            if entry.status != QueueEntryStatus::Pending {
+                continue;
+            }
+            entry.status = QueueEntryStatus::Analyzing;
+            entry.error = None;
+            entry.auto_lyrics_status = AutoLyricsStatus::Idle;
+            let path = entry.file.path.clone();
+            state::spawn_metadata_analyze(
+                self.db_path.clone(),
+                path,
+                None,
+                MetadataAnalysisOrigin::Prefetch,
+                prefetch_lyrics,
+                self.tx.clone(),
+            );
+        }
+        cx.notify();
+    }
+
+    fn metadata_maybe_auto_write(&mut self, cx: &mut Context<Self>) {
+        if self.metadata_auto_writing {
+            return;
+        }
+        match self.metadata_queue.auto_write_decision(&self.metadata_settings) {
+            AutoWriteDecision::Wait => {}
+            AutoWriteDecision::Defer => {
+                let Some(entry) = self.metadata_queue.current().cloned() else {
+                    return;
+                };
+                self.metadata_queue
+                    .mark_auto_write_attempted(&entry.file.path);
+                self.push_log(
+                    LogLevel::Info,
+                    format!(
+                        "Auto-write: sin candidato elegible; '{}' diferido al final para revisión manual.",
+                        entry.file.name
+                    ),
+                );
+                self.metadata_queue.defer_current();
+                self.metadata_after_queue_advance(cx);
+            }
+            AutoWriteDecision::Write { candidate_index } => {
+                let Some(entry) = self.metadata_queue.current().cloned() else {
+                    return;
+                };
+                self.metadata_queue
+                    .mark_auto_write_attempted(&entry.file.path);
+                self.metadata_auto_writing = true;
+                self.metadata_auto_write_error = None;
+                state::spawn_metadata_auto_write_prepare(
+                    self.db_path.clone(),
+                    entry.file.path,
+                    entry.matches,
+                    candidate_index,
+                    self.tx.clone(),
+                );
+                cx.notify();
+            }
+        }
+    }
+
+    fn metadata_auto_write_defer_current(&mut self, path: &Path, reason: String, cx: &mut Context<Self>) {
+        self.metadata_auto_writing = false;
+        let is_current = self
+            .metadata_queue
+            .current()
+            .map(|entry| entry.file.path == path)
+            .unwrap_or(false);
+        self.push_log(LogLevel::Info, reason);
+        if is_current {
+            self.metadata_queue.defer_current();
+            self.metadata_after_queue_advance(cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    /// El auto-write terminó (o falló): marca completada y avanza a la siguiente.
+    fn metadata_handle_write_success(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let is_current = self
+            .metadata_queue
+            .current()
+            .map(|entry| entry.file.path == path)
+            .unwrap_or(false);
+        if is_current {
+            self.metadata_queue.finish_current(QueueEntryStatus::Completed);
+            self.metadata_after_queue_advance(cx);
+        } else {
+            if let Some(entry) = self.metadata_queue.entry_mut_by_path(path) {
+                entry.status = QueueEntryStatus::Completed;
+                entry.error = None;
+            }
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn metadata_sync_form_inputs(&mut self, cx: &mut Context<Self>) {
+        let fields = self
+            .metadata_queue
+            .current()
+            .and_then(|entry| entry.fields.clone())
+            .unwrap_or_default();
+        self.metadata_clear_cover = fields.clear_cover;
+        set_input(&self.metadata_form_title, fields.title, cx);
+        set_input(&self.metadata_form_artist, fields.artist, cx);
+        set_input(&self.metadata_form_album, fields.album, cx);
+        set_input(&self.metadata_form_album_artist, fields.album_artist, cx);
+        set_input(&self.metadata_form_genre, fields.genre, cx);
+        set_input(&self.metadata_form_year, fields.year, cx);
+        set_input(&self.metadata_form_track, fields.track, cx);
+        set_input(&self.metadata_form_disc, fields.disc, cx);
+        set_input(&self.metadata_form_cover_url, fields.cover_url, cx);
+        self.metadata_form_lyrics
+            .update(cx, |input, cx| input.set_value(fields.lyrics, cx));
+    }
+
+    pub(crate) fn metadata_clear_form(&mut self, cx: &mut Context<Self>) {
+        self.metadata_clear_cover = false;
+        set_input(&self.metadata_form_title, String::new(), cx);
+        set_input(&self.metadata_form_artist, String::new(), cx);
+        set_input(&self.metadata_form_album, String::new(), cx);
+        set_input(&self.metadata_form_album_artist, String::new(), cx);
+        set_input(&self.metadata_form_genre, String::new(), cx);
+        set_input(&self.metadata_form_year, String::new(), cx);
+        set_input(&self.metadata_form_track, String::new(), cx);
+        set_input(&self.metadata_form_disc, String::new(), cx);
+        set_input(&self.metadata_form_cover_url, String::new(), cx);
+        self.metadata_form_lyrics
+            .update(cx, |input, cx| input.set_value(String::new(), cx));
+        set_input(&self.metadata_spotify_input, String::new(), cx);
+    }
+
+    fn metadata_pull_form_fields(&self, cx: &Context<Self>) -> MetadataFields {
+        MetadataFields {
+            title: self.metadata_form_title.read(cx).value(),
+            artist: self.metadata_form_artist.read(cx).value(),
+            album: self.metadata_form_album.read(cx).value(),
+            album_artist: self.metadata_form_album_artist.read(cx).value(),
+            genre: self.metadata_form_genre.read(cx).value(),
+            year: self.metadata_form_year.read(cx).value(),
+            track: self.metadata_form_track.read(cx).value(),
+            disc: self.metadata_form_disc.read(cx).value(),
+            lyrics: self.metadata_form_lyrics.read(cx).value(),
+            cover_url: self.metadata_form_cover_url.read(cx).value().trim().to_string(),
+            clear_cover: self.metadata_clear_cover,
+        }
+    }
+
+    // --- Acciones del formulario / entrada actual ---
 
     pub(crate) fn start_metadata_prepare_edit(
         &mut self,
@@ -500,12 +883,22 @@ impl SoniqApp {
         let Some(entry) = self.metadata_queue.current().cloned() else {
             return;
         };
-        let path = entry.file.path.clone();
-        let matches = entry.matches.clone();
+        if candidate_index >= entry.matches.len() {
+            return;
+        }
+        // Igual que YTDL: la selección se refleja de inmediato.
+        if let Some(current) = self.metadata_queue.current_mut() {
+            current.selected_index = Some(candidate_index as i32);
+            current.manual_edit = false;
+            current.lyrics_cleared = false;
+            current.error = None;
+        }
+        self.metadata_prepare_loading = true;
+        self.metadata_write_error = None;
         state::spawn_metadata_prepare_edit(
             self.db_path.clone(),
-            path,
-            matches,
+            entry.file.path,
+            entry.matches,
             candidate_index,
             true,
             self.tx.clone(),
@@ -513,64 +906,694 @@ impl SoniqApp {
         cx.notify();
     }
 
-    pub(crate) fn start_metadata_write_current(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn metadata_direct_write(&mut self, candidate_index: usize, cx: &mut Context<Self>) {
+        if self.metadata_direct_writing.is_some() {
+            return;
+        }
         let Some(entry) = self.metadata_queue.current().cloned() else {
             return;
         };
-        let Some(fields) = &entry.fields else {
-            self.push_log(
-                LogLevel::Warning,
-                "No hay campos de metadatos para escribir.".to_string(),
-            );
-            cx.notify();
+        if candidate_index >= entry.matches.len() {
             return;
-        };
-        let metadata = match fields.to_final_metadata(entry.lyrics_cleared) {
-            Ok(m) => m,
-            Err(error) => {
-                self.push_log(LogLevel::Error, error);
-                cx.notify();
-                return;
-            }
-        };
-        let path = entry.file.path.clone();
-        state::spawn_metadata_write(
+        }
+        self.metadata_direct_writing = Some(candidate_index);
+        state::spawn_metadata_direct_write(
             self.db_path.clone(),
-            path,
-            metadata,
-            MetadataWriteKind::Direct,
+            entry.file.path,
+            entry.matches,
+            candidate_index,
             self.tx.clone(),
         );
         cx.notify();
     }
 
-    pub(crate) fn metadata_skip_current(&mut self, cx: &mut Context<Self>) {
-        self.metadata_queue.finish_current(QueueEntryStatus::Skipped);
+    pub(crate) fn start_metadata_write_current(&mut self, cx: &mut Context<Self>) {
+        if self.metadata_write_loading {
+            return;
+        }
+        let Some(entry) = self.metadata_queue.current().cloned() else {
+            return;
+        };
+        let fields = self.metadata_pull_form_fields(cx);
+        if let Some(current) = self.metadata_queue.current_mut() {
+            current.fields = Some(fields.clone());
+        }
+        let metadata = match fields.to_final_metadata(entry.lyrics_cleared) {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                self.metadata_write_error = Some(error);
+                cx.notify();
+                return;
+            }
+        };
+        self.metadata_write_error = None;
+        self.metadata_write_loading = true;
+        state::spawn_metadata_write(
+            self.db_path.clone(),
+            entry.file.path,
+            metadata,
+            MetadataWriteKind::Form,
+            self.tx.clone(),
+        );
         cx.notify();
     }
 
-    pub(crate) fn metadata_next_current(&mut self, cx: &mut Context<Self>) {
-        self.metadata_queue.finish_current(QueueEntryStatus::Completed);
+    pub(crate) fn metadata_select_none(&mut self, cx: &mut Context<Self>) {
+        let Some(entry) = self.metadata_queue.current().cloned() else {
+            return;
+        };
+        let saved = entry.saved_fields.clone();
+        let path = entry.file.path.clone();
+        if let Some(current) = self.metadata_queue.current_mut() {
+            current.selected_index = Some(-1);
+            current.manual_edit = true;
+            current.lyrics_cleared = false;
+            current.lyrics = None;
+            current.lyrics_provider = None;
+            current.error = None;
+            current.saved_fields = None;
+            current.fields = saved;
+        }
+        // Lee tags locales (y letra existente) en segundo plano.
+        state::spawn_metadata_read_local(path, self.tx.clone());
+        self.metadata_sync_form_inputs(cx);
         cx.notify();
+    }
+
+    pub(crate) fn metadata_remove_file_lyrics(&mut self, cx: &mut Context<Self>) {
+        self.metadata_form_lyrics
+            .update(cx, |input, cx| input.set_value(String::new(), cx));
+        let fields = self.metadata_pull_form_fields(cx);
+        if let Some(entry) = self.metadata_queue.current_mut() {
+            entry.fields = Some(fields);
+            entry.file_lyrics = None;
+            entry.lyrics_cleared = true;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn metadata_rescan_current(&mut self, cx: &mut Context<Self>) {
+        if self.metadata_queue.current().is_none() {
+            return;
+        }
+        let fields = self.metadata_pull_form_fields(cx);
+        let overrides = AnalyzeOverrides {
+            title: Some(fields.title.clone()),
+            artist: Some(fields.artist.clone()),
+            album: Some(fields.album.clone()),
+        };
+        if let Some(current) = self.metadata_queue.current_mut() {
+            current.begin_rescan(fields);
+        }
+        self.metadata_prepare_loading = false;
+        self.metadata_write_error = None;
+        self.metadata_expanded_candidate = None;
+        self.metadata_clear_form(cx);
+        self.start_metadata_analyze_with_overrides(overrides, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn metadata_refetch_lyrics(&mut self, cx: &mut Context<Self>) {
+        if self.metadata_lyrics_loading {
+            return;
+        }
+        let Some(entry) = self.metadata_queue.current().cloned() else {
+            return;
+        };
+        let fields = self.metadata_pull_form_fields(cx);
+        if let Some(current) = self.metadata_queue.current_mut() {
+            current.fields = Some(fields.clone());
+        }
+        self.metadata_lyrics_loading = true;
+        state::spawn_metadata_lyrics(
+            self.db_path.clone(),
+            entry.file.path,
+            fields.title,
+            fields.artist,
+            0,
+            None,
+            MetadataLyricsKind::Refetch,
+            self.tx.clone(),
+        );
+        cx.notify();
+    }
+
+    pub(crate) fn metadata_enrich_deezer(&mut self, cx: &mut Context<Self>) {
+        if self.metadata_deezer_loading {
+            return;
+        }
+        let Some(entry) = self.metadata_queue.current().cloned() else {
+            return;
+        };
+        let selected = entry.selected_candidate();
+        let Some(candidate_index) = selected else {
+            return;
+        };
+        let fields = self.metadata_pull_form_fields(cx);
+        if let Some(current) = self.metadata_queue.current_mut() {
+            current.fields = Some(fields);
+        }
+        self.metadata_deezer_loading = true;
+        state::spawn_metadata_deezer(
+            self.db_path.clone(),
+            entry.file.path,
+            entry.matches,
+            candidate_index,
+            self.tx.clone(),
+        );
+        cx.notify();
+    }
+
+    pub(crate) fn metadata_spotify_lookup(&mut self, cx: &mut Context<Self>) {
+        if self.metadata_spotify_loading {
+            return;
+        }
+        let query = self.metadata_spotify_input.read(cx).value().trim().to_string();
+        if query.is_empty() {
+            return;
+        }
+        let Some(entry) = self.metadata_queue.current().cloned() else {
+            return;
+        };
+        self.metadata_spotify_loading = true;
+        state::spawn_metadata_spotify(
+            self.db_path.clone(),
+            entry.file.path,
+            query,
+            self.tx.clone(),
+        );
+        cx.notify();
+    }
+
+    pub(crate) fn metadata_set_cover_url(&mut self, url: String, cx: &mut Context<Self>) {
+        self.metadata_clear_cover = false;
+        set_input(&self.metadata_form_cover_url, url, cx);
+        let fields = self.metadata_pull_form_fields(cx);
+        if let Some(current) = self.metadata_queue.current_mut() {
+            current.fields = Some(fields);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn metadata_clear_cover_url(&mut self, cx: &mut Context<Self>) {
+        set_input(&self.metadata_form_cover_url, String::new(), cx);
+        self.metadata_clear_cover = true;
+        let fields = self.metadata_pull_form_fields(cx);
+        if let Some(current) = self.metadata_queue.current_mut() {
+            current.fields = Some(fields);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn metadata_toggle_clear_cover(&mut self, cx: &mut Context<Self>) {
+        self.metadata_clear_cover = !self.metadata_clear_cover;
+        let fields = self.metadata_pull_form_fields(cx);
+        if let Some(current) = self.metadata_queue.current_mut() {
+            current.fields = Some(fields);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn metadata_set_lyrics_cleared(&mut self, cleared: bool, cx: &mut Context<Self>) {
+        if let Some(current) = self.metadata_queue.current_mut() {
+            current.lyrics_cleared = cleared;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn metadata_stack_controls_from_candidates(
+        &mut self,
+        candidate_index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        self.metadata_expanded_candidate = if self.metadata_expanded_candidate == Some(candidate_index)
+        {
+            None
+        } else {
+            Some(candidate_index)
+        };
+        cx.notify();
+    }
+
+    pub(crate) fn metadata_skip_current(&mut self, cx: &mut Context<Self>) {
+        let Some(_) = self.metadata_queue.current() else {
+            return;
+        };
+        self.metadata_queue.finish_current(QueueEntryStatus::Skipped);
+        self.metadata_after_queue_advance(cx);
     }
 
     pub(crate) fn metadata_defer_current(&mut self, cx: &mut Context<Self>) {
+        if self.metadata_queue.current().is_none() {
+            return;
+        }
         self.metadata_queue.defer_current();
-        cx.notify();
+        self.metadata_after_queue_advance(cx);
     }
 
     pub(crate) fn metadata_go_back(&mut self, cx: &mut Context<Self>) {
-        self.metadata_queue.go_back();
+        let Some(_) = self.metadata_queue.go_back() else {
+            return;
+        };
+        self.metadata_after_queue_advance(cx);
+    }
+
+    /// «Volver a archivos» / `handleBack`: limpia la cola y la selección.
+    pub(crate) fn metadata_back_to_files(&mut self, cx: &mut Context<Self>) {
+        self.metadata_prefetch_generation = self.metadata_prefetch_generation.wrapping_add(1);
+        self.metadata_queue.reset();
+        metadata_queue::clear_selection(
+            &mut self.metadata_selected,
+            &mut self.metadata_ordered_selection,
+        );
+        self.metadata_display_order = None;
+        self.metadata_auto_writing = false;
+        self.metadata_auto_write_error = None;
+        self.metadata_write_error = None;
+        self.metadata_prepare_loading = false;
+        self.metadata_direct_writing = None;
+        self.metadata_write_loading = false;
+        self.metadata_expanded_candidate = None;
+        self.metadata_clear_form(cx);
         cx.notify();
     }
 
     pub(crate) fn metadata_toggle_auto_write(&mut self, cx: &mut Context<Self>) {
         self.metadata_settings.auto_write_enabled = !self.metadata_settings.auto_write_enabled;
+        self.metadata_run_current_effects(cx);
         cx.notify();
     }
 
     pub(crate) fn metadata_pause_auto_write(&mut self, cx: &mut Context<Self>) {
         self.metadata_queue.auto_write_paused = !self.metadata_queue.auto_write_paused;
+        if !self.metadata_queue.auto_write_paused {
+            self.metadata_run_current_effects(cx);
+        }
+        cx.notify();
+    }
+
+    // -----------------------------------------------------------------------
+    // Manejo de mensajes de fondo (llamado desde `SoniqApp::handle_message`)
+    // -----------------------------------------------------------------------
+
+    pub(crate) fn metadata_handle_analyzed(
+        &mut self,
+        path: PathBuf,
+        origin: MetadataAnalysisOrigin,
+        result: Result<soniq_metadata::AnalysisResult, String>,
+        prefetched_lyrics: Option<Result<(String, String), String>>,
+        cx: &mut Context<Self>,
+    ) {
+        let is_current = self
+            .metadata_queue
+            .current()
+            .map(|entry| entry.file.path == path)
+            .unwrap_or(false);
+        let mut has_matches = false;
+        if let Some(entry) = self.metadata_queue.entry_mut_by_path(&path) {
+            match result {
+                Ok(analysis) => {
+                    has_matches = !analysis.matches.is_empty();
+                    entry.apply_analysis(&analysis);
+                    if origin == MetadataAnalysisOrigin::Prefetch {
+                        match prefetched_lyrics {
+                            Some(Ok((lyrics, provider))) => {
+                                entry.prepared_lyrics = Some(lyrics);
+                                entry.prepared_lyrics_provider = Some(provider);
+                                entry.auto_lyrics_status = AutoLyricsStatus::Found;
+                            }
+                            Some(Err(_)) => {
+                                entry.auto_lyrics_status = AutoLyricsStatus::NotFound;
+                            }
+                            None => {}
+                        }
+                    }
+                }
+                Err(error) => {
+                    entry.status = QueueEntryStatus::Error;
+                    entry.error = Some(error.clone());
+                    self.push_log(LogLevel::Error, format!("Análisis falló: {error}"));
+                }
+            }
+        }
+        if is_current {
+            self.metadata_sync_form_inputs(cx);
+        }
+        if self.metadata_queue.is_active() && !self.metadata_queue.is_done() {
+            if has_matches {
+                self.metadata_schedule_prefetch(cx);
+            }
+            if is_current {
+                self.metadata_run_current_effects(cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn metadata_handle_lyrics(
+        &mut self,
+        path: PathBuf,
+        kind: MetadataLyricsKind,
+        result: Result<Option<(String, String)>, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let is_current = self
+            .metadata_queue
+            .current()
+            .map(|entry| entry.file.path == path)
+            .unwrap_or(false);
+        match kind {
+            MetadataLyricsKind::AutoInitial => {
+                if let Some(entry) = self.metadata_queue.entry_mut_by_path(&path) {
+                    match result {
+                        Ok(Some((lyrics, provider))) => {
+                            entry.prepared_lyrics = Some(lyrics);
+                            entry.prepared_lyrics_provider = Some(provider);
+                            entry.auto_lyrics_status = AutoLyricsStatus::Found;
+                        }
+                        Ok(None) | Err(_) => {
+                            entry.auto_lyrics_status = AutoLyricsStatus::NotFound;
+                        }
+                    }
+                }
+                if is_current {
+                    self.metadata_run_current_effects(cx);
+                }
+            }
+            MetadataLyricsKind::Refetch => {
+                self.metadata_lyrics_loading = false;
+                match result {
+                    Ok(found) => {
+                        let lyrics = found.as_ref().map(|(lyrics, _)| lyrics.clone());
+                        let provider = found.map(|(_, provider)| provider);
+                        if let Some(entry) = self.metadata_queue.entry_mut_by_path(&path) {
+                            entry.lyrics = lyrics.clone();
+                            entry.lyrics_provider = provider;
+                            entry.lyrics_cleared = false;
+                            if let Some(fields) = entry.fields.as_mut() {
+                                fields.lyrics = lyrics.unwrap_or_default();
+                            }
+                        }
+                        if is_current {
+                            self.metadata_sync_form_inputs(cx);
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn metadata_handle_edit_prepared(
+        &mut self,
+        path: PathBuf,
+        candidate_index: usize,
+        result: Result<state::MetadataEditData, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let is_current = self
+            .metadata_queue
+            .current()
+            .map(|entry| entry.file.path == path)
+            .unwrap_or(false);
+        self.metadata_prepare_loading = false;
+        match result {
+            Ok(edit_data) => {
+                if let Some(entry) = self.metadata_queue.entry_mut_by_path(&path) {
+                    entry.apply_prepared_edit(
+                        candidate_index,
+                        &edit_data.prepare,
+                        edit_data.file_lyrics,
+                    );
+                }
+            }
+            Err(error) => {
+                // Fallback (paridad YTDL): selección simple sin merge ni letras.
+                let candidate = self
+                    .metadata_queue
+                    .entry_by_path(&path)
+                    .and_then(|entry| entry.matches.get(candidate_index).cloned());
+                if let Some(candidate) = candidate {
+                    if let Some(entry) = self.metadata_queue.entry_mut_by_path(&path) {
+                        entry.apply_prepared_fallback(candidate_index, &candidate);
+                    }
+                } else {
+                    self.push_log(
+                        LogLevel::Warning,
+                        format!("No se pudo preparar candidato: {error}"),
+                    );
+                }
+            }
+        }
+        if is_current {
+            self.metadata_sync_form_inputs(cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn metadata_handle_write_done(
+        &mut self,
+        path: PathBuf,
+        kind: MetadataWriteKind,
+        result: Result<String, String>,
+        cx: &mut Context<Self>,
+    ) {
+        match kind {
+            MetadataWriteKind::Auto => {
+                self.metadata_auto_writing = false;
+                match result {
+                    Ok(message) => {
+                        self.push_log(LogLevel::Success, message);
+                        self.metadata_handle_write_success(&path, cx);
+                    }
+                    Err(error) => {
+                        self.metadata_auto_write_error = Some(error.clone());
+                        self.push_log(LogLevel::Error, format!("Auto-write falló: {error}"));
+                    }
+                }
+            }
+            MetadataWriteKind::Direct => {
+                self.metadata_direct_writing = None;
+                match result {
+                    Ok(message) => {
+                        self.push_log(LogLevel::Success, message);
+                        self.metadata_handle_write_success(&path, cx);
+                    }
+                    Err(error) => {
+                        // YTDL ignora silenciosamente los errores de escritura directa.
+                        self.push_log(LogLevel::Warning, format!("Escritura directa falló: {error}"));
+                    }
+                }
+            }
+            MetadataWriteKind::Form => {
+                self.metadata_write_loading = false;
+                match result {
+                    Ok(message) => {
+                        self.push_log(LogLevel::Success, message);
+                        self.metadata_write_error = None;
+                        self.metadata_handle_write_success(&path, cx);
+                    }
+                    Err(error) => {
+                        self.metadata_write_error = Some(error.clone());
+                        self.push_log(LogLevel::Error, format!("No se pudo escribir: {error}"));
+                    }
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn metadata_handle_auto_write_prepared(
+        &mut self,
+        path: PathBuf,
+        candidate_index: usize,
+        result: Result<soniq_metadata::PrepareResult, String>,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
+            Ok(prepare) => {
+                let merged = &prepare.matched;
+                let complete = merged.has_cover()
+                    && !merged.title.trim().is_empty()
+                    && !merged.artist.trim().is_empty()
+                    && !merged.album.trim().is_empty();
+                if !complete {
+                    let reason = format!(
+                        "Auto-write: campos clave incompletos tras el merge; '{}' diferido al final.",
+                        path.display()
+                    );
+                    self.metadata_auto_write_defer_current(&path, reason, cx);
+                    return;
+                }
+                let entry = self.metadata_queue.entry_by_path(&path).cloned();
+                let mut metadata = soniq_metadata::FinalMetadata::from_prepare(&prepare);
+                let prepared_lyrics = entry
+                    .as_ref()
+                    .and_then(|entry| entry.prepared_lyrics.clone())
+                    .filter(|text| !text.trim().is_empty());
+                metadata.lyrics = prepared_lyrics.or(metadata.lyrics);
+                let _ = candidate_index;
+                state::spawn_metadata_write(
+                    self.db_path.clone(),
+                    path,
+                    metadata,
+                    MetadataWriteKind::Auto,
+                    self.tx.clone(),
+                );
+            }
+            Err(error) => {
+                self.metadata_auto_writing = false;
+                self.metadata_auto_write_error =
+                    Some(format!("Auto-write falló, revisa manualmente: {error}"));
+                self.push_log(LogLevel::Error, format!("Auto-write falló: {error}"));
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn metadata_handle_deezer(
+        &mut self,
+        path: PathBuf,
+        candidate_index: usize,
+        result: Result<(MatchCandidate, Option<String>), String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.metadata_deezer_loading = false;
+        let is_current = self
+            .metadata_queue
+            .current()
+            .map(|entry| entry.file.path == path)
+            .unwrap_or(false);
+        match result {
+            Ok((enriched, warning)) => {
+                if let Some(warning) = warning {
+                    self.push_log(LogLevel::Warning, format!("Deezer: {warning}"));
+                } else if let Some(entry) = self.metadata_queue.entry_mut_by_path(&path) {
+                    entry.apply_deezer_details(candidate_index, &enriched);
+                }
+            }
+            Err(error) => {
+                self.push_log(LogLevel::Error, format!("Deezer: {error}"));
+            }
+        }
+        if is_current {
+            self.metadata_sync_form_inputs(cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn metadata_handle_spotify(
+        &mut self,
+        path: PathBuf,
+        result: Result<MatchCandidate, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.metadata_spotify_loading = false;
+        let is_current = self
+            .metadata_queue
+            .current()
+            .map(|entry| entry.file.path == path)
+            .unwrap_or(false);
+        match result {
+            Ok(candidate) => {
+                if let Some(entry) = self.metadata_queue.entry_mut_by_path(&path) {
+                    entry.apply_spotify_candidate(candidate);
+                }
+                set_input(&self.metadata_spotify_input, String::new(), cx);
+                if is_current {
+                    self.metadata_sync_form_inputs(cx);
+                }
+            }
+            Err(error) => {
+                self.push_log(LogLevel::Error, format!("Spotify: {error}"));
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn metadata_handle_local_read(
+        &mut self,
+        path: PathBuf,
+        result: Result<soniq_metadata::LocalMetadata, String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(entry) = self.metadata_queue.entry_mut_by_path(&path) {
+            match result {
+                Ok(local) => {
+                    let lyrics = if local.tags.lyrics.trim().is_empty() {
+                        None
+                    } else {
+                        Some(local.tags.lyrics.clone())
+                    };
+                    if entry.manual_edit && entry.fields.is_none() {
+                        entry.apply_manual_fields(MetadataFields::from_local(&local), lyrics);
+                    } else {
+                        entry.file_lyrics = lyrics;
+                    }
+                }
+                Err(_) => {
+                    if entry.manual_edit && entry.fields.is_none() {
+                        entry.apply_manual_fields(fallback_fields_for_path(&path), None);
+                    }
+                }
+            }
+        }
+        let is_current = self
+            .metadata_queue
+            .current()
+            .map(|entry| entry.file.path == path)
+            .unwrap_or(false);
+        if is_current {
+            self.metadata_sync_form_inputs(cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn metadata_handle_order_applied(
+        &mut self,
+        result: Result<soniq_metadata::ApplyOrderResult, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.metadata_order_applying = None;
+        match result {
+            Ok(order_result) => {
+                let mut updated = 0usize;
+                for stamped in &order_result.stamped {
+                    for file in self.metadata_files.iter_mut() {
+                        if file.path == stamped.path {
+                            file.mtime_ms = stamped.mtime_ms;
+                            updated += 1;
+                        }
+                    }
+                    for entry in self.metadata_queue.entries.iter_mut() {
+                        if entry.file.path == stamped.path {
+                            entry.file.mtime_ms = stamped.mtime_ms;
+                        }
+                    }
+                }
+                self.push_log(
+                    LogLevel::Success,
+                    format!(
+                        "Orden mtime aplicado a {}/{} pista(s) ({} actualizadas).",
+                        order_result.applied, order_result.requested, updated
+                    ),
+                );
+                if !order_result.errors.is_empty() {
+                    self.push_log(
+                        LogLevel::Warning,
+                        format!(
+                            "Errores al estampar {} archivo(s): {}",
+                            order_result.errors.len(),
+                            order_result.errors.join("; ")
+                        ),
+                    );
+                }
+            }
+            Err(error) => {
+                self.push_log(LogLevel::Error, error);
+            }
+        }
         cx.notify();
     }
 
@@ -586,8 +1609,192 @@ impl SoniqApp {
             cx,
         );
 
-        let busy = self.metadata_scan_loading || self.metadata_queue.is_active();
-        let header_card = div()
+        let step = if self.metadata_queue.is_active() {
+            if self.metadata_queue.is_done() {
+                MetadataStep::Done
+            } else {
+                MetadataStep::Processing
+            }
+        } else {
+            MetadataStep::Scan
+        };
+
+        let mut content = div()
+            .id("metadata-content")
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .flex_1()
+            .min_h(px(0.0))
+            .w_full()
+            .overflow_y_scroll()
+            .px(px(24.0))
+            .pb(px(24.0));
+
+        match step {
+            MetadataStep::Scan => {
+                content = content.child(self.render_metadata_folder_card(cx));
+                if let Some(error) = &self.metadata_scan_error {
+                    content = content.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .p(px(10.0))
+                            .rounded(px(theme::CONTROL_RADIUS))
+                            .bg(theme::error().opacity(0.10))
+                            .border_1()
+                            .border_color(theme::error().opacity(0.30))
+                            .child(svg_icon(icons::ALERT, 14.0, theme::error()))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(theme::error())
+                                    .whitespace_normal()
+                                    .child(error.clone()),
+                            ),
+                    );
+                }
+                if self.metadata_scan_loading {
+                    content = content.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .p(px(14.0))
+                            .rounded(px(theme::CONTROL_RADIUS))
+                            .bg(theme::surface())
+                            .border_1()
+                            .border_color(theme::border())
+                            .child(svg_icon(icons::SYNC, 15.0, theme::accent()))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(theme::text_secondary())
+                                    .child("Escaneando carpeta…"),
+                            ),
+                    );
+                } else if self.metadata_files.is_empty() {
+                    content = content.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap(px(8.0))
+                            .p(px(32.0))
+                            .rounded(px(theme::CONTAINER_RADIUS))
+                            .bg(theme::surface())
+                            .border_1()
+                            .border_color(theme::border())
+                            .child(svg_icon(icons::MUSIC, 28.0, theme::text_disabled()))
+                            .child(
+                                div()
+                                    .text_size(px(13.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme::text())
+                                    .child("Escanea una carpeta de audio"),
+                            )
+                            .child(hint(
+                                "Soporta .mp3, .m4a, .flac, .ogg, .wav, .wma y .aac. Luego elige candidatos y escribe tags.",
+                            )),
+                    );
+                } else {
+                    content = content.child(self.render_metadata_list(cx));
+                }
+            }
+            MetadataStep::Processing => {
+                content = content.child(self.render_metadata_processing(cx));
+            }
+            MetadataStep::Done => {
+                content = content.child(self.render_metadata_done(cx));
+            }
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.0))
+            .w_full()
+            .child(header)
+            .child(content)
+            .into_any_element()
+    }
+
+    fn render_metadata_folder_card(&mut self, cx: &mut Context<Self>) -> Div {
+        let busy = self.metadata_scan_loading;
+        let recent_folders = self.metadata_recent_folders.clone();
+        let m3u_loaded = self.metadata_m3u_name.is_some() || !self.metadata_m3u_entries.is_empty();
+        let m3u_summary = if m3u_loaded {
+            let names = self.metadata_m3u_names().unwrap_or_default();
+            let matched = metadata_queue::m3u_matched_count(&self.metadata_files, &names);
+            format!(
+                "M3U: {} ({} entradas · {} coincidencias)",
+                self.metadata_m3u_name
+                    .clone()
+                    .unwrap_or_else(|| "cargado".to_string()),
+                self.metadata_m3u_entries.len(),
+                matched
+            )
+        } else {
+            String::new()
+        };
+
+        let mut recent_row = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0));
+        let has_recent = !recent_folders.is_empty();
+        for (index, folder) in recent_folders.into_iter().enumerate() {
+            let folder_for_click = folder.clone();
+            let folder_for_remove = folder.clone();
+            recent_row = recent_row.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(2.0))
+                    .h(px(26.0))
+                    .pl(px(8.0))
+                    .pr(px(2.0))
+                    .rounded(px(theme::CONTROL_RADIUS))
+                    .bg(theme::elevated())
+                    .border_1()
+                    .border_color(theme::border())
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("metadata-recent-folder-{index}")))
+                            .cursor_pointer()
+                            .text_size(px(10.0))
+                            .text_color(theme::text_secondary())
+                            .hover(|style| style.text_color(theme::text()))
+                            .child(folder.clone())
+                            .on_click(cx.listener(
+                                move |this: &mut Self, _: &ClickEvent, _window, cx| {
+                                    this.apply_metadata_recent_folder(
+                                        folder_for_click.clone(),
+                                        cx,
+                                    );
+                                },
+                            )),
+                    )
+                    .child(icon_button(
+                        format!("metadata-recent-folder-remove-{index}"),
+                        icons::CLOSE,
+                        false,
+                        false,
+                        cx.listener(move |this: &mut Self, _: &ClickEvent, _window, cx| {
+                            this.remove_metadata_recent_folder(&folder_for_remove, cx);
+                        }),
+                    )),
+            );
+        }
+
+        let mut card = div()
             .w_full()
             .flex()
             .flex_col()
@@ -622,11 +1829,7 @@ impl SoniqApp {
                     ))
                     .child(button(
                         "metadata-scan",
-                        if self.metadata_scan_loading {
-                            "Escaneando…"
-                        } else {
-                            "Escanear carpeta"
-                        },
+                        if busy { "Escaneando…" } else { "Escanear carpeta" },
                         Some(icons::SEARCH),
                         ButtonKind::Primary,
                         busy || self.metadata_folder_input.read(cx).value().trim().is_empty(),
@@ -634,7 +1837,13 @@ impl SoniqApp {
                             this.start_metadata_scan(cx);
                         }),
                     )),
-            )
+            );
+        if has_recent {
+            card = card
+                .child(section_label("CARPETAS RECIENTES"))
+                .child(recent_row);
+        }
+        card = card
             .child(
                 div()
                     .flex()
@@ -646,215 +1855,424 @@ impl SoniqApp {
                     .child(
                         div()
                             .flex_1()
-                            .min_w(px(0.0))
+                            .min_w(px(180.0))
                             .child(self.metadata_m3u_input.clone()),
                     )
                     .child(button(
                         "metadata-load-m3u",
-                        "Cargar",
-                        None,
-                        ButtonKind::Ghost,
+                        "Cargar M3U",
+                        Some(icons::MUSIC),
+                        ButtonKind::Secondary,
                         busy,
                         cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
                             this.metadata_load_m3u(cx);
                         }),
-                    ))
-                    .child(button(
-                        "metadata-apply-m3u",
-                        "Aplicar orden M3U",
-                        Some(icons::SYNC),
-                        ButtonKind::Secondary,
-                        busy || self.metadata_files.is_empty(),
-                        cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
-                            this.metadata_apply_m3u_order(cx);
-                        }),
                     )),
             );
-
-        let mut content = div()
-            .id("metadata-content")
-
-            .flex()
-            .flex_col()
-            .gap(px(12.0))
-            .flex_1()
-            .min_h(px(0.0))
-            .w_full()
-            .overflow_y_scroll()
-            .px(px(24.0))
-            .pb(px(24.0))
-            .child(header_card);
-
-        if let Some(error) = &self.metadata_scan_error {
-            content = content.child(
+        if m3u_loaded {
+            card = card.child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap(px(6.0))
-                    .p(px(10.0))
+                    .p(px(8.0))
                     .rounded(px(theme::CONTROL_RADIUS))
-                    .bg(theme::error().opacity(0.10))
+                    .bg(theme::elevated())
                     .border_1()
-                    .border_color(theme::error().opacity(0.30))
-                    .child(svg_icon(icons::ALERT, 14.0, theme::error()))
+                    .border_color(theme::border())
+                    .child(svg_icon(icons::MUSIC, 13.0, theme::accent()))
                     .child(
                         div()
-                            .text_size(px(11.5))
-                            .text_color(theme::error())
-                            .whitespace_normal()
-                            .child(error.clone()),
-                    ),
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_size(px(11.0))
+                            .text_color(theme::text_secondary())
+                            .truncate()
+                            .child(m3u_summary),
+                    )
+                    .child(button(
+                        "metadata-clear-m3u",
+                        "Limpiar",
+                        Some(icons::CLOSE),
+                        ButtonKind::Ghost,
+                        false,
+                        cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                            this.metadata_clear_m3u(cx);
+                        }),
+                    )),
             );
         }
+        card
+    }
 
-        if self.metadata_scan_loading {
-            content = content.child(
+    fn render_metadata_list(&mut self, cx: &mut Context<Self>) -> Div {
+        let total = self.metadata_files.len();
+        let ordered = self.metadata_ordered_indices();
+        let page_size = (self.metadata_page_size.max(1)) as usize;
+        let total_pages = if ordered.is_empty() {
+            1
+        } else {
+            ordered.len().div_ceil(page_size)
+        };
+        let current_page = self.metadata_page.min(total_pages.saturating_sub(1));
+        let start = current_page.saturating_mul(page_size);
+        let end = (start + page_size).min(ordered.len());
+        let visible: Vec<usize> = ordered[start..end].to_vec();
+        let positions = metadata_queue::selection_positions(&self.metadata_ordered_selection);
+        let some_selected = !self.metadata_selected.is_empty();
+        let all_page_selected = !visible.is_empty()
+            && visible
+                .iter()
+                .all(|index| self.metadata_selected.contains(index));
+        let all_files_selected = !ordered.is_empty()
+            && ordered.iter().all(|index| self.metadata_selected.contains(index));
+        let ordered_len = ordered.len();
+        let expanded = self.metadata_expanded;
+        let reorder_enabled = self.metadata_reorder_enabled;
+        let has_m3u = !self.metadata_m3u_entries.is_empty();
+        let order_applying = self.metadata_order_applying;
+        let applying_selection = order_applying == Some("selection");
+        let applying_m3u = order_applying == Some("m3u");
+        let selected_count = self.metadata_selected.len();
+        let ordered_selection_count = self.metadata_ordered_selection.len();
+        let query_value = self.metadata_query_input.read(cx).value().trim().to_string();
+
+        // Cabecera compacta: expandir/contraer + reorden + resumen.
+        let header_row = div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap(px(8.0))
-                    .p(px(14.0))
-                    .rounded(px(theme::CONTROL_RADIUS))
-                    .bg(theme::surface())
-                    .border_1()
-                    .border_color(theme::border())
-                    .child(svg_icon(icons::SYNC, 15.0, theme::accent()))
+                    .child(button(
+                        "metadata-back-files",
+                        "Atrás",
+                        None,
+                        ButtonKind::Ghost,
+                        false,
+                        cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                            this.metadata_back_to_files(cx);
+                        }),
+                    ))
                     .child(
                         div()
-                            .text_size(px(12.0))
+                            .text_size(px(11.0))
                             .text_color(theme::text_secondary())
-                            .child("Escaneando carpeta…"),
+                            .truncate()
+                            .child(format!(
+                                "{total} archivo(s) en {}",
+                                if self.metadata_scan_path.is_empty() {
+                                    "la carpeta".to_string()
+                                } else {
+                                    self.metadata_scan_path.clone()
+                                }
+                            )),
                     ),
-            );
-        } else if self.metadata_files.is_empty() {
-            content = content.child(
+            )
+            .child(
                 div()
                     .flex()
-                    .flex_col()
+                    .flex_row()
                     .items_center()
-                    .gap(px(8.0))
-                    .p(px(32.0))
-                    .rounded(px(theme::CONTAINER_RADIUS))
-                    .bg(theme::surface())
-                    .border_1()
-                    .border_color(theme::border())
-                    .child(svg_icon(icons::MUSIC, 28.0, theme::text_disabled()))
-                    .child(
-                        div()
-                            .text_size(px(13.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme::text())
-                            .child("Escanea una carpeta de audio"),
-                    )
-                    .child(hint(
-                        "Soporta .mp3, .m4a, .flac, .ogg, .wav, .wma y .aac. Luego elige candidatos y escribe tags.",
+                    .gap(px(6.0))
+                    .child(button(
+                        "metadata-toggle-expanded",
+                        if expanded {
+                            "Contraer lista"
+                        } else {
+                            "Expandir lista"
+                        },
+                        None,
+                        ButtonKind::Secondary,
+                        false,
+                        cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                            this.metadata_toggle_expanded(cx);
+                        }),
+                    ))
+                    .child(button(
+                        "metadata-toggle-reorder",
+                        if reorder_enabled {
+                            "Reordenar: activado"
+                        } else {
+                            "Reordenar: desactivado"
+                        },
+                        None,
+                        ButtonKind::Secondary,
+                        false,
+                        cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                            this.metadata_toggle_reorder(cx);
+                        }),
                     )),
             );
-        } else {
-            content = content.child(self.render_metadata_list(cx));
-            content = content.child(self.render_metadata_queue(cx));
+
+        let mut list = div().w_full().flex().flex_col().gap(px(8.0)).child(header_row);
+
+        if !expanded {
+            // Búsqueda local por nombre.
+            let mut search_row = div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(svg_icon(icons::SEARCH, 14.0, theme::text_disabled()))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .child(self.metadata_query_input.clone()),
+                );
+            if !query_value.is_empty() {
+                search_row = search_row.child(button(
+                    "metadata-clear-query",
+                    "Limpiar",
+                    Some(icons::CLOSE),
+                    ButtonKind::Ghost,
+                    false,
+                    cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                        this.metadata_query_input
+                            .update(cx, |input, cx| input.set_value(String::new(), cx));
+                        this.metadata_query.clear();
+                        this.metadata_page = 0;
+                        this.metadata_display_order = None;
+                        cx.notify();
+                    }),
+                ));
+            }
+            list = list.child(search_row);
+
+            // Barra de orden con flechas y botón explícito asc/desc.
+            let sort_button = |label: &'static str, sort_by: FileSortBy, active: bool| {
+                let dir_suffix = if active {
+                    match self.metadata_sort_dir {
+                        SortDir::Asc => " ▲",
+                        SortDir::Desc => " ▼",
+                    }
+                } else {
+                    ""
+                };
+                button(
+                    format!("metadata-sort-{sort_by:?}"),
+                    format!("{label}{dir_suffix}"),
+                    None,
+                    if active {
+                        ButtonKind::Tonal
+                    } else {
+                        ButtonKind::Ghost
+                    },
+                    false,
+                    cx.listener(move |this: &mut Self, _: &ClickEvent, _window, cx| {
+                        this.metadata_set_sort(sort_by, cx);
+                    }),
+                )
+            };
+            let mut sort_row = div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.0))
+                .child(section_label("ORDENAR"))
+                .child(sort_button(
+                    "Nombre",
+                    FileSortBy::Name,
+                    self.metadata_sort_by == FileSortBy::Name,
+                ))
+                .child(sort_button(
+                    "Fecha agregada",
+                    FileSortBy::Added,
+                    self.metadata_sort_by == FileSortBy::Added,
+                ))
+                .child(sort_button(
+                    "Fecha modificada",
+                    FileSortBy::Modified,
+                    self.metadata_sort_by == FileSortBy::Modified,
+                ))
+                .child(sort_button(
+                    "Tamaño",
+                    FileSortBy::Size,
+                    self.metadata_sort_by == FileSortBy::Size,
+                ));
+            if has_m3u {
+                sort_row = sort_row.child(sort_button(
+                    "M3U",
+                    FileSortBy::M3u,
+                    self.metadata_sort_by == FileSortBy::M3u,
+                ));
+            }
+            sort_row = sort_row.child(button(
+                "metadata-sort-direction",
+                match self.metadata_sort_dir {
+                    SortDir::Asc => "Ascendente ▲",
+                    SortDir::Desc => "Descendente ▼",
+                },
+                Some(match self.metadata_sort_dir {
+                    SortDir::Asc => icons::CHEVRON_UP,
+                    SortDir::Desc => icons::CHEVRON_DOWN,
+                }),
+                ButtonKind::Secondary,
+                false,
+                cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                    this.metadata_toggle_sort_dir(cx);
+                }),
+            ));
+            list = list.child(sort_row);
+
+            // Seleccionar página / todo filtrado / limpiar.
+            let mut selection_row = div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.0))
+                .child(button(
+                    "metadata-select-page",
+                    if all_page_selected {
+                        "Deseleccionar página"
+                    } else {
+                        "Seleccionar página"
+                    },
+                    None,
+                    ButtonKind::Ghost,
+                    visible.is_empty(),
+                    {
+                        let page_indices = visible.clone();
+                        cx.listener(move |this: &mut Self, _: &ClickEvent, _window, cx| {
+                            this.metadata_select_page(&page_indices, cx);
+                        })
+                    },
+                ));
+            if ordered_len > page_size {
+                let all_indices = ordered.clone();
+                selection_row = selection_row.child(button(
+                    "metadata-select-all",
+                    format!(
+                        "{} ({})",
+                        if all_files_selected {
+                            "Deseleccionar todo"
+                        } else {
+                            "Seleccionar todo"
+                        },
+                        ordered_len
+                    ),
+                    None,
+                    ButtonKind::Ghost,
+                    false,
+                    cx.listener(move |this: &mut Self, _: &ClickEvent, _window, cx| {
+                        this.metadata_select_page(&all_indices, cx);
+                    }),
+                ));
+            }
+            if some_selected {
+                selection_row = selection_row.child(button(
+                    "metadata-clear-selection",
+                    "Limpiar selección",
+                    None,
+                    ButtonKind::Ghost,
+                    false,
+                    cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                        this.metadata_deselect_all(cx);
+                    }),
+                ));
+            }
+            if some_selected {
+                selection_row = selection_row.child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(theme::text_secondary())
+                        .child(format!("{selected_count} seleccionado(s)")),
+                );
+            }
+            list = list.child(selection_row);
         }
 
-        div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h(px(0.0))
-            .w_full()
-            .child(header)
-            .child(content)
-            .into_any_element()
-    }
-
-    fn render_metadata_list(&mut self, cx: &mut Context<Self>) -> Div {
-        let total = self.metadata_files.len();
-        let ordered = metadata_queue::filtered_sorted_indices(
-            &self.metadata_files,
-            &self.metadata_query,
-            self.metadata_sort_by,
-            self.metadata_sort_dir,
-            self.metadata_m3u_names().as_deref(),
-        );
-        let page_size = self.metadata_page_size as usize;
-        let total_pages = if total == 0 { 1 } else { ordered.len().div_ceil(page_size) };
-        let current_page = self.metadata_page.min(total_pages.saturating_sub(1));
-        let start = current_page.saturating_mul(page_size);
-        let end = (start + page_size).min(ordered.len());
-        let visible: Vec<usize> = ordered[start..end].to_vec();
-
-        let sort_button = |label: &'static str, sort_by: FileSortBy, active: bool| {
-            button(
-                format!("metadata-sort-{sort_by:?}"),
-                label,
-                None,
-                ButtonKind::Ghost,
-                active,
-                cx.listener(move |this: &mut Self, _: &ClickEvent, _window, cx| {
-                    this.metadata_set_sort(sort_by, cx);
-                }),
-            )
-        };
-
-        let sort_row = div()
-            .flex()
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .gap(px(6.0))
-            .child(section_label("ORDENAR POR"))
-            .child(sort_button("Nombre", FileSortBy::Name, self.metadata_sort_by == FileSortBy::Name))
-            .child(sort_button("Fecha agregada", FileSortBy::Added, self.metadata_sort_by == FileSortBy::Added))
-            .child(sort_button("Fecha modificada", FileSortBy::Modified, self.metadata_sort_by == FileSortBy::Modified))
-            .child(sort_button("Tamaño", FileSortBy::Size, self.metadata_sort_by == FileSortBy::Size))
-            .child(sort_button("M3U", FileSortBy::M3u, self.metadata_sort_by == FileSortBy::M3u));
-
+        // Filas.
         let mut rows: Vec<AnyElement> = Vec::with_capacity(visible.len());
-        for &queue_index in &visible {
-            let entry = &self.metadata_queue.entries[queue_index];
-            let selected = self.metadata_queue.current_index == queue_index;
-            let status_color = match entry.status {
-                QueueEntryStatus::Completed => Tone::Success,
-                QueueEntryStatus::Skipped => Tone::Neutral,
-                QueueEntryStatus::Error => Tone::Error,
-                QueueEntryStatus::Deferred => Tone::Warning,
-                QueueEntryStatus::Analyzing => Tone::Neutral,
-                _ => Tone::Warning,
+        for &file_index in &visible {
+            let Some(file) = self.metadata_files.get(file_index) else {
+                continue;
             };
-            let best = metadata_queue::best_candidate_index(&entry.matches, entry.selected_index);
-            let best_label = best.map(|i| {
-                let c = &entry.matches[i];
-                format!("{:.0}%", c.confidence_or_zero() * 100.0)
-            });
-            let row_for_click = queue_index;
+            let selected = self.metadata_selected.contains(&file_index);
+            let position = positions.get(&file_index).copied();
+            let is_drop_target = reorder_enabled
+                && self.metadata_reorder_over == Some(
+                    self.metadata_visible_position(file_index).unwrap_or(usize::MAX),
+                );
             rows.push(
                 div()
-                    .id(SharedString::from(format!("metadata-file-{queue_index}")))
+                    .id(SharedString::from(format!("metadata-file-{file_index}")))
                     .w_full()
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap(px(10.0))
-                    .p(px(9.0))
+                    .p(if expanded { px(12.0) } else { px(9.0) })
                     .rounded(px(theme::CONTROL_RADIUS))
                     .border_1()
-                    .border_color(if selected {
+                    .border_color(if is_drop_target {
+                        theme::accent()
+                    } else if selected {
                         theme::accent().opacity(0.55)
                     } else {
                         theme::border()
                     })
-                    .bg(if selected {
+                    .bg(if is_drop_target {
+                        theme::accent().opacity(0.12)
+                    } else if selected {
                         theme::accent_soft()
                     } else {
                         theme::surface()
                     })
                     .cursor_pointer()
-                    .on_click(
-                        cx.listener(move |this: &mut Self, _: &ClickEvent, _window, cx| {
-                            this.metadata_select_file(row_for_click, cx);
+                    .hover(|style| style.border_color(theme::accent().opacity(0.35)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this: &mut Self, _: &MouseDownEvent, _window, cx| {
+                            this.metadata_begin_drag_select(file_index, cx);
                         }),
                     )
+                    .on_mouse_move(cx.listener(
+                        move |this: &mut Self, _: &MouseMoveEvent, _window, cx| {
+                            this.metadata_drag_over(file_index, cx);
+                        },
+                    ))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this: &mut Self, _: &MouseUpEvent, _window, cx| {
+                            this.metadata_end_drag(cx);
+                        }),
+                    )
+                    .on_mouse_up_out(
+                        MouseButton::Left,
+                        cx.listener(|this: &mut Self, _: &MouseUpEvent, _window, cx| {
+                            this.metadata_end_drag(cx);
+                        }),
+                    )
+                    .when_some(position, |el, position| {
+                        el.child(
+                            div()
+                                .flex_shrink_0()
+                                .size(px(20.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(10.0))
+                                .bg(theme::accent())
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(theme::bg())
+                                .child(format!("#{position}")),
+                        )
+                    })
                     .child(
                         div()
                             .size(px(18.0))
@@ -866,11 +2284,7 @@ impl SoniqApp {
                             } else {
                                 theme::color(0x3A3F46)
                             })
-                            .bg(if selected {
-                                theme::accent()
-                            } else {
-                                theme::bg()
-                            })
+                            .bg(if selected { theme::accent() } else { theme::bg() })
                             .flex()
                             .items_center()
                             .justify_center()
@@ -878,68 +2292,51 @@ impl SoniqApp {
                                 el.child(svg_icon(icons::CHECK, 11.0, theme::bg()))
                             }),
                     )
+                    .child(thumbnail(
+                        file_cover_hint(&self.metadata_queue, &file.path).as_deref(),
+                        32.0,
+                    ))
                     .child(
                         div()
-                            .w(px(30.0))
-                            .flex_shrink_0()
-                            .text_size(px(10.0))
-                            .text_color(theme::text_disabled())
-                            .whitespace_nowrap()
-                            .child(format!("{}", queue_index + 1)),
-                    )
-                    .child(thumbnail(None::<&str>, 32.0))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(1.0))
                             .flex_1()
                             .min_w(px(0.0))
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme::text())
-                                    .truncate()
-                                    .child(entry.file.name.clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(10.0))
-                                    .text_color(theme::text_secondary())
-                                    .truncate()
-                                    .child(entry.status.label()),
-                            ),
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::text())
+                            .truncate()
+                            .child(file.name.clone()),
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
                             .text_size(px(10.5))
                             .text_color(theme::text_secondary())
                             .whitespace_nowrap()
-                            .child(best_label.unwrap_or_else(|| "–".to_string())),
+                            .child(format_file_size(file.size_bytes)),
                     )
                     .child(
-                        badge(entry.status.label(), status_color),
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(10.5))
+                            .text_color(theme::text_secondary())
+                            .whitespace_nowrap()
+                            .child(format_list_date(file.mtime_ms)),
                     )
                     .into_any_element(),
             );
         }
 
-        let mut list = div()
-            .flex()
-            .flex_col()
-            .gap(px(4.0))
-            .child(sort_row)
-            .child(div().flex().flex_col().gap(px(4.0)).children(rows));
-
         if visible.is_empty() && !self.metadata_files.is_empty() {
-            list = list.child(hint("No hay archivos que coincidan con la búsqueda."));
+            list = list.child(hint(format!(
+                "No hay archivos que coincidan con la búsqueda «{}».",
+                query_value
+            )));
+        } else {
+            list = list.child(div().flex().flex_col().gap(px(4.0)).children(rows));
         }
 
-        // Paginación.
-        let showing_from = start + 1;
-        let showing_to = end;
-        let paginator = div()
+        // Pie: resumen, paginación (solo si hay más de una página) y tamaño inline.
+        let footer = div()
             .w_full()
             .flex()
             .flex_row()
@@ -947,12 +2344,16 @@ impl SoniqApp {
             .items_center()
             .justify_between()
             .gap(px(8.0))
-            .pt(px(4.0))
+            .pt(px(2.0))
             .child(
                 div()
                     .text_size(px(10.5))
                     .text_color(theme::text_disabled())
-                    .child(format!("Mostrando {showing_from}–{showing_to} de {}", ordered.len())),
+                    .child(if ordered.is_empty() {
+                        format!("0 de {total}")
+                    } else {
+                        format!("Mostrando {}–{} de {}", start + 1, end, ordered.len())
+                    }),
             )
             .child(
                 div()
@@ -960,6 +2361,34 @@ impl SoniqApp {
                     .flex_row()
                     .items_center()
                     .gap(px(8.0))
+                    .when(total_pages > 1, |el| {
+                        el.child(button(
+                            "metadata-prev-page",
+                            "Anterior",
+                            None,
+                            ButtonKind::Ghost,
+                            current_page == 0,
+                            cx.listener(move |this: &mut Self, _: &ClickEvent, _window, cx| {
+                                this.metadata_prev_page(cx);
+                            }),
+                        ))
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(theme::text_secondary())
+                                .child(format!("{} / {}", current_page + 1, total_pages)),
+                        )
+                        .child(button(
+                            "metadata-next-page",
+                            "Siguiente",
+                            None,
+                            ButtonKind::Ghost,
+                            current_page + 1 >= total_pages,
+                            cx.listener(move |this: &mut Self, _: &ClickEvent, _window, cx| {
+                                this.metadata_next_page(cx);
+                            }),
+                        ))
+                    })
                     .child(section_label("POR PÁGINA"))
                     .child(
                         div()
@@ -975,170 +2404,844 @@ impl SoniqApp {
                         cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
                             this.metadata_apply_page_size(cx);
                         }),
-                    ))
-                    .child(button(
-                        "metadata-prev-page",
-                        "Anterior",
-                        None,
-                        ButtonKind::Ghost,
-                        current_page == 0,
-                        cx.listener(move |this: &mut Self, _: &ClickEvent, _window, cx| {
-                            this.metadata_prev_page(cx);
-                        }),
-                    ))
-                    .child(
-                        div()
-                            .text_size(px(10.5))
-                            .text_color(theme::text_secondary())
-                            .child(format!("{} / {}", current_page + 1, total_pages)),
-                    )
-                    .child(button(
-                        "metadata-next-page",
-                        "Siguiente",
-                        None,
-                        ButtonKind::Ghost,
-                        current_page + 1 >= total_pages,
-                        cx.listener(move |this: &mut Self, _: &ClickEvent, _window, cx| {
-                            this.metadata_next_page(cx);
-                        }),
                     )),
             );
+        list = list.child(footer);
+
+        // Barra de acciones: procesar selección + aplicar orden (selección / M3U).
+        let mut actions = div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.0))
+            .child(button(
+                "metadata-start-queue",
+                if some_selected {
+                    format!("Procesar {selected_count} archivo(s)")
+                } else {
+                    "Selecciona archivos para procesar".to_string()
+                },
+                Some(icons::PLAY),
+                ButtonKind::Primary,
+                !some_selected,
+                cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                    this.metadata_start_queue(cx);
+                }),
+            ))
+            .child(button(
+                "metadata-apply-order",
+                if applying_selection {
+                    "Aplicando…".to_string()
+                } else {
+                    format!("Aplicar orden ({ordered_selection_count})")
+                },
+                Some(icons::SYNC),
+                ButtonKind::Secondary,
+                ordered_selection_count == 0 || order_applying.is_some(),
+                cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                    this.metadata_apply_order_selection(cx);
+                }),
+            ));
+        if has_m3u {
+            actions = actions.child(button(
+                "metadata-apply-m3u",
+                if applying_m3u {
+                    "Aplicando M3U…".to_string()
+                } else {
+                    "Aplicar orden M3U".to_string()
+                },
+                Some(icons::SYNC),
+                ButtonKind::Secondary,
+                self.metadata_files.is_empty() || order_applying.is_some(),
+                cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                    this.metadata_apply_m3u_order(cx);
+                }),
+            ));
+        }
+        if order_applying.is_some() {
+            actions = actions.child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(theme::text_secondary())
+                    .child("Aplicando orden mtime…"),
+            );
+        }
+        list = list.child(actions);
 
         div()
             .w_full()
             .flex()
             .flex_col()
-            .gap(px(10.0))
-            .child(
-                div()
-                    .text_size(px(9.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme::text_disabled())
-                    .child(format!("ARCHIVOS ({total})")),
-            )
-            .child(list)
-            .child(paginator)
-            .into()
-    }
-
-    fn render_metadata_queue(&mut self, cx: &mut Context<Self>) -> Div {
-        let current = self.metadata_queue.current().cloned();
-        let done = self.metadata_queue.is_done();
-        let completed = self.metadata_queue.completed_count();
-        let total = self.metadata_queue.len();
-
-        let auto_write_enabled = self.metadata_settings.auto_write_enabled;
-        let auto_write_paused = self.metadata_queue.auto_write_paused;
-        let decision = current
-            .as_ref()
-            .map(|_| self.metadata_queue.auto_write_decision(&self.metadata_settings))
-            .unwrap_or(AutoWriteDecision::Wait);
-
-        let mut queue_card = div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(px(10.0))
-            .p(px(16.0))
+            .gap(px(8.0))
+            .p(px(14.0))
             .rounded(px(theme::CONTAINER_RADIUS))
             .bg(theme::surface())
             .border_1()
             .border_color(theme::border())
+            .child(section_label(&format!("ARCHIVOS ({total})")))
+            .child(list)
+            .into()
+    }
+
+    fn render_metadata_done(&mut self, cx: &mut Context<Self>) -> Div {
+        let completed = self.metadata_queue.completed_count();
+        let total = self.metadata_queue.len();
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(10.0))
+            .py(px(64.0))
+            .child(svg_icon(icons::CHECK, 32.0, theme::positive()))
             .child(
                 div()
-                    .text_size(px(9.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme::text_disabled())
-                    .child(format!("COLA DE PROCESAMIENTO ({completed}/{total})")),
+                    .text_size(px(14.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::text())
+                    .child("Todo procesado"),
             )
+            .child(hint(format!(
+                "{completed} de {total} archivo(s) completados u omitidos."
+            )))
+            .child(button(
+                "metadata-back-to-files",
+                "Volver a archivos",
+                Some(icons::FOLDER),
+                ButtonKind::Secondary,
+                false,
+                cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                    this.metadata_back_to_files(cx);
+                }),
+            ))
+    }
+
+    fn render_metadata_processing(&mut self, cx: &mut Context<Self>) -> Div {
+        let total = self.metadata_queue.len();
+        let index = self.metadata_queue.current_index;
+        let current = self.metadata_queue.current().cloned();
+        let auto_write_enabled = self.metadata_settings.auto_write_enabled;
+        let auto_write_paused = self.metadata_queue.auto_write_paused;
+        let threshold = self.metadata_settings.auto_write_threshold;
+        let auto_writing = self.metadata_auto_writing;
+        let auto_write_error = self.metadata_auto_write_error.clone();
+
+        let mut card = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .p(px(16.0))
+            .rounded(px(theme::CONTAINER_RADIUS))
+            .bg(theme::surface())
+            .border_1()
+            .border_color(theme::border());
+
+        let Some(entry) = current else {
+            return card.child(hint("No hay entradas en la cola."));
+        };
+
+        // Cabecera con progreso y volver a archivos.
+        let progress = if total > 0 {
+            ((index + 1) as f32 / total as f32 * 100.0).clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        let header_row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
             .child(
                 div()
                     .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(button(
-                        "metadata-auto-write",
-                        if auto_write_enabled {
-                            "Auto-write activado"
-                        } else {
-                            "Auto-write desactivado"
-                        },
-                        None,
-                        ButtonKind::Secondary,
-                        false,
-                        cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
-                            this.metadata_toggle_auto_write(cx);
-                        }),
-                    ))
-                    .child(button(
-                        "metadata-pause-auto-write",
-                        if auto_write_paused {
-                            "Reanudar auto-write"
-                        } else {
-                            "Pausar auto-write"
-                        },
-                        None,
-                        ButtonKind::Secondary,
-                        false,
-                        cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
-                            this.metadata_pause_auto_write(cx);
-                        }),
-                    ))
-                    .child(button(
-                        "metadata-apply-order",
-                        "Aplicar orden mtime",
-                        Some(icons::SYNC),
-                        ButtonKind::Secondary,
-                        total == 0,
-                        cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
-                            this.metadata_apply_order_selection(cx);
-                        }),
-                    )),
+                    .flex_col()
+                    .gap(px(2.0))
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::text())
+                                    .child(format!("Canción {} de {}", index + 1, total)),
+                            )
+                            .child(badge(entry.status.label(), status_tone(entry.status))),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(theme::text_secondary())
+                            .truncate()
+                            .child(entry.file.name.clone()),
+                    ),
+            )
+            .child(button(
+                "metadata-back-to-files-top",
+                "Volver a archivos",
+                None,
+                ButtonKind::Ghost,
+                false,
+                cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                    this.metadata_back_to_files(cx);
+                }),
+            ));
+        let progress_bar = div()
+            .w_full()
+            .h(px(4.0))
+            .rounded(px(2.0))
+            .bg(theme::elevated())
+            .child(
+                div()
+                    .h_full()
+                    .w(gpui::relative(progress / 100.0))
+                    .rounded(px(2.0))
+                    .bg(theme::accent()),
             );
+        card = card.child(header_row).child(progress_bar);
 
-        if done {
-            queue_card = queue_card.child(
+        // Barra de auto-write (pausa + estado).
+        let mut auto_row = div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.0))
+            .p(px(10.0))
+            .rounded(px(theme::CONTROL_RADIUS))
+            .bg(theme::elevated())
+            .border_1()
+            .border_color(theme::border())
+            .child(button(
+                "metadata-pause-auto-write",
+                if auto_write_paused {
+                    "Reanudar auto-write"
+                } else {
+                    "Pausar auto-write"
+                },
+                Some(if auto_write_paused {
+                    icons::PLAY
+                } else {
+                    icons::PAUSE
+                }),
+                if auto_write_paused {
+                    ButtonKind::Primary
+                } else {
+                    ButtonKind::Secondary
+                },
+                false,
+                cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                    this.metadata_pause_auto_write(cx);
+                }),
+            ))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(180.0))
+                    .text_size(px(10.5))
+                    .text_color(theme::text_secondary())
+                    .whitespace_normal()
+                    .child(if auto_write_paused {
+                        "Auto-write pausado — los candidatos sobre el umbral esperan tu revisión."
+                            .to_string()
+                    } else if auto_write_enabled {
+                        format!(
+                            "Auto-write activo — mejor candidato > {}% con portada, título, artista y álbum.",
+                            threshold
+                        )
+                    } else {
+                        "Auto-write desactivado en Ajustes — elige candidato manualmente."
+                            .to_string()
+                    }),
+            );
+        if auto_writing {
+            auto_row = auto_row.child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap(px(6.0))
-                    .p(px(10.0))
-                    .rounded(px(theme::CONTROL_RADIUS))
-                    .bg(theme::positive().opacity(0.10))
-                    .border_1()
-                    .border_color(theme::positive().opacity(0.30))
-                    .child(svg_icon(icons::CHECK, 14.0, theme::positive()))
+                    .child(svg_icon(icons::SYNC, 13.0, theme::accent()))
                     .child(
                         div()
-                            .text_size(px(11.5))
-                            .text_color(theme::positive())
-                            .child("Todo procesado"),
+                            .text_size(px(11.0))
+                            .text_color(theme::accent())
+                            .child("Escribiendo…"),
                     ),
             );
-            return queue_card;
+        }
+        // Toggle opcional de auto-write (además de Ajustes).
+        auto_row = auto_row.child(button(
+            "metadata-auto-write",
+            if auto_write_enabled {
+                "Auto-write: ON"
+            } else {
+                "Auto-write: OFF"
+            },
+            None,
+            ButtonKind::Ghost,
+            false,
+            cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                this.metadata_toggle_auto_write(cx);
+            }),
+        ));
+        card = card.child(auto_row);
+        if let Some(error) = auto_write_error {
+            card = card.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .p(px(8.0))
+                    .rounded(px(theme::CONTROL_RADIUS))
+                    .bg(theme::warning().opacity(0.10))
+                    .border_1()
+                    .border_color(theme::warning().opacity(0.30))
+                    .child(svg_icon(icons::ALERT, 13.0, theme::warning()))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(theme::warning())
+                            .whitespace_normal()
+                            .child(error),
+                    ),
+            );
         }
 
-        let Some(entry) = current.as_ref() else {
-            return queue_card.child(hint("No hay entradas en la cola."));
-        };
-
-        // Mejor candidato y decisión de auto-write.
-        let best = metadata_queue::best_candidate_index(&entry.matches, entry.selected_index);
-        let auto_write_candidate = best.and_then(|i| {
-            if metadata_queue::pick_auto_write_index(&entry.matches, self.metadata_settings.auto_write_threshold as f64).map(|j| j == i).unwrap_or(false) {
-                Some(i)
-            } else {
-                None
-            }
-        });
-
-        let decision_row = match decision {
-            AutoWriteDecision::Write { candidate_index } => {
-                let c = &entry.matches[candidate_index];
+        let analyzing = entry.status == QueueEntryStatus::Analyzing && entry.matches.is_empty();
+        let no_matches = entry.matches.is_empty() && entry.selected_index.is_none();
+        if analyzing {
+            card = card.child(
                 div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(8.0))
+                    .py(px(32.0))
+                    .child(svg_icon(icons::SYNC, 22.0, theme::accent()))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(theme::text_secondary())
+                            .child("Buscando candidatos en Apple Music, Deezer y Spotify…"),
+                    ),
+            );
+            card = card.child(self.render_processing_footer_buttons(&entry, cx, false));
+        } else if no_matches {
+            card = card.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(6.0))
+                    .py(px(24.0))
+                    .child(svg_icon(icons::MUSIC, 22.0, theme::text_disabled()))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(theme::text_secondary())
+                            .child("No se encontraron candidatos"),
+                    )
+                    .when_some(entry.error.clone(), |el, error| {
+                        el.child(hint(error))
+                    }),
+            );
+            card = card.child(self.render_select_none_and_spotify(cx, true));
+            card = card.child(self.render_processing_footer_buttons(&entry, cx, false));
+        } else if entry.selected_index.is_none() {
+            card = card.child(self.render_metadata_candidates(&entry, cx));
+            card = card.child(self.render_select_none_and_spotify(cx, false));
+            card = card.child(self.render_processing_footer_buttons(&entry, cx, false));
+        } else {
+            card = card.child(self.render_metadata_form(&entry, cx));
+            card = card.child(self.render_processing_footer_buttons(&entry, cx, true));
+            if let Some(error) = self.metadata_write_error.clone() {
+                card = card.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .p(px(8.0))
+                        .rounded(px(theme::CONTROL_RADIUS))
+                        .bg(theme::error().opacity(0.10))
+                        .border_1()
+                        .border_color(theme::error().opacity(0.30))
+                        .child(svg_icon(icons::ALERT, 13.0, theme::error()))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(theme::error())
+                                .whitespace_normal()
+                                .child(error),
+                        ),
+                );
+            }
+        }
+        card
+    }
+
+    fn render_select_none_and_spotify(&mut self, cx: &mut Context<Self>, no_matches: bool) -> Div {
+        let spotify_value = self.metadata_spotify_input.read(cx).value().trim().to_string();
+        let spotify_loading = self.metadata_spotify_loading;
+        let mut row = div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(220.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(svg_icon(icons::SEARCH, 13.0, theme::text_disabled()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(self.metadata_spotify_input.clone()),
+                    )
+                    .child(button(
+                        "metadata-spotify",
+                        if spotify_loading {
+                            "Buscando…"
+                        } else {
+                            "Buscar Spotify"
+                        },
+                        None,
+                        ButtonKind::Secondary,
+                        spotify_value.is_empty() || spotify_loading,
+                        cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                            this.metadata_spotify_lookup(cx);
+                        }),
+                    )),
+            );
+        row = row.child(button(
+            "metadata-select-none",
+            "Ninguno – editar manualmente",
+            None,
+            ButtonKind::Secondary,
+            !no_matches && self.metadata_prepare_loading,
+            cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                this.metadata_select_none(cx);
+            }),
+        ));
+        row
+    }
+
+    fn render_processing_footer_buttons(
+        &mut self,
+        entry: &MetadataQueueEntry,
+        cx: &mut Context<Self>,
+        editing_form: bool,
+    ) -> Div {
+        let can_go_back = self.metadata_queue.current_index > 0;
+        let is_last = self.metadata_queue.current_index + 1 >= self.metadata_queue.len();
+        let writing = self.metadata_write_loading;
+        let direct_writing = self.metadata_direct_writing.is_some();
+        let prepare_loading = self.metadata_prepare_loading;
+        let busy = writing || direct_writing;
+        let selected_candidate = entry.selected_candidate().is_some();
+        let mut row = div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.0));
+        if can_go_back {
+            row = row.child(button(
+                "metadata-go-back",
+                "Anterior",
+                None,
+                ButtonKind::Secondary,
+                busy,
+                cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                    this.metadata_go_back(cx);
+                }),
+            ));
+        }
+        if editing_form {
+            row = row.child(button(
+                "metadata-rescan",
+                if prepare_loading {
+                    "Re-escaneando…"
+                } else {
+                    "Re-escanear"
+                },
+                Some(icons::SYNC),
+                ButtonKind::Secondary,
+                busy || prepare_loading,
+                cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                    this.metadata_rescan_current(cx);
+                }),
+            ));
+            if selected_candidate {
+                row = row.child(button(
+                    "metadata-lyrics",
+                    if self.metadata_lyrics_loading {
+                        "Buscando letras…"
+                    } else {
+                        "Re-consultar letras"
+                    },
+                    Some(icons::MUSIC),
+                    ButtonKind::Secondary,
+                    busy || self.metadata_lyrics_loading,
+                    cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                        this.metadata_refetch_lyrics(cx);
+                    }),
+                ));
+                row = row.child(button(
+                    "metadata-deezer",
+                    if self.metadata_deezer_loading {
+                        "Consultando Deezer…"
+                    } else {
+                        "Detalles Deezer"
+                    },
+                    Some(icons::DATABASE),
+                    ButtonKind::Secondary,
+                    busy || self.metadata_deezer_loading,
+                    cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                        this.metadata_enrich_deezer(cx);
+                    }),
+                ));
+            }
+            row = row.child(button(
+                "metadata-write-and-next",
+                if writing {
+                    "Escribiendo…".to_string()
+                } else if is_last {
+                    "Escribir metadatos".to_string()
+                } else {
+                    "Escribir y siguiente".to_string()
+                },
+                Some(icons::APPROVE),
+                ButtonKind::Primary,
+                busy,
+                cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                    this.start_metadata_write_current(cx);
+                }),
+            ));
+        }
+        row = row.child(div().flex_1());
+        row = row.child(button(
+            "metadata-skip",
+            "Saltar",
+            None,
+            ButtonKind::Secondary,
+            busy,
+            cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                this.metadata_skip_current(cx);
+            }),
+        ));
+        row
+    }
+
+    fn render_metadata_candidates(
+        &mut self,
+        entry: &MetadataQueueEntry,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut card = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(section_label("SELECCIONA UN CANDIDATO"))
+                    .when(self.metadata_prepare_loading, |el| {
+                        el.child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(theme::accent())
+                                .child("Preparando edición…"),
+                        )
+                    }),
+            );
+        if entry.matches.is_empty() {
+            card = card.child(hint(
+                "No se encontraron candidatos. Usa «Ninguno – editar manualmente» o busca por ID/URL de Spotify.",
+            ));
+            return card;
+        }
+        let best = metadata_queue::best_candidate_index(&entry.matches, entry.selected_index);
+        let expanded_index = self.metadata_expanded_candidate;
+        let busy = self.metadata_prepare_loading || self.metadata_direct_writing.is_some();
+        let mut rows: Vec<AnyElement> = Vec::with_capacity(entry.matches.len());
+        for (index, candidate) in entry.matches.iter().enumerate() {
+            let is_best = best == Some(index);
+            let is_expanded = expanded_index == Some(index);
+            let is_direct_writing = self.metadata_direct_writing == Some(index);
+            let score_pct = candidate.confidence_or_zero() * 100.0;
+            let provider = provider_label(candidate.source.as_str());
+            let cover = candidate.cover_url.as_deref();
+            let mut meta = div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.0))
+                .child(badge(provider, Tone::Neutral))
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(if is_best {
+                            theme::positive()
+                        } else {
+                            theme::text_secondary()
+                        })
+                        .child(format!("{:.0}%", score_pct)),
+                );
+            if is_best {
+                meta = meta.child(badge("Mejor", Tone::Success));
+                match entry.auto_lyrics_status {
+                    AutoLyricsStatus::Loading => {
+                        meta = meta.child(badge("Letras: buscando…", Tone::Warning));
+                    }
+                    AutoLyricsStatus::Found => {
+                        let label = entry
+                            .prepared_lyrics_provider
+                            .clone()
+                            .map(|provider| format!("Letras: {provider}"))
+                            .unwrap_or_else(|| "Letras: listas".to_string());
+                        meta = meta.child(badge(label, Tone::Success));
+                    }
+                    AutoLyricsStatus::NotFound => {
+                        meta = meta.child(badge("Sin letras", Tone::Neutral));
+                    }
+                    AutoLyricsStatus::Idle => {}
+                }
+            }
+            if candidate.duration_ms > 0 {
+                meta = meta.child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(theme::text_secondary())
+                        .child(crate::format_minutes_seconds(candidate.duration_ms)),
+                );
+            }
+            meta = meta.child(div().flex_1());
+            meta = meta.child(button(
+                format!("metadata-candidate-expand-{index}"),
+                if is_expanded { "Ocultar" } else { "Detalles" },
+                Some(if is_expanded {
+                    icons::CHEVRON_UP
+                } else {
+                    icons::CHEVRON_DOWN
+                }),
+                ButtonKind::Ghost,
+                false,
+                cx.listener(move |this: &mut Self, _: &ClickEvent, _window, cx| {
+                    this.metadata_stack_controls_from_candidates(index, cx);
+                }),
+            ));
+
+            let mut details_text = format!("{} — {}", candidate.artist, candidate.title);
+            if !candidate.album.is_empty() {
+                details_text.push_str(&format!(" · {}", candidate.album));
+            }
+            if let Some(year) = candidate.year {
+                details_text.push_str(&format!(" · {year}"));
+            }
+            let mut row = div()
+                .id(SharedString::from(format!("metadata-candidate-{index}")))
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .p(px(10.0))
+                .rounded(px(theme::CONTROL_RADIUS))
+                .bg(if is_best {
+                    theme::positive().opacity(0.08)
+                } else {
+                    theme::bg()
+                })
+                .border_1()
+                .border_color(if is_best {
+                    theme::positive().opacity(0.45)
+                } else {
+                    theme::border()
+                })
+                .child(meta)
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(thumbnail(cover, 44.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .text_size(px(11.5))
+                                .text_color(theme::text())
+                                .whitespace_normal()
+                                .child(details_text),
+                        ),
+                );
+            if is_expanded {
+                let mut detail_rows: Vec<(&str, String)> = Vec::new();
+                if let Some(value) = candidate.album_artist.as_ref().filter(|v| !v.trim().is_empty()) {
+                    detail_rows.push(("Álbum artista", value.clone()));
+                }
+                if let Some(value) = candidate.genre.as_ref().filter(|v| !v.trim().is_empty()) {
+                    detail_rows.push(("Género", value.clone()));
+                }
+                if let Some(value) = candidate.track_number {
+                    detail_rows.push(("Track", value.to_string()));
+                }
+                if let Some(value) = candidate.disc_number {
+                    detail_rows.push(("Disc", value.to_string()));
+                }
+                if let Some(value) = candidate.isrc.as_ref().filter(|v| !v.trim().is_empty()) {
+                    detail_rows.push(("ISRC", value.clone()));
+                }
+                if let Some(value) = candidate.composer.as_ref().filter(|v| !v.trim().is_empty()) {
+                    detail_rows.push(("Compositor", value.clone()));
+                }
+                if let Some(value) = candidate.source_id.as_ref().filter(|v| !v.trim().is_empty()) {
+                    detail_rows.push(("ID", value.clone()));
+                }
+                if let Some(value) = candidate.cover_url.as_ref().filter(|v| !v.trim().is_empty()) {
+                    detail_rows.push(("Portada", value.clone()));
+                }
+                if !detail_rows.is_empty() {
+                    let mut grid = div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap(px(10.0));
+                    for (label, value) in detail_rows {
+                        grid = grid.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(1.0))
+                                .child(inspector_label(label))
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(theme::text_secondary())
+                                        .whitespace_normal()
+                                        .child(value),
+                                ),
+                        );
+                    }
+                    row = row.child(grid);
+                }
+            }
+            let mut buttons = div().flex().flex_row().items_center().gap(px(6.0));
+            buttons = buttons.child(button(
+                format!("metadata-write-{index}"),
+                if is_direct_writing {
+                    "Escribiendo…"
+                } else {
+                    "Escribir"
+                },
+                Some(icons::APPROVE),
+                ButtonKind::Secondary,
+                busy,
+                cx.listener(move |this: &mut Self, _: &ClickEvent, _window, cx| {
+                    this.metadata_direct_write(index, cx);
+                }),
+            ));
+            buttons = buttons.child(button(
+                format!("metadata-edit-{index}"),
+                "Editar",
+                None,
+                ButtonKind::Primary,
+                busy,
+                cx.listener(move |this: &mut Self, _: &ClickEvent, _window, cx| {
+                    this.start_metadata_prepare_edit(index, cx);
+                }),
+            ));
+            row = row.child(buttons);
+            rows.push(row.into_any_element());
+        }
+        card.child(div().flex().flex_col().gap(px(6.0)).children(rows))
+    }
+
+    fn render_metadata_form(
+        &mut self,
+        entry: &MetadataQueueEntry,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut card = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .p(px(14.0))
+            .rounded(px(theme::CONTAINER_RADIUS))
+            .bg(theme::elevated())
+            .border_1()
+            .border_color(theme::border())
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(section_label("EDITAR METADATOS"))
+                    .when(entry.manual_edit, |el| {
+                        el.child(badge("Edición manual", Tone::Neutral))
+                    }),
+            );
+
+        // Banner de letras (estado de auto-letras / pista actual).
+        let lyrics_found = entry.lyrics_found();
+        let status_banner: Option<AnyElement> = match entry.auto_lyrics_status {
+            AutoLyricsStatus::Loading => Some(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .p(px(8.0))
+                    .rounded(px(theme::CONTROL_RADIUS))
+                    .bg(theme::elevated())
+                    .border_1()
+                    .border_color(theme::border())
+                    .child(svg_icon(icons::SYNC, 13.0, theme::accent()))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(theme::text_secondary())
+                            .child("Buscando letras sincronizadas…"),
+                    )
+                    .into_any_element(),
+            ),
+            AutoLyricsStatus::Found => Some(
+                div()
+                    .w_full()
                     .flex()
                     .flex_row()
                     .items_center()
@@ -1148,145 +3251,196 @@ impl SoniqApp {
                     .bg(theme::positive().opacity(0.10))
                     .border_1()
                     .border_color(theme::positive().opacity(0.30))
-                    .child(svg_icon(icons::SYNC, 13.0, theme::positive()))
+                    .child(svg_icon(icons::CHECK, 13.0, theme::positive()))
                     .child(
                         div()
-                            .flex_1()
-                            .min_w(px(0.0))
                             .text_size(px(11.0))
                             .text_color(theme::positive())
-                            .child(format!(
-                                "Auto-write: '{} - {}' ({:.0}%, {})",
-                                c.artist, c.title, c.confidence_or_zero() * 100.0,
-                                c.source
-                            )),
+                            .child("Letras encontradas y cargadas"),
                     )
-                    .child(button(
-                        "metadata-write-now",
-                        "Escribir ahora",
-                        Some(icons::APPROVE),
-                        ButtonKind::Primary,
-                        false,
-                        cx.listener(move |this: &mut Self, _: &ClickEvent, _window, cx| {
-                            this.start_metadata_prepare_edit(candidate_index, cx);
-                            this.start_metadata_write_current(cx);
-                        }),
-                    ))
-            }
-            AutoWriteDecision::Defer => div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .p(px(8.0))
-                .rounded(px(theme::CONTROL_RADIUS))
-                .bg(theme::warning().opacity(0.10))
-                .border_1()
-                .border_color(theme::warning().opacity(0.30))
-                .child(svg_icon(icons::ALERT, 13.0, theme::warning()))
-                .child(
-                    div()
-                        .text_size(px(11.0))
-                        .text_color(theme::warning())
-                        .child("Sin candidato elegible: diferido para revisión manual."),
-                ),
-            AutoWriteDecision::Wait => div().into(),
-        };
-
-        let mut body = div()
-            .flex()
-            .flex_col()
-            .gap(px(10.0))
-            .child(decision_row)
-            .child(
+                    .when_some(
+                        entry
+                            .prepared_lyrics_provider
+                            .clone()
+                            .or_else(|| entry.lyrics_provider.clone()),
+                        |el, provider| el.child(badge(provider, Tone::Success)),
+                    )
+                    .into_any_element(),
+            ),
+            AutoLyricsStatus::NotFound => Some(
                 div()
+                    .w_full()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(8.0))
-                    .child(inspector_label("Entrada actual"))
+                    .gap(px(6.0))
+                    .p(px(8.0))
+                    .rounded(px(theme::CONTROL_RADIUS))
+                    .bg(theme::warning().opacity(0.10))
+                    .border_1()
+                    .border_color(theme::warning().opacity(0.30))
+                    .child(svg_icon(icons::ALERT, 13.0, theme::warning()))
                     .child(
                         div()
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme::text())
-                            .truncate()
-                            .child(entry.file.name.clone()),
+                            .text_size(px(11.0))
+                            .text_color(theme::warning())
+                            .child(if lyrics_found {
+                                "Letras encontradas manualmente"
+                            } else {
+                                "No se encontraron letras para esta pista"
+                            }),
                     )
-                    .child(div().flex_1())
-                    .child(
-                        div()
-                            .text_size(px(10.5))
-                            .text_color(theme::text_secondary())
-                            .child(entry.status.label()),
-                    ),
-            )
-            .child(self.render_metadata_form(entry, cx));
+                    .into_any_element(),
+            ),
+            AutoLyricsStatus::Idle => None,
+        };
+        if let Some(banner) = status_banner {
+            card = card.child(banner);
+        }
 
-        queue_card = queue_card.child(body);
-        queue_card
-    }
-
-    fn render_metadata_form(&mut self, entry: &MetadataQueueEntry, cx: &mut Context<Self>) -> Div {
-        let mut card = div()
+        // Portada: URL + preview + alternativas de candidatos.
+        let cover_value = self.metadata_form_cover_url.read(cx).value().trim().to_string();
+        let clear_cover = self.metadata_clear_cover;
+        let mut cover_row = div()
             .w_full()
             .flex()
-            .flex_col()
-            .gap(px(10.0))
-            .p(px(14.0))
-            .rounded(px(theme::CONTAINER_RADIUS))
-            .bg(theme::elevated())
-            .border_1()
-            .border_color(theme::border())
-            .child(section_label("METADATOS DE LA ENTRADA ACTUAL"));
-
-        let fields = entry.fields.as_ref();
-        let file_lyrics = entry.file_lyrics.as_deref().unwrap_or("");
-        let prepared_lyrics = entry.prepared_lyrics.as_deref().unwrap_or("");
-
-        // Portada.
-        let cover_url = fields.map(|f| f.cover_url.clone()).unwrap_or_default();
-        let cover_card = div()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .child(svg_icon(icons::FILE, 14.0, theme::text_disabled()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .child(self.metadata_form_cover_url.clone()),
+            );
+        if !cover_value.is_empty() || clear_cover {
+            cover_row = cover_row.child(button(
+                "metadata-clear-cover-url",
+                "Quitar URL",
+                Some(icons::CLOSE),
+                ButtonKind::Ghost,
+                false,
+                cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                    this.metadata_clear_cover_url(cx);
+                }),
+            ));
+        }
+        cover_row = cover_row.child(button(
+            "metadata-toggle-clear-cover",
+            if clear_cover {
+                "Portada: quitar al escribir ✓"
+            } else {
+                "Quitar portada al escribir"
+            },
+            None,
+            if clear_cover {
+                ButtonKind::Tonal
+            } else {
+                ButtonKind::Secondary
+            },
+            false,
+            cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                this.metadata_toggle_clear_cover(cx);
+            }),
+        ));
+        let mut cover_section = div()
             .w_full()
             .flex()
             .flex_col()
             .gap(px(6.0))
-            .child(inspector_label("Portada"))
-            .child(
+            .child(inspector_label("Portada (URL)"))
+            .child(cover_row);
+        if !cover_value.is_empty() && !clear_cover {
+            cover_section = cover_section.child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap(px(8.0))
-                    .child(thumbnail(if cover_url.is_empty() { None } else { Some(cover_url.as_str()) }, 72.0))
+                    .child(thumbnail(Some(cover_value.as_str()), 72.0))
                     .child(
                         div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
                             .flex_1()
                             .min_w(px(0.0))
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(theme::text_secondary())
-                                    .child(if cover_url.is_empty() {
-                                        "Sin portada".to_string()
-                                    } else {
-                                        cover_url.clone()
-                                    })
-                                    .truncate(),
-                            ),
+                            .text_size(px(10.5))
+                            .text_color(theme::text_secondary())
+                            .whitespace_normal()
+                            .child(cover_value.clone()),
                     ),
             );
-        card = card.child(cover_card);
+        }
+        // Portadas alternativas (candidatos con portada distinta a la actual).
+        let alternatives: Vec<(&MatchCandidate, String)> = entry
+            .matches
+            .iter()
+            .filter(|candidate| {
+                candidate
+                    .cover_url
+                    .as_deref()
+                    .map(|url| {
+                        !url.trim().is_empty() && url.trim() != cover_value.as_str()
+                    })
+                    .unwrap_or(false)
+            })
+            .map(|candidate| (candidate, provider_label(candidate.source.as_str())))
+            .collect();
+        if !alternatives.is_empty() {
+            let alt_total = alternatives.len();
+            let mut alt_row = div().flex().flex_row().flex_wrap().items_center().gap(px(6.0));
+            for (index, (candidate, provider)) in alternatives.into_iter().enumerate() {
+                let Some(url) = candidate.cover_url.clone() else {
+                    continue;
+                };
+                let url_for_click = url.clone();
+                let active = url.trim() == cover_value.as_str();
+                alt_row = alt_row.child(
+                    div()
+                        .id(SharedString::from(format!("metadata-cover-alt-{index}")))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(2.0))
+                        .p(px(4.0))
+                        .rounded(px(theme::CONTROL_RADIUS))
+                        .border_1()
+                        .border_color(if active {
+                            theme::accent()
+                        } else {
+                            theme::border()
+                        })
+                        .bg(theme::bg())
+                        .cursor_pointer()
+                        .hover(|style| style.border_color(theme::accent().opacity(0.5)))
+                        .child(thumbnail(Some(url.as_str()), 48.0))
+                        .child(
+                            div()
+                                .text_size(px(9.0))
+                                .text_color(theme::text_secondary())
+                                .child(provider),
+                        )
+                        .on_click(cx.listener(
+                            move |this: &mut Self, _: &ClickEvent, _window, cx| {
+                                this.metadata_set_cover_url(url_for_click.clone(), cx);
+                            },
+                        )),
+                );
+            }
+            cover_section = cover_section
+                .child(inspector_label(&format!(
+                    "Portadas alternativas ({alt_total})"
+                )))
+                .child(alt_row);
+        }
+        card = card.child(cover_section);
 
-        // Campos editables.
-        let field = |label: &'static str, value: String| {
+        // Campos editables en dos columnas.
+        let field = |label: &'static str, input: gpui::Entity<crate::input::TextInput>| {
             div()
                 .flex()
                 .flex_col()
                 .gap(px(4.0))
+                .w(px(240.0))
                 .child(
                     div()
                         .text_size(px(9.5))
@@ -1294,40 +3448,77 @@ impl SoniqApp {
                         .text_color(theme::text_disabled())
                         .child(label.to_uppercase()),
                 )
-                .child(
-                    div()
-                        .text_size(px(11.5))
-                        .text_color(theme::text())
-                        .whitespace_normal()
-                        .child(value),
-                )
+                .child(input)
         };
+        card = card
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(px(10.0))
+                    .child(field("Título", self.metadata_form_title.clone()))
+                    .child(field("Artista", self.metadata_form_artist.clone()))
+                    .child(field("Álbum", self.metadata_form_album.clone()))
+                    .child(field("Álbum artista", self.metadata_form_album_artist.clone())),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(px(10.0))
+                    .child(field("Género", self.metadata_form_genre.clone()))
+                    .child(field("Año", self.metadata_form_year.clone()))
+                    .child(field("Track", self.metadata_form_track.clone()))
+                    .child(field("Disc", self.metadata_form_disc.clone())),
+            );
 
-        card = card.child(
-            div()
-                .flex()
-                .flex_row()
-                .flex_wrap()
-                .gap(px(10.0))
-                .child(field("Título", fields.map(|f| f.title.clone()).unwrap_or_default()))
-                .child(field("Artista", fields.map(|f| f.artist.clone()).unwrap_or_default()))
-                .child(field("Álbum", fields.map(|f| f.album.clone()).unwrap_or_default()))
-        );
-        card = card.child(
-            div()
-                .flex()
-                .flex_row()
-                .flex_wrap()
-                .gap(px(10.0))
-                .child(field("Álbum artista", fields.map(|f| f.album_artist.clone()).unwrap_or_default()))
-                .child(field("Género", fields.map(|f| f.genre.clone()).unwrap_or_default()))
-                .child(field("Año", fields.map(|f| f.year.clone()).unwrap_or_default()))
-                .child(field("Track", fields.map(|f| f.track.clone()).unwrap_or_default()))
-                .child(field("Disc", fields.map(|f| f.disc.clone()).unwrap_or_default()))
-        );
+        // Letra existente en el archivo + quitar.
+        if let Some(file_lyrics) = entry
+            .file_lyrics
+            .as_deref()
+            .filter(|text| !text.trim().is_empty())
+        {
+            card = card.child(divider());
+            card = card.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(inspector_label("Letras existentes en el archivo"))
+                    .child(button(
+                        "metadata-remove-file-lyrics",
+                        "Quitar",
+                        Some(icons::TRASH),
+                        ButtonKind::DangerGhost,
+                        self.metadata_write_loading,
+                        cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                            this.metadata_remove_file_lyrics(cx);
+                        }),
+                    )),
+            );
+            card = card.child(
+                div()
+                    .w_full()
+                    .max_h(px(110.0))
+                    .id("metadata-file-lyrics-preview")
+                    .overflow_y_scroll()
+                    .p(px(8.0))
+                    .rounded(px(theme::CONTROL_RADIUS))
+                    .bg(theme::bg())
+                    .border_1()
+                    .border_color(theme::border())
+                    .text_size(px(10.5))
+                    .text_color(theme::text_secondary())
+                    .whitespace_normal()
+                    .child(file_lyrics.to_string()),
+            );
+        }
 
-        // Letras.
-        let lyrics_value = fields.and_then(|f| (!f.lyrics.is_empty()).then_some(f.lyrics.clone())).unwrap_or_else(|| prepared_lyrics.to_string());
+        // Letras editables (multilínea).
         card = card.child(
             div()
                 .flex()
@@ -1335,241 +3526,356 @@ impl SoniqApp {
                 .gap(px(4.0))
                 .child(
                     div()
-                        .text_size(px(9.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme::text_disabled())
-                        .child("LETRAS (LRC)")
-                )
-                .child(
-                    div()
-                        .text_size(px(11.0))
-                        .text_color(if lyrics_value.is_empty() { theme::text_disabled() } else { theme::text() })
-                        .whitespace_normal()
-                        .child(if lyrics_value.is_empty() {
-                            "Sin letras sincronizadas".to_string()
-                        } else {
-                            lyrics_value.clone()
-                        })
-                )
-        );
-
-        // Candidatos.
-        card = card.child(divider());
-        card = card.child(section_label("CANDIDATOS DE PROVEEDORES"));
-        if entry.matches.is_empty() {
-            card = card.child(hint("No se encontraron candidatos. Analiza la entrada o re-escanear con campos editados."));
-        } else {
-            let mut rows: Vec<AnyElement> = Vec::with_capacity(entry.matches.len());
-            for (index, candidate) in entry.matches.iter().enumerate() {
-                let is_selected = entry.selected_index.map(|i| i as usize == index).unwrap_or(false);
-                let is_best = index == metadata_queue::best_candidate_index(&entry.matches, entry.selected_index).unwrap_or(usize::MAX);
-                let score_pct = candidate.confidence_or_zero() * 100.0;
-                let provider = provider_label(candidate.source.as_str());
-                let row_for_click = index;
-                let mut meta = div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(badge(provider, Tone::Neutral))
-                    .child(
-                        div()
-                            .text_size(px(11.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(if is_best { theme::positive() } else { theme::text_secondary() })
-                            .child(format!("{score_pct:.0}%")),
-                    );
-                if is_best {
-                    meta = meta.child(badge("Mejor", Tone::Success));
-                }
-                if candidate.has_cover() {
-                    meta = meta.child(badge("Portada", Tone::Neutral));
-                }
-                let details = format!(
-                    "{} · {} · {}",
-                    candidate.artist, candidate.title,
-                    if candidate.album.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" · {}", candidate.album)
-                    }
-                );
-                rows.push(
-                    div()
-                        .id(SharedString::from(format!("metadata-candidate-{index}")))
                         .flex()
-                        .flex_col()
-                        .gap(px(5.0))
-                        .p(px(10.0))
-                        .rounded(px(theme::CONTROL_RADIUS))
-                        .bg(if is_selected { theme::accent_soft() } else { theme::bg() })
-                        .border_1()
-                        .border_color(if is_selected { theme::accent().opacity(0.55) } else { theme::border() })
-                        .cursor_pointer()
-                        .on_click(
-                            cx.listener(move |this: &mut Self, _: &ClickEvent, _window, cx| {
-                                this.start_metadata_prepare_edit(row_for_click, cx);
-                            }),
-                        )
-                        .child(meta)
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
                         .child(
                             div()
-                                .text_size(px(11.5))
-                                .text_color(theme::text())
-                                .whitespace_normal()
-                                .child(details),
+                                .text_size(px(9.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::text_disabled())
+                                .child(if entry.file_lyrics.is_some() {
+                                    "REEMPLAZAR LETRAS (LRC)"
+                                } else {
+                                    "LETRAS (LRC)"
+                                }),
                         )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .gap(px(6.0))
-                                .child(button(
-                                    format!("metadata-write-{index}"),
-                                    "Escribir",
-                                    Some(icons::APPROVE),
-                                    ButtonKind::Ghost,
-                                    false,
-                                    cx.listener(move |this: &mut Self, _: &ClickEvent, _window, cx| {
-                                        this.start_metadata_prepare_edit(row_for_click, cx);
-                                        this.start_metadata_write_current(cx);
-                                    }),
-                                ))
-                                .child(button(
-                                    format!("metadata-edit-{index}"),
-                                    "Editar",
-                                    None,
-                                    ButtonKind::Ghost,
-                                    false,
-                                    cx.listener(move |this: &mut Self, _: &ClickEvent, _window, cx| {
-                                        this.start_metadata_prepare_edit(row_for_click, cx);
-                                    }),
-                                )),
-                        )
-                        .into_any_element(),
-                );
-            }
-            card = card.child(div().flex().flex_col().gap(px(6.0)).children(rows));
-        }
-
-        // Acciones de la entrada.
-        card = card.child(
-            div()
-                .flex()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap(px(6.0))
-                .child(button(
-                    "metadata-analyze",
-                    "Analizar",
-                    Some(icons::SEARCH),
-                    ButtonKind::Secondary,
-                    entry.status == QueueEntryStatus::Analyzing,
-                    cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
-                        this.start_metadata_analyze_current(cx);
-                    }),
-                ))
-                .child(button(
-                    "metadata-lyrics",
-                    "Letras",
-                    Some(icons::MUSIC),
-                    ButtonKind::Secondary,
-                    entry.status == QueueEntryStatus::Analyzing || entry.matches.is_empty(),
-                    cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
-                        this.start_metadata_lyrics_current(cx);
-                    }),
-                ))
-                .child(button(
-                    "metadata-deezer",
-                    "Detalles Deezer",
-                    None,
-                    ButtonKind::Ghost,
-                    false,
-                    cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
-                        this.start_metadata_deezer_current(cx);
-                    }),
-                ))
-                .child(button(
-                    "metadata-spotify",
-                    "Buscar Spotify",
-                    None,
-                    ButtonKind::Ghost,
-                    false,
-                    cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
-                        this.start_metadata_spotify_current(cx);
-                    }),
-                ))
-                .child(div().flex_1())
-                .child(button(
-                    "metadata-skip",
-                    "Skip",
-                    None,
-                    ButtonKind::Ghost,
-                    false,
-                    cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
-                        this.metadata_skip_current(cx);
-                    }),
-                ))
-                .child(button(
-                    "metadata-next",
-                    "Siguiente",
-                    Some(icons::ARROW_RIGHT),
-                    ButtonKind::Primary,
-                    false,
-                    cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
-                        this.metadata_next_current(cx);
-                    }),
-                )),
+                        .when(entry.lyrics_cleared, |el| {
+                            el.child(badge("Se quitarán al escribir", Tone::Warning))
+                        }),
+                )
+                .child(self.metadata_form_lyrics.clone()),
         );
 
         card
     }
+}
 
-    // -----------------------------------------------------------------------
-    // Acciones pendientes (stubs que se cablean a los mensajes de fondo)
-    // -----------------------------------------------------------------------
+// -------------------------------------------------------------------------
+// Render: navegador de carpetas de Metadata
+// -------------------------------------------------------------------------
 
-    pub(crate) fn start_metadata_deezer_current(&mut self, _cx: &mut Context<Self>) {
-        let Some(entry) = self.metadata_queue.current() else {
-            return;
-        };
-        let best = metadata_queue::best_candidate_index(&entry.matches, entry.selected_index);
-        if let Some(index) = best {
-            let matches = entry.matches.clone();
-            state::spawn_metadata_deezer(
-                self.db_path.clone(),
-                entry.file.path.clone(),
-                matches,
-                index,
-                self.tx.clone(),
+impl SoniqApp {
+    pub(crate) fn render_metadata_folder_browser(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.metadata_folder_browser_open {
+            return None;
+        }
+        let path = self.metadata_folder_browser_path.clone();
+        let parent = self.metadata_folder_browser_parent.clone();
+        let folders: Vec<FolderItem> = self.metadata_folder_browser_folders.clone();
+        let error = self.metadata_folder_browser_error.clone();
+        let can_select = !path.trim().is_empty() && error.is_none();
+
+        let header = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .px(px(18.0))
+            .py(px(14.0))
+            .border_b_1()
+            .border_color(theme::border())
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .child(
+                        div()
+                            .text_size(px(14.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text())
+                            .child("Elegir carpeta de audio"),
+                    )
+                    .child(
+                        div()
+                            .font_family("Consolas")
+                            .text_size(px(10.0))
+                            .text_color(theme::text_disabled())
+                            .truncate()
+                            .child(if path.is_empty() {
+                                "Unidades".to_string()
+                            } else {
+                                path.clone()
+                            }),
+                    ),
+            )
+            .child(icon_button(
+                "metadata-folder-browser-close",
+                icons::CLOSE,
+                false,
+                false,
+                cx.listener(|this: &mut SoniqApp, _: &ClickEvent, _window, cx| {
+                    this.close_metadata_folder_browser(cx);
+                }),
+            ));
+
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .flex_1()
+            .min_h(px(0.0))
+            .p(px(16.0));
+        if parent.is_some() {
+            body = body.child(button(
+                "metadata-folder-browser-up",
+                "Subir un nivel",
+                Some(icons::FOLDER),
+                ButtonKind::Ghost,
+                false,
+                cx.listener(|this: &mut SoniqApp, _: &ClickEvent, _window, cx| {
+                    this.metadata_folder_browser_up(cx);
+                }),
+            ));
+        }
+        if let Some(error) = error {
+            body = body.child(
+                div()
+                    .p(px(10.0))
+                    .rounded(px(theme::CONTROL_RADIUS))
+                    .bg(theme::error().opacity(0.10))
+                    .border_1()
+                    .border_color(theme::error().opacity(0.30))
+                    .text_size(px(11.5))
+                    .text_color(theme::error())
+                    .whitespace_normal()
+                    .child(error),
             );
         }
-    }
-
-    pub(crate) fn start_metadata_spotify_current(&mut self, _cx: &mut Context<Self>) {
-        // El usuario pega una ID/URL de Spotify en un campo; por ahora usamos
-        // el título del mejor candidato como consulta.
-        let Some(entry) = self.metadata_queue.current() else {
-            return;
-        };
-        let best = metadata_queue::best_candidate_index(&entry.matches, entry.selected_index);
-        if let Some(index) = best {
-            let candidate = &entry.matches[index];
-            let query = format!("{} {}", candidate.artist, candidate.title);
-            state::spawn_metadata_spotify(
-                self.db_path.clone(),
-                entry.file.path.clone(),
-                query,
-                self.tx.clone(),
-            );
+        let mut list = div()
+            .id("metadata-folder-browser-list")
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .max_h(px(300.0))
+            .overflow_y_scroll();
+        if folders.is_empty() {
+            list = list.child(hint("No hay subcarpetas en esta ubicación."));
+        } else {
+            for (index, folder) in folders.into_iter().enumerate() {
+                let folder_name = folder.name.clone();
+                let folder_path = folder.path.clone();
+                list = list.child(
+                    div()
+                        .id(SharedString::from(format!("metadata-folder-browser-item-{index}")))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(9.0))
+                        .w_full()
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .rounded(px(theme::CONTROL_RADIUS))
+                        .border_1()
+                        .border_color(theme::border())
+                        .bg(theme::elevated())
+                        .text_size(px(12.0))
+                        .text_color(theme::text())
+                        .cursor_pointer()
+                        .hover(|style| style.border_color(theme::accent().opacity(0.45)))
+                        .child(svg_icon(icons::FOLDER, 15.0, theme::text_secondary()))
+                        .child(folder_name)
+                        .on_click(cx.listener(
+                            move |this: &mut SoniqApp, _: &ClickEvent, _window, cx| {
+                                this.browse_metadata_folder_to(&folder_path, cx);
+                            },
+                        )),
+                );
+            }
         }
+        body = body.child(list);
+
+        let footer = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .px(px(18.0))
+            .py(px(13.0))
+            .border_t_1()
+            .border_color(theme::border())
+            .child(button(
+                "metadata-folder-browser-cancel",
+                "Cancelar",
+                None,
+                ButtonKind::Ghost,
+                false,
+                cx.listener(|this: &mut SoniqApp, _: &ClickEvent, _window, cx| {
+                    this.close_metadata_folder_browser(cx);
+                }),
+            ))
+            .child(div().flex_1())
+            .child(button(
+                "metadata-folder-browser-select",
+                "Seleccionar esta carpeta",
+                Some(icons::APPROVE),
+                ButtonKind::Primary,
+                !can_select,
+                cx.listener(|this: &mut SoniqApp, _: &ClickEvent, _window, cx| {
+                    this.metadata_folder_browser_select(cx);
+                }),
+            ));
+
+        let card = div()
+            .id("metadata-folder-browser-card")
+            .w_full()
+            .max_w(px(560.0))
+            .max_h(px(560.0))
+            .flex()
+            .flex_col()
+            .rounded(px(theme::CONTAINER_RADIUS))
+            .bg(theme::surface())
+            .border_1()
+            .border_color(theme::border())
+            .shadow(vec![gpui::BoxShadow {
+                color: gpui::Hsla {
+                    h: 0.0,
+                    s: 0.0,
+                    l: 0.0,
+                    a: 0.55,
+                },
+                offset: gpui::point(px(0.0), px(12.0)),
+                blur_radius: px(32.0),
+                spread_radius: px(0.0),
+            }])
+            .overflow_hidden()
+            .on_mouse_down_out(cx.listener(
+                |this: &mut Self, _: &gpui::MouseDownEvent, _window, cx| {
+                    this.close_metadata_folder_browser(cx);
+                },
+            ))
+            .child(header)
+            .child(body)
+            .child(footer);
+
+        Some(
+            div()
+                .id("metadata-folder-browser-backdrop")
+                .absolute()
+                .top(px(0.0))
+                .left(px(0.0))
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p(px(24.0))
+                .bg(theme::bg().opacity(0.72))
+                .child(card)
+                .into_any_element(),
+        )
     }
 }
 
-/// Convierte una ruta en un `String`Owned para el mensaje (evita mover el PathBuf original).
-fn path_for_message(folder: String) -> String {
-    folder
+// -------------------------------------------------------------------------
+// Utilidades locales
+// -------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MetadataStep {
+    Scan,
+    Processing,
+    Done,
+}
+
+impl MetadataStep {}
+
+fn set_input(
+    input: &gpui::Entity<crate::input::TextInput>,
+    value: String,
+    cx: &mut Context<SoniqApp>,
+) {
+    input.update(cx, |input, cx| input.set_value(value, cx));
+}
+
+fn scan_files(folder: &Path) -> Result<Vec<AudioFileEntry>, String> {
+    soniq_metadata::scan_folder(folder)
+        .map_err(|error| format!("no se pudo escanear la carpeta: {error}"))
+}
+
+fn save_page_size(db_path: &Path, settings: &MetadataSettings) -> Result<(), String> {
+    let mut db =
+        Database::open(db_path).map_err(|error| format!("no se pudo abrir la base: {error}"))?;
+    soniq_storage::save_metadata_settings(&mut db, settings)
+        .map_err(|error| format!("no se pudo guardar el ajuste: {error}"))
+}
+
+fn status_tone(status: QueueEntryStatus) -> Tone {
+    match status {
+        QueueEntryStatus::Completed | QueueEntryStatus::Ready => Tone::Success,
+        QueueEntryStatus::Skipped | QueueEntryStatus::Pending | QueueEntryStatus::Analyzing => {
+            Tone::Neutral
+        }
+        QueueEntryStatus::Error => Tone::Error,
+        QueueEntryStatus::Deferred => Tone::Warning,
+    }
+}
+
+fn file_cover_hint(queue: &crate::metadata_queue::MetadataQueue, path: &Path) -> Option<String> {
+    let entry = queue.entry_by_path(path)?;
+    let fields_cover = entry
+        .fields
+        .as_ref()
+        .map(|fields| fields.cover_url.trim().to_string())
+        .filter(|url| !url.is_empty());
+    if let Some(url) = fields_cover {
+        return Some(url);
+    }
+    entry
+        .matches
+        .iter()
+        .find_map(|candidate| candidate.cover_url.clone())
+        .filter(|url| !url.trim().is_empty())
+}
+
+fn format_file_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+/// Fecha local `dd/mm/aaaa` a partir de `mtime_ms` (UTC).
+fn format_list_date(mtime_ms: i64) -> String {
+    if mtime_ms <= 0 {
+        return "—".to_string();
+    }
+    let days = mtime_ms.div_euclid(86_400_000);
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    if month <= 2 {
+        year += 1;
+    }
+    format!("{day:02}/{month:02}/{year}")
+}
+
+fn fallback_fields_for_path(path: &Path) -> MetadataFields {
+    let stem = path
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    MetadataFields {
+        title: stem,
+        ..MetadataFields::default()
+    }
 }
 
 /// Etiqueta legible de proveedor.
@@ -1578,29 +3884,84 @@ fn provider_label(provider: &str) -> String {
         "Apple" => "Apple Music".to_string(),
         "Spotify" => "Spotify".to_string(),
         "Deezer" => "Deezer".to_string(),
+        "YTMusic" => "YouTube Music".to_string(),
         other => other.to_string(),
     }
 }
 
-/// Chip de alternancia reutilizable para la vista Metadata.
-fn toggle_chip(
-    id: impl Into<SharedString>,
-    label: &'static str,
-    enabled: bool,
-    listener: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> AnyElement {
-    let label_text = if enabled {
-        SharedString::from(format!("{label} (activado)"))
-    } else {
-        SharedString::from(label)
-    };
-    button(
-        id,
-        label_text,
+/// Convierte una ruta en un `String` para el mensaje.
+fn path_for_message(folder: String) -> String {
+    folder
+}
+
+/// Estado resultante de cargar un `.m3u` en la vista Metadata: entradas
+/// parseadas, nombre del archivo y el orden de lista que se aplica
+/// (M3U ascendente, página a cero). Lógica pura testeable sin GPUI.
+fn m3u_load_state(
+    entries: Vec<M3uEntry>,
+    name: Option<String>,
+) -> (FileSortBy, SortDir, usize, Option<Vec<usize>>, Vec<M3uEntry>, Option<String>) {
+    (
+        FileSortBy::M3u,
+        SortDir::Asc,
+        0,
         None,
-        ButtonKind::Secondary,
-        false,
-        listener,
+        entries,
+        name,
     )
-    .into_any_element()
+}
+
+/// Estado resultante de limpiar el `.m3u` cargado: se vacían las entradas y,
+/// si el orden activo era M3U, se vuelve al orden por defecto (Modified desc).
+fn m3u_clear_state(
+    sort_by: FileSortBy,
+    sort_dir: SortDir,
+) -> (FileSortBy, SortDir, usize, Option<Vec<usize>>, Vec<M3uEntry>, Option<String>) {
+    let (sort_by, sort_dir) = if sort_by == FileSortBy::M3u {
+        (FileSortBy::Modified, SortDir::Desc)
+    } else {
+        (sort_by, sort_dir)
+    };
+    (sort_by, sort_dir, 0, None, Vec::new(), None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cargar_m3u_ordena_asc_y_resetea_pagina() {
+        let entries = soniq_m3u::parse_str(
+            "#EXTM3U\n#EXTINF:120,Primera\nmusic/a.mp3\n#EXTINF:130,Segunda\nb.mp3\n",
+            Path::new("C:/music"),
+        );
+        let (sort_by, sort_dir, page, display_order, loaded, name) =
+            m3u_load_state(entries, Some("playlist.m3u".to_string()));
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(name.as_deref(), Some("playlist.m3u"));
+        assert_eq!(sort_by, FileSortBy::M3u);
+        assert_eq!(sort_dir, SortDir::Asc);
+        assert_eq!(page, 0);
+        assert_eq!(display_order, None);
+    }
+
+    #[test]
+    fn limpiar_m3u_restaura_orden_por_defecto() {
+        let entries = soniq_m3u::parse_str(
+            "#EXTM3U\n#EXTINF:120,Primera\nmusic/a.mp3\n",
+            Path::new("C:/music"),
+        );
+        let (sort_by, sort_dir, page, display_order, cleared, name) =
+            m3u_clear_state(FileSortBy::M3u, SortDir::Asc);
+        assert!(cleared.is_empty());
+        assert!(name.is_none());
+        assert_eq!(sort_by, FileSortBy::Modified);
+        assert_eq!(sort_dir, SortDir::Desc);
+        assert_eq!(page, 0);
+        assert_eq!(display_order, None);
+        // Si el orden activo no era M3U, se conserva.
+        let (sort_by, sort_dir, _, _, _, _) = m3u_clear_state(FileSortBy::Size, SortDir::Asc);
+        assert_eq!(sort_by, FileSortBy::Size);
+        assert_eq!(sort_dir, SortDir::Asc);
+    }
 }

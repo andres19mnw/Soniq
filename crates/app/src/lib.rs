@@ -34,9 +34,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::downloads::FolderItem;
-use crate::metadata_queue::{
-    AutoLyricsAction, AutoLyricsStatus, FileSortBy, MetadataQueue, QueueEntryStatus, SortDir,
-};
+use crate::metadata_queue::{FileSortBy, MetadataQueue, SortDir};
 use soniq_metadata::{AudioFileEntry, LocalMetadata};
 
 use gpui::{
@@ -46,7 +44,7 @@ use gpui::{
 };
 use soniq_core::{MatchCandidate, TrackStatus};
 use soniq_downloader::{DownloadJobManager, DownloadJobSnapshot, PlaylistInfo, SearchResult};
-use soniq_m3u::{path_key, M3uEntry, WriteEntry, WriteOptions};
+use soniq_m3u::M3uEntry;
 use soniq_storage::{
     load_app_settings, load_download_settings, load_metadata_settings, load_playlist_settings,
     save_app_settings, save_download_settings, save_metadata_settings, save_playlist_settings,
@@ -58,7 +56,7 @@ use state::{
     label_for_track_status, load_playlist_summaries, load_tracks, now_clock, spawn_apply_candidate,
     spawn_approve, spawn_download, spawn_fetch_sync, spawn_import, spawn_rescan_metadata,
     spawn_sync, spawn_update_deps, tone_for_log_level, tone_for_track_status, BackgroundMessage,
-    LogEntry, LogLevel, MetadataLyricsKind, Operation, PlaylistSummary, Tone, View,
+    LogEntry, LogLevel, Operation, PlaylistSummary, Tone, View,
 };
 
 actions!(soniq_modal, [DismissPendingModal]);
@@ -239,9 +237,47 @@ pub struct SoniqApp {
     metadata_folder_browser_error: Option<String>,
     metadata_m3u_input: Entity<TextInput>,
     metadata_m3u_entries: Vec<M3uEntry>,
+    metadata_m3u_name: Option<String>,
     metadata_query: String,
+    metadata_query_input: Entity<TextInput>,
     metadata_sort_by: FileSortBy,
     metadata_sort_dir: SortDir,
+    metadata_selected: HashSet<usize>,
+    metadata_ordered_selection: Vec<usize>,
+    metadata_display_order: Option<Vec<usize>>,
+    metadata_reorder_enabled: bool,
+    metadata_expanded: bool,
+    metadata_drag_active: bool,
+    metadata_drag_selecting: bool,
+    metadata_drag_last: Option<usize>,
+    metadata_reorder_from: Option<usize>,
+    metadata_reorder_over: Option<usize>,
+    metadata_recent_folders: Vec<String>,
+    metadata_form_title: Entity<TextInput>,
+    metadata_form_artist: Entity<TextInput>,
+    metadata_form_album: Entity<TextInput>,
+    metadata_form_album_artist: Entity<TextInput>,
+    metadata_form_genre: Entity<TextInput>,
+    metadata_form_year: Entity<TextInput>,
+    metadata_form_track: Entity<TextInput>,
+    metadata_form_disc: Entity<TextInput>,
+    metadata_form_cover_url: Entity<TextInput>,
+    metadata_form_lyrics: Entity<input::TextArea>,
+    metadata_clear_cover: bool,
+    metadata_spotify_input: Entity<TextInput>,
+    metadata_expanded_candidate: Option<usize>,
+    metadata_prepare_loading: bool,
+    metadata_direct_writing: Option<usize>,
+    metadata_write_loading: bool,
+    metadata_write_error: Option<String>,
+    metadata_deezer_loading: bool,
+    metadata_spotify_loading: bool,
+    metadata_lyrics_loading: bool,
+    metadata_auto_writing: bool,
+    metadata_auto_write_error: Option<String>,
+    metadata_order_applying: Option<&'static str>,
+    metadata_prefetch_generation: u64,
+    metadata_query_sub: Option<gpui::Subscription>,
     // --- Vista Inspect (Etapa Y7) ---
     inspect_folder_input: Entity<TextInput>,
     inspect_scan_loading: bool,
@@ -514,6 +550,27 @@ impl SoniqApp {
             )
         });
         let metadata_m3u_input = cx.new(|cx| TextInput::new("ruta al archivo .m3u", String::new(), cx));
+        let metadata_query_input =
+            cx.new(|cx| TextInput::new("Buscar archivos por título…", String::new(), cx));
+        let metadata_form_title = cx.new(|cx| TextInput::new("Título", String::new(), cx));
+        let metadata_form_artist = cx.new(|cx| TextInput::new("Artista", String::new(), cx));
+        let metadata_form_album = cx.new(|cx| TextInput::new("Álbum", String::new(), cx));
+        let metadata_form_album_artist =
+            cx.new(|cx| TextInput::new("Álbum artista", String::new(), cx));
+        let metadata_form_genre = cx.new(|cx| TextInput::new("Género", String::new(), cx));
+        let metadata_form_year = cx.new(|cx| TextInput::new("Año", String::new(), cx));
+        let metadata_form_track = cx.new(|cx| TextInput::new("Track", String::new(), cx));
+        let metadata_form_disc = cx.new(|cx| TextInput::new("Disc", String::new(), cx));
+        let metadata_form_cover_url =
+            cx.new(|cx| TextInput::new("https://example.com/cover.jpg", String::new(), cx));
+        let metadata_form_lyrics =
+            cx.new(|cx| input::TextArea::new("Letras sincronizadas (LRC)…", String::new(), cx));
+        let metadata_spotify_input = cx.new(|cx| {
+            TextInput::new("ID o URL de pista de Spotify", String::new(), cx)
+        });
+        let metadata_recent_folders =
+            downloads::list_recent(&db_path, downloads::HISTORY_FOLDER_METADATA)
+                .unwrap_or_default();
         let inspect_folder_input = cx.new(|cx| TextInput::new("carpeta de audio", String::new(), cx));
         let inspect_page_size_default = metadata_settings.files_per_page;
         let inspect_page_size_input = cx.new(|cx| {
@@ -570,6 +627,10 @@ impl SoniqApp {
                 entity.update(cx, |app, cx| {
                     if app.pending_modal_track.is_some() {
                         app.close_pending_modal(cx);
+                    } else if app.metadata_folder_browser_open {
+                        app.close_metadata_folder_browser(cx);
+                    } else if app.inspect_folder_browser_open {
+                        app.close_inspect_folder_browser(cx);
                     } else if app.folder_browser_open {
                         app.close_folder_browser(cx);
                     }
@@ -577,7 +638,7 @@ impl SoniqApp {
             }
         });
 
-        let app = Self {
+        let mut app = Self {
             db_path,
             view: View::Playlists,
             playlists,
@@ -706,9 +767,47 @@ impl SoniqApp {
             settings_metadata_prefetch_count_input,
             settings_metadata_auto_write_threshold_input,
             metadata_m3u_entries: Vec::new(),
+            metadata_m3u_name: None,
             metadata_query: String::new(),
-            metadata_sort_by: FileSortBy::Name,
-            metadata_sort_dir: SortDir::Asc,
+            metadata_query_input,
+            metadata_sort_by: FileSortBy::Modified,
+            metadata_sort_dir: SortDir::Desc,
+            metadata_selected: HashSet::new(),
+            metadata_ordered_selection: Vec::new(),
+            metadata_display_order: None,
+            metadata_reorder_enabled: false,
+            metadata_expanded: false,
+            metadata_drag_active: false,
+            metadata_drag_selecting: true,
+            metadata_drag_last: None,
+            metadata_reorder_from: None,
+            metadata_reorder_over: None,
+            metadata_recent_folders,
+            metadata_form_title,
+            metadata_form_artist,
+            metadata_form_album,
+            metadata_form_album_artist,
+            metadata_form_genre,
+            metadata_form_year,
+            metadata_form_track,
+            metadata_form_disc,
+            metadata_form_cover_url,
+            metadata_form_lyrics,
+            metadata_clear_cover: false,
+            metadata_spotify_input,
+            metadata_expanded_candidate: None,
+            metadata_prepare_loading: false,
+            metadata_direct_writing: None,
+            metadata_write_loading: false,
+            metadata_write_error: None,
+            metadata_deezer_loading: false,
+            metadata_spotify_loading: false,
+            metadata_lyrics_loading: false,
+            metadata_auto_writing: false,
+            metadata_auto_write_error: None,
+            metadata_order_applying: None,
+            metadata_prefetch_generation: 0,
+            metadata_query_sub: None,
             // --- Vista Inspect (Etapa Y7) ---
             inspect_folder_input,
             inspect_scan_loading: false,
@@ -742,6 +841,18 @@ impl SoniqApp {
             settings_metadata_auto_write_enabled: metadata_settings.auto_write_enabled,
             download_settings,
         };
+
+        // Observa cambios del buscador local de Metadata (filtra sin botón).
+        let query_sub = cx.observe(&app.metadata_query_input, |this: &mut Self, input, cx| {
+            let value = input.read(cx).value();
+            if this.metadata_query != value {
+                this.metadata_query = value;
+                this.metadata_page = 0;
+                this.metadata_display_order = None;
+                cx.notify();
+            }
+        });
+        app.metadata_query_sub = Some(query_sub);
 
         // Consultar versión de yt-dlp al iniciar (sin consola).
         let yt_dlp_for_version = app.settings.yt_dlp.clone();
@@ -1412,7 +1523,7 @@ impl SoniqApp {
                     cx.notify();
                 }
             }
-            BackgroundMessage::MetadataScanned { path, result } => {
+            BackgroundMessage::MetadataScanned { path: _, result } => {
                 self.metadata_scan_loading = false;
                 match result {
                     Ok(files) => self.metadata_scan_done(files, cx),
@@ -1428,95 +1539,34 @@ impl SoniqApp {
                 result,
                 prefetched_lyrics,
             } => {
-                let _ = origin;
-                let _ = prefetched_lyrics;
-                let Some(entry) = self.metadata_queue.entry_mut_by_path(&path) else {
-                    cx.notify();
-                    return;
-                };
-                match result {
-                    Ok(analysis) => {
-                        entry.apply_analysis(&analysis);
-                    }
-                    Err(error) => {
-                        entry.status = QueueEntryStatus::Error;
-                        entry.error = Some(error);
-                    }
-                }
-                cx.notify();
+                self.metadata_handle_analyzed(path, origin, result, prefetched_lyrics, cx);
             }
             BackgroundMessage::MetadataLyrics { path, kind, result } => {
-                let _ = kind;
-                let Some(entry) = self.metadata_queue.entry_mut_by_path(&path) else {
-                    cx.notify();
-                    return;
-                };
-                match result {
-                    Ok(Some((lyrics, provider))) => {
-                        entry.prepared_lyrics = Some(lyrics.clone());
-                        entry.prepared_lyrics_provider = Some(provider.clone());
-                        entry.auto_lyrics_status = AutoLyricsStatus::Found;
-                        entry.lyrics = Some(lyrics);
-                        entry.lyrics_provider = Some(provider);
-                    }
-                    Ok(None) | Err(_) => {
-                        entry.auto_lyrics_status = AutoLyricsStatus::NotFound;
-                    }
-                }
-                cx.notify();
+                self.metadata_handle_lyrics(path, kind, result, cx);
             }
             BackgroundMessage::MetadataEditPrepared {
                 path,
                 candidate_index,
                 result,
             } => {
-                match result {
-                    Ok(edit_data) => {
-                        if let Some(entry) = self.metadata_queue.entry_mut_by_path(&path) {
-                            entry.apply_prepared_edit(
-                                candidate_index,
-                                &edit_data.prepare,
-                                edit_data.file_lyrics,
-                            );
-                        }
-                    }
-                    Err(error) => {
-                        if let Some(entry) = self.metadata_queue.entry_mut_by_path(&path) {
-                            entry.status = QueueEntryStatus::Error;
-                            entry.error = Some(error);
-                        }
-                    }
-                }
-                cx.notify();
+                self.metadata_handle_edit_prepared(path, candidate_index, result, cx);
             }
             BackgroundMessage::MetadataWriteDone { path, kind, result } => {
-                let _ = kind;
-                match result {
-                    Ok(message) => {
-                        self.push_log(LogLevel::Success, message);
-                        if let Some(entry) = self.metadata_queue.entry_mut_by_path(&path) {
-                            entry.status = QueueEntryStatus::Completed;
-                            entry.error = None;
-                        }
-                        self.metadata_queue.advance_to_actionable();
-                    }
-                    Err(error) => {
-                        self.push_log(LogLevel::Error, error.clone());
-                        if let Some(entry) = self.metadata_queue.entry_mut_by_path(&path) {
-                            entry.status = QueueEntryStatus::Error;
-                            entry.error = Some(error);
-                        }
-                    }
-                }
-                cx.notify();
+                self.metadata_handle_write_done(path, kind, result, cx);
+            }
+            BackgroundMessage::MetadataAutoWritePrepared {
+                path,
+                candidate_index,
+                result,
+            } => {
+                self.metadata_handle_auto_write_prepared(path, candidate_index, result, cx);
+            }
+            BackgroundMessage::MetadataLocalRead { path, result } => {
+                self.metadata_handle_local_read(path, result, cx);
             }
             BackgroundMessage::MetadataAutoWriteDeferred { path, reason } => {
+                self.push_log(LogLevel::Warning, reason);
                 let _ = path;
-                let _ = reason;
-                self.push_log(
-                    LogLevel::Warning,
-                    "Auto-write diferido para revisión manual.".to_string(),
-                );
                 cx.notify();
             }
             BackgroundMessage::MetadataDeezerEnriched {
@@ -1524,51 +1574,15 @@ impl SoniqApp {
                 candidate_index,
                 result,
             } => {
-                match result {
-                    Ok((enriched, _error)) => {
-                        if let Some(entry) = self.metadata_queue.entry_mut_by_path(&path) {
-                            if let Some(candidate) = entry.matches.get_mut(candidate_index) {
-                                *candidate = enriched;
-                            }
-                        }
-                    }
-                    Err(error) => {
-                        self.push_log(LogLevel::Error, error);
-                    }
-                }
-                cx.notify();
+                self.metadata_handle_deezer(path, candidate_index, result, cx);
             }
             BackgroundMessage::MetadataSpotifyLookedUp { path, result } => {
-                match result {
-                    Ok(candidate) => {
-                        if let Some(entry) = self.metadata_queue.entry_mut_by_path(&path) {
-                            entry.matches.insert(0, candidate);
-                        }
-                    }
-                    Err(error) => {
-                        self.push_log(LogLevel::Error, error);
-                    }
-                }
-                cx.notify();
+                self.metadata_handle_spotify(path, result, cx);
             }
             BackgroundMessage::MetadataOrderApplied { result } => {
-                match result {
-                    Ok(order_result) => {
-                        self.push_log(
-                            LogLevel::Success,
-                            format!(
-                                "Orden mtime aplicado a {}/{} pista(s).",
-                                order_result.applied, order_result.requested
-                            ),
-                        );
-                    }
-                    Err(error) => {
-                        self.push_log(LogLevel::Error, error);
-                    }
-                }
-                cx.notify();
+                self.metadata_handle_order_applied(result, cx);
             }
-            BackgroundMessage::InspectRead { path, result } => {
+            BackgroundMessage::InspectRead { path: _, result } => {
                 match result {
                     Ok(local) => {
                         self.inspect_local = Some(local);
@@ -1629,7 +1643,7 @@ impl SoniqApp {
                 }
                 cx.notify();
             }
-            BackgroundMessage::InspectScanned { path, result } => {
+            BackgroundMessage::InspectScanned { path: _, result } => {
                 self.inspect_scan_loading = false;
                 match result {
                     Ok(files) => {
@@ -3654,7 +3668,7 @@ impl SoniqApp {
                         None,
                         ButtonKind::Secondary,
                         false,
-                        cx.listener(move |this: &mut Self, _: &ClickEvent, _window, cx| {
+                        cx.listener(move |this: &mut Self, _: &ClickEvent, _window, _cx| {
                             this.settings_download_embed_thumbnail =
                                 !this.settings_download_embed_thumbnail;
                         }),
@@ -3669,7 +3683,7 @@ impl SoniqApp {
                         None,
                         ButtonKind::Secondary,
                         false,
-                        cx.listener(move |this: &mut Self, _: &ClickEvent, _window, cx| {
+                        cx.listener(move |this: &mut Self, _: &ClickEvent, _window, _cx| {
                             this.settings_download_embed_metadata =
                                 !this.settings_download_embed_metadata;
                         }),
@@ -3737,7 +3751,7 @@ impl SoniqApp {
                         None,
                         ButtonKind::Secondary,
                         false,
-                        cx.listener(move |this: &mut Self, _: &ClickEvent, _window, cx| {
+                        cx.listener(move |this: &mut Self, _: &ClickEvent, _window, _cx| {
                             this.settings_playlist_embed_thumbnail =
                                 !this.settings_playlist_embed_thumbnail;
                         }),
@@ -3752,7 +3766,7 @@ impl SoniqApp {
                         None,
                         ButtonKind::Secondary,
                         false,
-                        cx.listener(move |this: &mut Self, _: &ClickEvent, _window, cx| {
+                        cx.listener(move |this: &mut Self, _: &ClickEvent, _window, _cx| {
                             this.settings_playlist_embed_metadata =
                                 !this.settings_playlist_embed_metadata;
                         }),
@@ -3767,7 +3781,7 @@ impl SoniqApp {
                         None,
                         ButtonKind::Secondary,
                         false,
-                        cx.listener(move |this: &mut Self, _: &ClickEvent, _window, cx| {
+                        cx.listener(move |this: &mut Self, _: &ClickEvent, _window, _cx| {
                             this.settings_playlist_skip_existing =
                                 !this.settings_playlist_skip_existing;
                         }),
@@ -3835,7 +3849,7 @@ impl SoniqApp {
                         None,
                         ButtonKind::Secondary,
                         false,
-                        cx.listener(move |this: &mut Self, _: &ClickEvent, _window, cx| {
+                        cx.listener(move |this: &mut Self, _: &ClickEvent, _window, _cx| {
                             this.settings_metadata_prefetch_lyrics =
                                 !this.settings_metadata_prefetch_lyrics;
                         }),
@@ -3850,7 +3864,7 @@ impl SoniqApp {
                         None,
                         ButtonKind::Secondary,
                         false,
-                        cx.listener(move |this: &mut Self, _: &ClickEvent, _window, cx| {
+                        cx.listener(move |this: &mut Self, _: &ClickEvent, _window, _cx| {
                             this.settings_metadata_auto_write_enabled =
                                 !this.settings_metadata_auto_write_enabled;
                         }),
@@ -5455,6 +5469,7 @@ impl Render for SoniqApp {
         };
         let pending_modal = self.render_pending_modal(cx);
         let folder_browser = self.render_folder_browser(cx);
+        let metadata_folder_browser = self.render_metadata_folder_browser(cx);
 
         div()
             .relative()
@@ -5489,6 +5504,7 @@ impl Render for SoniqApp {
             .child(status_bar)
             .when_some(pending_modal, |el, modal| el.child(modal))
             .when_some(folder_browser, |el, modal| el.child(modal))
+            .when_some(metadata_folder_browser, |el, modal| el.child(modal))
     }
 }
 
@@ -6133,7 +6149,8 @@ fn log_row(entry: &LogEntry) -> Div {
         )
 }
 
-fn section_label(label: &'static str) -> Div {
+fn section_label(label: impl Into<String>) -> Div {
+    let label = label.into();
     div()
         .text_size(px(9.5))
         .line_height(px(12.0))
@@ -6142,7 +6159,8 @@ fn section_label(label: &'static str) -> Div {
         .child(label)
 }
 
-fn hint(text: &'static str) -> Div {
+fn hint(text: impl Into<String>) -> Div {
+    let text = text.into();
     div()
         .text_size(px(10.5))
         .line_height(px(15.0))
@@ -6201,7 +6219,8 @@ fn settings_row(label: &'static str, input: &Entity<TextInput>) -> Div {
         .child(div().flex_1().min_w(px(0.0)).child(input.clone()))
 }
 
-fn inspector_label(label: &'static str) -> Div {
+fn inspector_label(label: impl Into<String>) -> Div {
+    let label = label.into();
     div()
         .text_size(px(10.5))
         .font_weight(FontWeight::MEDIUM)
