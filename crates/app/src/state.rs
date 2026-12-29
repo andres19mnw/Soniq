@@ -1039,6 +1039,37 @@ fn run_fetch_sync(
         ),
     );
 
+    // Antes del diff: cada entrada local resuelta garantiza un archivo en
+    // disco; enlazar su `local_path` al manifiesto evita que el diff la
+    // recree `Pending` sin ruta (y la re-descargue).
+    if !dry_run {
+        let remote_by_id: HashMap<&str, &RemoteTrack> = remote
+            .iter()
+            .map(|track| (track.video_id.as_str(), track))
+            .collect();
+        let mut adopted = 0usize;
+        for (index, video_id) in resolved.iter().enumerate() {
+            let Some(video_id) = video_id else {
+                continue;
+            };
+            let remote_track = remote_by_id.get(video_id.as_str()).copied();
+            match adopt_local_entry(&db, video_id, &local_entries[index], remote_track) {
+                Ok(true) => adopted += 1,
+                Ok(false) => {}
+                Err(error) => {
+                    send_log(tx, LogLevel::Warning, error);
+                }
+            }
+        }
+        if adopted > 0 {
+            send_log(
+                tx,
+                LogLevel::Info,
+                format!("Se enlazó/conservó el archivo local de {adopted} pista(s) ya presentes en el .m3u."),
+            );
+        }
+    }
+
     if !dry_run {
         let remote_positions: HashMap<&str, i64> = remote
             .iter()
@@ -2280,27 +2311,89 @@ struct ProcessOutcome {
     failed: usize,
 }
 
-/// Deduplicación: `true` si la pista ya está descargada (manifiesto local con
-/// archivo existente) o consta en el historial de descargas con archivo válido.
-/// En ese caso no se vuelve a bajar.
-fn is_track_already_available(db: &Database, video_id: &str) -> bool {
+/// Descarga ya disponible para `video_id`: archivo del manifiesto local o del
+/// historial con estado `Completed`. Devuelve el `PathBuf` del archivo.
+///
+/// Es el punto único del dedupe (Y9/A2): quien obtiene `Some` adopta el archivo
+/// con [`adopt_existing_download`].
+fn find_existing_download(db: &Database, video_id: &str) -> Option<PathBuf> {
     if let Ok(Some(track)) = db.get_track(video_id) {
-        if track.local_path.is_some() {
-            return true;
+        if let Some(path) = track.local_path.as_deref() {
+            let path = PathBuf::from(path);
+            if path.is_file() {
+                return Some(path);
+            }
         }
     }
     db.list_download_history()
-        .map(|history| {
-            history.iter().any(|entry| {
-                entry.video_id.as_deref() == Some(video_id)
-                    && entry.status == DownloadHistoryStatus::Completed
-                    && entry
-                        .filepath
-                        .as_deref()
-                        .is_some_and(|path| Path::new(path).is_file())
-            })
+        .ok()?
+        .into_iter()
+        .find(|entry| {
+            entry.video_id.as_deref() == Some(video_id)
+                && entry.status == DownloadHistoryStatus::Completed
+                && entry
+                    .filepath
+                    .as_deref()
+                    .is_some_and(|path| Path::new(path).is_file())
         })
-        .unwrap_or(false)
+        .and_then(|entry| entry.filepath)
+        .map(PathBuf::from)
+}
+
+/// Adopta un archivo local ya existente como `local_path` de la pista (Y9/A2):
+/// actualiza tamaño/`mtime`, conserva título/artista/género y la deja
+/// `Pending` (needs_review) para que el diff posterior le dé su `last_seen_yt_at`.
+///
+/// Devuelve el registro adoptado o un error si no se puede leer el archivo.
+fn adopt_existing_download(
+    db: &Database,
+    video_id: &str,
+    file: &Path,
+    fallback_title: &str,
+) -> Result<TrackRecord, String> {
+    let existing = db
+        .get_track(video_id)
+        .map_err(|error| format!("no se pudo leer la pista {video_id}: {error}"))?;
+    let file_size =
+        std::fs::metadata(file).map(|meta| meta.len() as i64).unwrap_or(0);
+    let file_mtime_ns = capture_file_times(file).ok().map(|times| times.mtime_ns as i64);
+    let title = existing
+        .as_ref()
+        .map(|track| if track.title.is_empty() { fallback_title } else { &track.title })
+        .unwrap_or(fallback_title)
+        .to_string();
+    let updated_at = now_unix_ms();
+    let record = match existing {
+        Some(mut track) => {
+            track.local_path = Some(file.to_string_lossy().into_owned());
+            track.file_size = Some(file_size);
+            track.file_mtime_ns = file_mtime_ns;
+            track.status = TrackStatus::Pending;
+            track.title = title;
+            track.updated_at = updated_at;
+            track
+        }
+        None => TrackRecord {
+            video_id: video_id.to_string(),
+            yt_url: Some(format!("https://www.youtube.com/watch?v={video_id}")),
+            title,
+            artist: String::new(),
+            album: String::new(),
+            duration_ms: 0,
+            local_path: Some(file.to_string_lossy().into_owned()),
+            file_size: Some(file_size),
+            file_mtime_ns,
+            status: TrackStatus::Pending,
+            metadata_score: None,
+            lyrics_status: LyricsStatus::None,
+            last_seen_yt_at: None,
+            last_error: None,
+            updated_at,
+        },
+    };
+    db.upsert_track(&record)
+        .map_err(|error| format!("no se pudo adoptar la pista {video_id}: {error}"))?;
+    Ok(record)
 }
 
 /// Escribe los metadatos de un candidato elegido con el pipeline compartido de
@@ -2387,6 +2480,67 @@ fn write_track_with_pipeline(
         ),
     );
     Ok(path.to_string_lossy().into_owned())
+}
+
+/// Adquiere un archivo local de playlist resuelto a un `videoId` (Y9/A1).
+///
+/// Al resolver las entradas del `.m3u` contra el remoto, cada entrada ya
+/// resuelta garantiza un archivo en disco. Si el manifiesto no registra su
+/// `local_path`, el diff lo crea `Pending` sin ruta y la pista se re-descarga.
+/// Este helper enlaza el archivo al manifiesto (estado `Pending` = needs_review,
+/// que `restore_downloaded_tracks` conserva tras el diff) **antes** del diff.
+///
+/// Devuelve `true` si el registro quedó con `local_path` (ya existiera o se
+/// acabe de enlazar).
+fn adopt_local_entry(
+    db: &Database,
+    video_id: &str,
+    entry: &M3uEntry,
+    remote: Option<&RemoteTrack>,
+) -> Result<bool, String> {
+    let path = &entry.path;
+    if !path.is_file() {
+        return Ok(false);
+    }
+    let path_text = path.to_string_lossy().into_owned();
+    if let Some(track) = db
+        .get_track(video_id)
+        .map_err(|error| format!("no se pudo leer la pista {video_id}: {error}"))?
+    {
+        if track.local_path.as_deref().is_some_and(|registered| {
+            Path::new(registered) == path || path_match_key(Path::new(registered)) == path_match_key(path)
+        }) {
+            return Ok(true);
+        }
+        // Con otro archivo local registrado (o estado `Downloaded`) la entrada
+        // ya tiene dueño: se respeta tal cual y no se re-enlaza.
+        return Ok(track.status == TrackStatus::Downloaded || track.local_path.is_some());
+    }
+    let updated_at = now_unix_ms();
+    let remote_title = remote.map(|track| track.title.as_str());
+    let record = TrackRecord {
+        video_id: video_id.to_string(),
+        yt_url: Some(format!("https://www.youtube.com/watch?v={video_id}")),
+        title: remote_title.unwrap_or(entry.title.as_deref().unwrap_or("")).to_string(),
+        artist: remote.and_then(|track| track.artist.clone()).unwrap_or_default(),
+        album: String::new(),
+        duration_ms: remote
+            .and_then(|track| track.duration_ms)
+            .or_else(|| entry.duration_ms())
+            .unwrap_or(0),
+        local_path: Some(path_text),
+        file_size: std::fs::metadata(path).ok().map(|meta| meta.len() as i64),
+        file_mtime_ns: capture_file_times(path).ok().map(|times| times.mtime_ns as i64),
+        status: TrackStatus::Pending, // needs_review; el diff conserva el archivo
+        metadata_score: None,
+        lyrics_status: LyricsStatus::None,
+        last_seen_yt_at: Some(updated_at),
+        last_error: None,
+        updated_at,
+    };
+    db.upsert_track(&record)
+        .map_err(|error| format!("no se pudo enlazar la pista {video_id}: {error}"))?;
+    Ok(true)
 }
 
 /// Descarga y etiqueta las pistas `new_pending` (status `Pending` sin `local_path`)
@@ -2492,17 +2646,32 @@ fn process_new_pending_downloads(
         }
 
         // Dedupe con descargas manuales/conocidas: una pista ya descargada o
-        // presente en el historial con archivo válido no se vuelve a bajar.
-        if is_track_already_available(db, &track.video_id) {
-            outcome.skipped_existing += 1;
-            send_log(
-                tx,
-                LogLevel::Info,
-                format!(
-                    "Omitida {}: ya descargada o conocida (dedupe).",
-                    track.title
-                ),
-            );
+        // presente en el historial con archivo válido no se vuelve a bajar; se
+        // adopta su `local_path` (queda Pending y entra al `.m3u` vía delta).
+        if let Some(existing_file) = find_existing_download(db, &track.video_id) {
+            match adopt_existing_download(db, &track.video_id, &existing_file, &track.title) {
+                Ok(_) => {
+                    outcome.skipped_existing += 1;
+                    send_log(
+                        tx,
+                        LogLevel::Info,
+                        format!(
+                            "Omitida {}: ya descargada o conocida (dedupe); archivo {} adoptado.",
+                            track.title,
+                            existing_file.display()
+                        ),
+                    );
+                }
+                Err(error) => {
+                    outcome.failed += 1;
+                    let _ = db.mark_track_failed(&track.video_id, Some(&error), updated_at);
+                    send_log(
+                        tx,
+                        LogLevel::Error,
+                        format!("no se pudo adoptar el archivo de {}: {error}", track.title),
+                    );
+                }
+            }
             continue;
         }
 
@@ -4010,8 +4179,9 @@ mod tests {
         track.local_path = Some("C:\\Music\\vid1.m4a".to_string());
         db.upsert_track(&track).unwrap();
 
-        assert!(is_track_already_available(&db, "vid1"));
-        assert!(!is_track_already_available(&db, "vid2"));
+        // El manifiesto apunta a un archivo inexistente: no es dedupe.
+        assert!(find_existing_download(&db, "vid1").is_none());
+        assert!(find_existing_download(&db, "vid2").is_none());
     }
 
     #[test]
@@ -4028,8 +4198,8 @@ mod tests {
         entry.status = soniq_storage::DownloadHistoryStatus::Completed;
         db.add_download_history(&entry).unwrap();
 
-        assert!(is_track_already_available(&db, "vid1"));
-        assert!(!is_track_already_available(&db, "vid2"));
+        assert_eq!(find_existing_download(&db, "vid1").as_deref(), Some(file.as_path()));
+        assert!(find_existing_download(&db, "vid2").is_none());
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -4044,7 +4214,7 @@ mod tests {
         db.add_download_history(&entry).unwrap();
 
         // El archivo no existe: no cuenta como disponible.
-        assert!(!is_track_already_available(&db, "vid1"));
+        assert!(find_existing_download(&db, "vid1").is_none());
     }
 
     #[test]
@@ -4062,9 +4232,85 @@ mod tests {
         db.add_download_history(&entry).unwrap();
 
         // Historial fallido aunque el archivo exista: no cuenta.
-        assert!(!is_track_already_available(&db, "vid1"));
+        assert!(find_existing_download(&db, "vid1").is_none());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn adopt_existing_download_enlaces_archivo_y_deja_pending() {
+        let root = temp_dir("adopt-history");
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("vid1.m4a");
+        std::fs::write(&file, b"audio").unwrap();
+
+        let db = Database::open_in_memory().unwrap();
+        let mut entry = soniq_storage::DownloadHistoryEntry::new("Título");
+        entry.video_id = Some("vid1".to_string());
+        entry.filepath = Some(file.to_string_lossy().into_owned());
+        entry.status = soniq_storage::DownloadHistoryStatus::Completed;
+        db.add_download_history(&entry).unwrap();
+
+        // Pista nueva sin registro: se crea adoptando el archivo del historial.
+        let existing = find_existing_download(&db, "vid1").unwrap();
+        let record = adopt_existing_download(&db, "vid1", &existing, "Título").unwrap();
+        assert_eq!(record.status, TrackStatus::Pending);
+        assert_eq!(
+            record.local_path.as_deref(),
+            Some(file.to_string_lossy().as_ref())
+        );
+        assert_eq!(record.file_size, Some(5));
+        assert!(record.file_mtime_ns.is_some());
+        let stored = db.get_track("vid1").unwrap().unwrap();
+        assert_eq!(stored.local_path.as_deref(), Some(file.to_string_lossy().as_ref()));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn adopt_local_entry_enlaza_entrada_local_resuelta() {
+        let root = temp_dir("adopt-local");
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("Canción [vid1].m4a");
+        std::fs::write(&file, b"audio").unwrap();
+        let entry = m3u_entry(
+            file.to_string_lossy().as_ref(),
+            Some("Canción"),
+            None,
+        );
+        let remote = remote_track("vid1", "Canción", None);
+
+        let db = Database::open_in_memory().unwrap();
+        // No existe registro: la entrada resuelta enlaza su archivo.
+        assert!(adopt_local_entry(&db, "vid1", &entry, Some(&remote)).unwrap());
+        let track = db.get_track("vid1").unwrap().unwrap();
+        assert_eq!(
+            track.local_path.as_deref(),
+            Some(file.to_string_lossy().as_ref())
+        );
+        assert_eq!(track.title, "Canción");
+        assert_eq!(track.status, TrackStatus::Pending);
+
+        // Re-ejecutar no duplica ni pisa (idempotente).
+        assert!(adopt_local_entry(&db, "vid1", &entry, Some(&remote)).unwrap());
+        let track = db.get_track("vid1").unwrap().unwrap();
+        assert_eq!(
+            track.local_path.as_deref(),
+            Some(file.to_string_lossy().as_ref())
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn adopt_local_entry_ignores_archivo_inexistente() {
+        let db = Database::open_in_memory().unwrap();
+        let entry = m3u_entry("Canción [vid1].m4a", Some("Canción"), None);
+        let remote = remote_track("vid1", "Canción", None);
+
+        // El archivo no existe en disco: no se enlaza.
+        assert!(!adopt_local_entry(&db, "vid1", &entry, Some(&remote)).unwrap());
+        assert!(db.get_track("vid1").unwrap().is_none());
     }
 
     // ------------------------------------------------------------------
