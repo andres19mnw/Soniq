@@ -6,7 +6,9 @@ Estado actual: **Etapa Y9 — Integración Soniq: canciones nuevas automáticas,
 
 ## Aplicación de escritorio
 
-`crates/app` es la interfaz oficial de Soniq: app nativa con **GPUI** (DirectX 11 en Windows, sin WebView, Chromium ni servidor HTTP local). Modo oscuro minimalista con paleta tipo Zed y cuatro vistas: `Playlists`, `Importar`, `Logs` y `Ajustes`, además de un `Inspector` colapsable y una barra de estado inferior con la ruta de `soniq.db`.
+`crates/app` es la interfaz oficial de Soniq: app nativa con **GPUI** (DirectX 11 en Windows, sin WebView, Chromium ni servidor HTTP local). Modo oscuro minimalista con paleta tipo Zed y nueve vistas: `Buscar`, `Descargas`, `Playlist`, `Playlists`, `Metadata`, `Inspect`, `Importar`, `Logs` y `Ajustes`, además de un `Inspector` colapsable y una barra de estado inferior con la ruta de `soniq.db`.
+
+Las canciones nuevas de una playlist con URL de YouTube se activan manualmente con el botón **“Actualizar ahora”** (fila de playlist o cabecera del detalle); no se ejecutan por intervalo ni al abrir la app.
 
 ```powershell
 # Desarrollo
