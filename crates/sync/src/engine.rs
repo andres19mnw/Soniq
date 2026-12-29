@@ -12,6 +12,23 @@ use soniq_storage::{Database, Result, SnapshotEntry, StorageError, TrackRecord};
 use crate::diff::{classify, RemoteTrack, TrackClassification};
 use crate::mtime::compute_mtime_assignments;
 
+/// Extrae un `videoId` de un texto con el patrón `Título [videoId]`
+/// (mismo criterio que la app: id alfanumérico de ≥ 6 caracteres).
+fn bracket_video_id(text: &str) -> Option<String> {
+    let start = text.rfind('[')?;
+    let end = text[start + 1..].find(']')? + start + 1;
+    let candidate = &text[start + 1..end];
+    if candidate.len() >= 6
+        && candidate
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+    {
+        Some(candidate.to_string())
+    } else {
+        None
+    }
+}
+
 /// Resultado de sincronizar una playlist.
 #[derive(Debug, Clone, Serialize)]
 pub struct SyncResult {
@@ -159,9 +176,12 @@ impl<'a> SyncEngine<'a> {
 
     /// Aprueba el estado actual de la playlist como un nuevo snapshot.
     ///
-    /// Lee el archivo `.m3u` de la playlist, crea entradas bloqueadas
-    /// (`is_locked = 1`) en `playlist_snapshot_entries`, registra una nueva
-    /// versión en `playlist_snapshots` y actualiza `playlists.approved_snapshot`.
+    /// Lee el archivo `.m3u` de la playlist, resuelve cada entrada a su
+    /// `videoId` (ver [`resolve_entry_video_id`]), crea entradas bloqueadas
+    /// (`is_locked = 1`) en `playlist_snapshot_entries` — solo las resueltas:
+    /// una entrada sin `videoId` no debe quedar congelada —, registra una
+    /// nueva versión en `playlist_snapshots` y actualiza
+    /// `playlists.approved_snapshot`.
     ///
     /// En modo `dry_run` no persiste nada y devuelve `Ok(0)` sin efectos.
     pub fn approve_snapshot(&mut self, playlist_id: i64, notes: Option<&str>) -> Result<i64> {
@@ -185,13 +205,19 @@ impl<'a> SyncEngine<'a> {
             m3u_entries
                 .into_iter()
                 .enumerate()
-                .map(|(position, entry)| SnapshotEntry {
-                    position: position as i64,
-                    video_id: None, // Se resuelve tras matching; no hay video_id en el .m3u
-                    entry_path: entry.path.to_string_lossy().to_string(),
-                    extinf_ms: entry.duration_ms().unwrap_or(0),
-                    extinf_title: entry.title.unwrap_or_default(),
-                    is_locked: true,
+                .map(|(position, entry)| {
+                    let video_id = self.resolve_entry_video_id(playlist_id, &entry);
+                    let is_locked = video_id.is_some();
+                    SnapshotEntry {
+                        position: position as i64,
+                        video_id,
+                        entry_path: entry.path.to_string_lossy().to_string(),
+                        extinf_ms: entry.duration_ms().unwrap_or(0),
+                        extinf_title: entry.title.unwrap_or_default(),
+                        // Solo se bloquea lo resuelto: una entrada sin
+                        // `videoId` no queda congelada en el snapshot.
+                        is_locked,
+                    }
                 })
                 .collect()
         } else {
@@ -216,6 +242,96 @@ impl<'a> SyncEngine<'a> {
         }
 
         Ok(snapshot_id)
+    }
+
+    /// Resuelve la ruta de una entrada del `.m3u` a su `videoId`.
+    ///
+    /// Orden de preferencia (misma idea que la app):
+    /// 1. `[videoId]` en el nombre de archivo;
+    /// 2. ruta de la entrada contra `tracks.local_path` (clave normalizada);
+    /// 3. título de la entrada contra el título de una pista **de la misma
+    ///    playlist** (`soniq_core::string_similarity` ≥ 0.80, duración
+    ///    tolerante y sin segundo candidato ambigu).
+    ///
+    /// Devuelve `None` si la entrada no se puede vincular.
+    fn resolve_entry_video_id(&self, playlist_id: i64, entry: &soniq_m3u::M3uEntry) -> Option<String> {
+        let path_text = entry.path.to_string_lossy().to_string();
+        // 1. Patrón `Título [videoId].m4a`.
+        if let Some(id) = bracket_video_id(&path_text) {
+            return Some(id);
+        }
+
+        // Pistas candidatas: las de la playlist primero, luego todas.
+        let mut candidates: Vec<TrackRecord> = self
+            .db
+            .list_playlist_tracks(playlist_id)
+            .ok()?
+            .into_iter()
+            .filter(|track| track.local_path.is_some())
+            .collect();
+        if candidates.is_empty() {
+            candidates = self.db.list_tracks().ok()?.into_iter().collect();
+        }
+
+        // 2. Ruta del .m3u == ruta registrada en el manifiesto.
+        let entry_key = soniq_m3u::path_key(&entry.path).to_lowercase();
+        let path_match = candidates
+            .iter()
+            .find(|track| {
+                track
+                    .local_path
+                    .as_deref()
+                    .is_some_and(|registered| {
+                        soniq_m3u::path_key(std::path::Path::new(registered)).to_lowercase() == entry_key
+                    })
+            })
+            .map(|track| track.video_id.clone());
+        if path_match.is_some() {
+            return path_match;
+        }
+
+        // 3. Título de la entrada (EXTINF o nombre de archivo sin extensión).
+        let entry_title = match entry.title.as_deref().map(str::trim) {
+            Some(title) if !title.is_empty() => title.to_string(),
+            _ => entry
+                .path
+                .file_stem()
+                .map(|stem| stem.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        };
+        let entry_title = soniq_core::normalize_track_title(&entry_title);
+        if entry_title.is_empty() {
+            return None;
+        }
+        let entry_ms = entry.duration_ms();
+        let mut matches: Vec<(f64, String)> = Vec::new();
+        for track in &candidates {
+            let track_title = soniq_core::normalize_track_title(&track.title);
+            if track_title.is_empty() {
+                continue;
+            }
+            if let (Some(a), Some(b)) = (entry_ms, (track.duration_ms > 0).then_some(track.duration_ms)) {
+                if (a - b).abs() > 5_000 {
+                    continue;
+                }
+            }
+            let score = soniq_core::string_similarity(&entry_title, &track_title);
+            if score >= 0.80 {
+                matches.push((score, track.video_id.clone()));
+            }
+        }
+        matches.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        let Some((best, id)) = matches.first().cloned() else {
+            return None;
+        };
+        // Sin segundo candidato demasiado cercano (misma política que la app).
+        let ambiguous = matches
+            .get(1)
+            .is_some_and(|(second, _)| best - second < 0.03);
+        if ambiguous {
+            return None;
+        }
+        Some(id)
     }
 
     /// Aplica los cambios del diff a SQLite (solo cuando no es dry_run).
@@ -589,6 +705,101 @@ mod tests {
         let mut engine = SyncEngine::new(&mut db).dry_run();
         let id = engine.approve_snapshot(1, Some("dry run")).unwrap();
         assert_eq!(id, 0); // Marcador de dry_run
+    }
+
+    /// A4 (Y9): `approve_snapshot` resuelve el `videoId` de cada entrada del
+    /// `.m3u` (ruta registrada en el manifiesto o título de la pista) y solo
+    /// bloquea las resueltas; el siguiente sync cuenta las aprobadas como
+    /// `already_approved` en vez de `new_pending`.
+    #[test]
+    fn approve_snapshot_resolves_video_ids_and_blocks_only_resolved() {
+        let root = std::env::temp_dir().join(format!("soniq-a4-{}", soniq_core::now_unix_ms()));
+        std::fs::create_dir_all(&root).unwrap();
+        let m3u_path = root.join("playlist.m3u");
+        // Entrada 1: nombre con `[vid1]`; entrada 2: ruta registrada en el
+        // manifiesto; entrada 3: sin forma de resolverse.
+        std::fs::write(
+            &m3u_path,
+            "#EXTM3U\n\
+             #EXTINF:244,Con id\nCon id [vid123].m4a\n\
+             #EXTINF:244,Song 1\nsong1.m4a\n\
+             #EXTINF:244,Sin resolver\nsin-resolver.m4a\n",
+        )
+        .unwrap();
+
+        let mut db = setup_test_db();
+        // Reposicionar la playlist al .m3u temporal (id = 1).
+        let now = soniq_core::now_unix_ms();
+        db.upsert_playlist("yt_playlist_test", "Test Playlist", m3u_path.to_str().unwrap(), None, now)
+            .unwrap();
+
+        // Pista "Song 1" descargada con su ruta registrada.
+        let track = TrackRecord {
+            video_id: "vid_known".to_string(),
+            yt_url: Some("https://youtube.com/watch?v=vid_known".to_string()),
+            title: "Song 1".to_string(),
+            artist: String::new(),
+            album: String::new(),
+            duration_ms: 244_000,
+            local_path: Some(root.join("song1.m4a").to_string_lossy().into_owned()),
+            file_size: None,
+            file_mtime_ns: None,
+            status: TrackStatus::Downloaded,
+            metadata_score: None,
+            lyrics_status: LyricsStatus::None,
+            last_seen_yt_at: None,
+            last_error: None,
+            updated_at: now,
+        };
+        db.upsert_track(&track).unwrap();
+        db.upsert_playlist_track(1, "vid_known", Some(1), true).unwrap();
+        // La entrada `[vid123]` resuelta también debe existir como pista para
+        // la FK de `playlist_tracks` (y que el diff no la marque como missing).
+        let mut vid123 = track.clone();
+        vid123.video_id = "vid123".to_string();
+        vid123.title = "Con id".to_string();
+        vid123.local_path = Some(root.join("Con id [vid123].m4a").to_string_lossy().into_owned());
+        db.upsert_track(&vid123).unwrap();
+        db.upsert_playlist_track(1, "vid123", Some(0), true).unwrap();
+
+        let mut engine = SyncEngine::new(&mut db);
+        let snapshot_id = engine.approve_snapshot(1, Some("aprueba test")).unwrap();
+        assert_ne!(snapshot_id, 0);
+
+        let snapshot = db.latest_snapshot(1).unwrap().unwrap();
+        assert_eq!(snapshot.entries.len(), 3);
+        // Resueltas: [vid123] del nombre y ruta registrada del manifiesto.
+        assert_eq!(snapshot.entries[0].video_id.as_deref(), Some("vid123"));
+        assert!(snapshot.entries[0].is_locked);
+        assert_eq!(snapshot.entries[1].video_id.as_deref(), Some("vid_known"));
+        assert!(snapshot.entries[1].is_locked);
+        // Sin resolver: no se bloquea.
+        assert_eq!(snapshot.entries[2].video_id, None);
+        assert!(!snapshot.entries[2].is_locked);
+
+        // El siguiente sync con las mismas pistas ya no las cuenta como nuevas.
+        let remote = vec![
+            RemoteTrack {
+                video_id: "vid123".to_string(),
+                title: "Con id".to_string(),
+                artist: None,
+                duration_ms: None,
+                yt_position: None,
+            },
+            RemoteTrack {
+                video_id: "vid_known".to_string(),
+                title: "Song 1".to_string(),
+                artist: None,
+                duration_ms: None,
+                yt_position: None,
+            },
+        ];
+        let mut engine = SyncEngine::new(&mut db);
+        let result = engine.sync_playlist(1, &remote).unwrap();
+        assert_eq!(result.already_approved_count, 2);
+        assert_eq!(result.new_pending_count, 0);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

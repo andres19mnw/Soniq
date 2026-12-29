@@ -30,5 +30,8 @@ pub use matcher::{
     WEIGHT_TITLE,
 };
 pub use models::{FileInfo, LyricsStatus, MatchCandidate, Provider, SyncRunStatus, TrackStatus};
-pub use text::{round_confidence, round_decimal, string_similarity, token_sort, token_sort_ratio};
+pub use text::{
+    normalize_track_title, round_confidence, round_decimal, string_similarity, token_sort,
+    token_sort_ratio,
+};
 pub use util::{format_duration_ms, format_duration_seconds};

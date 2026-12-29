@@ -71,6 +71,17 @@ pub fn string_similarity(a: &str, b: &str) -> f64 {
     token_sort_ratio(a, b)
 }
 
+/// Normaliza un título para comparación: minúsculas y espacios colapsados.
+///
+/// Se usa para resolver entradas del `.m3u` (o rutas) contra pistas por
+/// título, donde solo importan mayúsculas/espacios, no el orden de tokens.
+pub fn normalize_track_title(text: &str) -> String {
+    text.to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Redondeo decimal equivalente a `round(value, decimals)` de Python.
 ///
 /// Python redondea el valor binario exacto con desempate al par; `format!` en

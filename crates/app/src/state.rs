@@ -649,10 +649,7 @@ pub fn create_playlist(
 
 /// Normaliza un título para comparar entradas locales y remotas.
 fn normalize_title(text: &str) -> String {
-    text.to_lowercase()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+    soniq_core::normalize_track_title(text)
 }
 
 /// Título de una entrada `.m3u`: `#EXTINF` si existe, si no el nombre de archivo.
@@ -1201,6 +1198,21 @@ fn restore_downloaded_tracks(
             continue;
         };
         if current.local_path.is_some() || snapshot.local_path.is_none() {
+            continue;
+        }
+        // A3 (Y9): no restaurar un snapshot cuyo archivo ya no existe en
+        // disco; la pista queda pendiente de re-descarga en la próxima corrida.
+        let file_exists = Path::new(snapshot.local_path.as_deref().unwrap()).is_file();
+        if !file_exists {
+            send_log(
+                tx,
+                LogLevel::Warning,
+                format!(
+                    "La pista {} ya no tiene archivo local ({}); se dejará pendiente de re-descarga.",
+                    snapshot.video_id,
+                    snapshot.local_path.as_deref().unwrap_or_default()
+                ),
+            );
             continue;
         }
         let mut record = snapshot.clone();
@@ -4546,9 +4558,14 @@ mod tests {
 
     #[test]
     fn restore_downloaded_tracks_conserva_local_path_tras_el_diff() {
+        let root = temp_dir("restore-diff");
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("Artista - Título.m4a");
+        std::fs::write(&file, b"audio").unwrap();
+
         let db = Database::open_in_memory().unwrap();
         let mut original = TrackRecord::pending("vid1", "Título");
-        original.local_path = Some(r"C:\Música\Artista - Título.m4a".to_string());
+        original.local_path = Some(file.to_string_lossy().into_owned());
         original.status = TrackStatus::Downloaded;
         db.upsert_track(&original).unwrap();
 
@@ -4565,6 +4582,33 @@ mod tests {
         let current = db.get_track("vid1").unwrap().unwrap();
         assert_eq!(current.local_path, original.local_path);
         assert_eq!(current.status, TrackStatus::Downloaded);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A3 (Y9): un snapshot cuyo archivo ya no existe en disco NO se restaura;
+    /// la pista queda pendiente de re-descarga.
+    #[test]
+    fn restore_downloaded_tracks_ignora_archivo_borrado() {
+        let db = Database::open_in_memory().unwrap();
+        let mut original = TrackRecord::pending("vid1", "Título");
+        original.local_path = Some(r"C:\Música\borrado.m4a".to_string());
+        original.status = TrackStatus::Downloaded;
+        db.upsert_track(&original).unwrap();
+
+        // El diff dejó la pista sin ruta.
+        let mut overwritten = original.clone();
+        overwritten.local_path = None;
+        overwritten.status = TrackStatus::Pending;
+        db.upsert_track(&overwritten).unwrap();
+
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let restored = restore_downloaded_tracks(&db, &[original], &tx).unwrap();
+        assert_eq!(restored, 0);
+
+        let current = db.get_track("vid1").unwrap().unwrap();
+        assert_eq!(current.local_path, None);
+        assert_eq!(current.status, TrackStatus::Pending);
     }
 
     #[test]

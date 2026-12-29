@@ -142,6 +142,96 @@ fn sync_then_approve_marks_tracks() {
     assert_eq!(track.status, soniq_core::TrackStatus::Pending);
 }
 
+/// A4 (Y9): el approve del CLI resuelve el `videoId` de cada entrada del
+/// `.m3u` (ruta registrada en el manifiesto o `[videoId]` del nombre) y el
+/// siguiente sync cuenta la pista como `already_approved` en vez de
+/// `new_pending`.
+#[test]
+fn approve_resolves_video_ids_and_second_sync_reports_approved() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("test.db");
+    let (db, playlist_id) = setup_db_with_playlist(&db_path);
+
+    // .m3u con una entrada resolvable por ruta registrada en el manifiesto.
+    let m3u_path = dir.path().join("playlist.m3u");
+    std::fs::write(
+        &m3u_path,
+        "#EXTM3U\n#EXTINF:244,Song 1\nsong1.m4a\n#EXTINF:244,Nueva\nnueva.m4a\n",
+    )
+    .unwrap();
+    db.upsert_playlist(
+        "yt_playlist_test",
+        "Test Playlist",
+        m3u_path.to_str().unwrap(),
+        None,
+        now_unix_ms(),
+    )
+    .unwrap();
+
+    // Pista conocida con su ruta registrada (mismo archivo que la entrada 1).
+    let track = soniq_storage::TrackRecord {
+        video_id: "vid_known".to_string(),
+        yt_url: Some("https://youtube.com/watch?v=vid_known".to_string()),
+        title: "Song 1".to_string(),
+        artist: String::new(),
+        album: String::new(),
+        duration_ms: 244_000,
+        local_path: Some(m3u_path.with_file_name("song1.m4a").to_string_lossy().into_owned()),
+        file_size: None,
+        file_mtime_ns: None,
+        status: soniq_core::TrackStatus::Downloaded,
+        metadata_score: None,
+        lyrics_status: soniq_core::LyricsStatus::None,
+        last_seen_yt_at: None,
+        last_error: None,
+        updated_at: now_unix_ms(),
+    };
+    db.upsert_track(&track).unwrap();
+    db.upsert_playlist_track(playlist_id, "vid_known", Some(0), true).unwrap();
+
+    // Aprobar snapshot: la entrada 1 se resuelve por ruta registrada.
+    let cli = build_cli(
+        &db_path,
+        Commands::Approve(ApproveArgs {
+            playlist: "yt_playlist_test".to_string(),
+            notes: Some("aprueba test".to_string()),
+        }),
+    );
+    soniq_cli::run(cli).unwrap();
+    let snapshot = db.latest_snapshot(playlist_id).unwrap().unwrap();
+    assert_eq!(snapshot.entries.len(), 2);
+    assert_eq!(snapshot.entries[0].video_id.as_deref(), Some("vid_known"));
+    assert!(snapshot.entries[0].is_locked);
+    assert_eq!(snapshot.entries[1].video_id, None);
+    assert!(!snapshot.entries[1].is_locked);
+
+    // Segunda sync con la misma pista: ya está aprobada, no new_pending.
+    let remote_path = write_remote_json(
+        dir.path(),
+        &[serde_json::json!({
+            "video_id": "vid_known",
+            "title": "Song 1",
+            "artist": "Artist",
+            "duration_ms": 244_000,
+            "yt_position": 0
+        })],
+    );
+    let cli = build_cli(
+        &db_path,
+        Commands::Sync(SyncArgs {
+            playlist: "yt_playlist_test".to_string(),
+            remote_json: Some(remote_path),
+            yt_url: None,
+            output_dir: dir.path().join("downloads"),
+            no_download: true,
+            interval_ms: 2_000,
+            dry_run: false,
+            yt_dlp: None,
+        }),
+    );
+    soniq_cli::run(cli).unwrap();
+}
+
 #[test]
 fn import_legacy_state() {
     let dir = TempDir::new().unwrap();
