@@ -68,6 +68,21 @@ impl HttpClient {
         Ok(text)
     }
 
+    /// Realiza una `GET` y devuelve el cuerpo como bytes.
+    pub async fn get_bytes(&self, url: &str) -> ProviderResult<Vec<u8>> {
+        let response = self.get(url).await?;
+        let status = response.status();
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|source| ProviderError::http("http", source))?;
+        if !status.is_success() {
+            warn!("GET {url} → HTTP {status}");
+            return Err(ProviderError::unavailable("http", format!("HTTP {status}")));
+        }
+        Ok(bytes.to_vec())
+    }
+
     /// Devuelve el timeout configurado.
     pub fn timeout(&self) -> Duration {
         self.timeout

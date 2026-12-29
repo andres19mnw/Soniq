@@ -24,6 +24,7 @@ pub mod spotify;
 pub use apple::AppleClient;
 pub use deezer::DeezerClient;
 pub use error::{ProviderError, ProviderResult};
+pub use http_client::HttpClient;
 pub use lyrics::BetterLyricsClient;
 pub use lyrics::{
     has_lrc_timestamps, is_synced_lyrics_result, missing_lyrics_result, pick_best_lrclib_record,

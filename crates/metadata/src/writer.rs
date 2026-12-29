@@ -5,8 +5,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use soniq_core::MatchCandidate;
+use soniq_providers::HttpClient;
 use soniq_tags::{write_tags, TagUpdate, WriteTagOptions};
-use tracing::warn;
 
 use crate::pipeline::PrepareResult;
 use crate::{MetadataError, Result};
@@ -32,6 +32,8 @@ pub struct FinalMetadata {
     pub cover_url: Option<String>,
     /// Bytes de portada ya resueltos (tienen prioridad sobre `cover_url`).
     pub cover_bytes: Option<Vec<u8>>,
+    /// Elimina la portada embebida (`CoverFront`) sin añadir una nueva.
+    pub clear_cover: bool,
 }
 
 impl FinalMetadata {
@@ -51,6 +53,7 @@ impl FinalMetadata {
             lyrics: None,
             cover_url: candidate.cover_url.clone(),
             cover_bytes: None,
+            clear_cover: false,
         }
     }
 
@@ -81,44 +84,22 @@ impl Default for WriteOptions {
 }
 
 /// Resultado de una escritura de metadatos.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WriteOutcome {
     pub cover_embedded: bool,
+    /// Motivo legible si se pidió descargar una portada y falló.
+    pub cover_error: Option<String>,
 }
 
-async fn fetch_cover_bytes(url: &str) -> Option<Vec<u8>> {
-    let url = url.trim();
-    if url.is_empty() {
-        return None;
+async fn fetch_cover_bytes(http: &HttpClient, url: &str) -> std::result::Result<Vec<u8>, String> {
+    let bytes = http
+        .get_bytes(url)
+        .await
+        .map_err(|error| format!("no se pudo descargar la portada {url}: {error}"))?;
+    if bytes.is_empty() {
+        return Err(format!("la portada {url} está vacía"));
     }
-    let client = match reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-    {
-        Ok(client) => client,
-        Err(error) => {
-            warn!("No se pudo crear cliente HTTP para portada: {error}");
-            return None;
-        }
-    };
-    match client.get(url).send().await {
-        Ok(response) if response.status().is_success() => match response.bytes().await {
-            Ok(bytes) if !bytes.is_empty() => Some(bytes.to_vec()),
-            Ok(_) => None,
-            Err(error) => {
-                warn!("No se pudo leer la portada {url}: {error}");
-                None
-            }
-        },
-        Ok(response) => {
-            warn!("Portada {url} respondió HTTP {}", response.status());
-            None
-        }
-        Err(error) => {
-            warn!("No se pudo descargar la portada {url}: {error}");
-            None
-        }
-    }
+    Ok(bytes)
 }
 
 fn build_tag_update(metadata: &FinalMetadata, cover_bytes: Option<Vec<u8>>) -> TagUpdate {
@@ -136,7 +117,7 @@ fn build_tag_update(metadata: &FinalMetadata, cover_bytes: Option<Vec<u8>>) -> T
         composer: metadata.composer.clone(),
         lyrics: metadata.lyrics.clone(),
         cover: cover_bytes.filter(|bytes| !bytes.is_empty()),
-        clear_cover: false,
+        clear_cover: metadata.clear_cover,
     }
 }
 
@@ -156,28 +137,63 @@ pub fn write_metadata_with_cover(
         process_cover: options.process_cover,
     };
     write_tags(path, &update, tag_options).map_err(MetadataError::from)?;
-    Ok(WriteOutcome { cover_embedded })
+    Ok(WriteOutcome {
+        cover_embedded,
+        cover_error: None,
+    })
 }
 
-/// Descarga la portada (si hace falta) y escribe los metadatos en el archivo.
+/// Descarga la portada (si hace falta) con el cliente HTTP compartido y escribe
+/// los metadatos en el archivo.
 ///
 /// Nunca renombra el archivo. Un fallo al descargar la portada no impide
-/// escribir el resto de los tags.
+/// escribir el resto de los tags; el motivo queda en
+/// [`WriteOutcome::cover_error`].
 pub async fn write_metadata(
     path: impl AsRef<Path>,
     metadata: &FinalMetadata,
     options: WriteOptions,
 ) -> Result<WriteOutcome> {
+    let http = HttpClient::with_user_agent(Duration::from_secs(10), "Soniq/0.1.0 (metadata)");
+    write_metadata_with_http(path, metadata, options, &http).await
+}
+
+/// Variante de [`write_metadata`] que reutiliza un [`HttpClient`] ya existente
+/// (p. ej. el mismo cliente/rate limit que usa el registro de proveedores).
+///
+/// Si `metadata.clear_cover` es `true` no se descarga ninguna portada.
+pub async fn write_metadata_with_http(
+    path: impl AsRef<Path>,
+    metadata: &FinalMetadata,
+    options: WriteOptions,
+    http: &HttpClient,
+) -> Result<WriteOutcome> {
+    let mut cover_error = None;
     let cover_bytes = if let Some(bytes) = metadata
         .cover_bytes
         .as_ref()
         .filter(|bytes| !bytes.is_empty())
     {
         Some(bytes.clone())
-    } else if let Some(url) = metadata.cover_url.as_deref() {
-        fetch_cover_bytes(url).await
+    } else if metadata.clear_cover {
+        None
+    } else if let Some(url) = metadata
+        .cover_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+    {
+        match fetch_cover_bytes(http, url).await {
+            Ok(bytes) => Some(bytes),
+            Err(error) => {
+                cover_error = Some(error);
+                None
+            }
+        }
     } else {
         None
     };
-    write_metadata_with_cover(path, metadata, cover_bytes, options)
+    let mut outcome = write_metadata_with_cover(path, metadata, cover_bytes, options)?;
+    outcome.cover_error = cover_error;
+    Ok(outcome)
 }

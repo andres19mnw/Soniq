@@ -136,7 +136,9 @@ pub fn read_local_metadata(path: impl AsRef<Path>) -> Result<LocalMetadata> {
             std::io::Error::new(std::io::ErrorKind::NotFound, "archivo de audio ausente"),
         ));
     }
-    let tags = soniq_tags::read_tags(path)?;
+    // Lectura tolerante: un archivo con tags corruptos o un formato no soportado
+    // se muestra con los valores disponibles/fallback en vez de romper Inspect.
+    let tags = soniq_tags::read_tags_safe(path);
     let title = if tags.title.is_empty() {
         title_stem(path)
     } else {

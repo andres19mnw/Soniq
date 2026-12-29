@@ -86,7 +86,7 @@ pub async fn analyze_file(
         ),
         None => file_info.clone(),
     };
-    let matches = registry.search_for_file(&search_info).await;
+    let (matches, errors) = registry.search_for_file_detailed(&search_info).await;
     let mut warnings = Vec::new();
     if matches.is_empty() {
         warnings.push("No se encontraron candidatos de metadatos".to_string());
@@ -96,7 +96,7 @@ pub async fn analyze_file(
         file_info,
         matches,
         warnings,
-        errors: Vec::new(),
+        errors,
     }
 }
 

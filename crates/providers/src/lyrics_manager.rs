@@ -198,8 +198,99 @@ pub fn pick_best_synced(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lyrics::SyncType;
+    use crate::http_client::{HttpClient, RateLimitedClient};
+    use crate::lyrics::{BetterLyricsClient, LrclibClient, SyncType};
     use soniq_core::LyricsStatus;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    /// Servidor HTTP local mínimo para probar el camino paralelo/timeout del
+    /// gestor sin tocar la red real.
+    fn spawn_json_server<F>(connections: usize, handler: F) -> (String, std::thread::JoinHandle<()>)
+    where
+        F: Fn(&str) -> (String, u64) + Send + Sync + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handler = Arc::new(handler);
+        let server = std::thread::spawn(move || {
+            let mut workers = Vec::new();
+            for _ in 0..connections {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let handler = Arc::clone(&handler);
+                workers.push(std::thread::spawn(move || {
+                    let mut buffer = [0u8; 8192];
+                    let Ok(read) = stream.read(&mut buffer) else {
+                        return;
+                    };
+                    let request = String::from_utf8_lossy(&buffer[..read]);
+                    let path = request
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("/")
+                        .to_string();
+                    let (body, delay_ms) = handler(&path);
+                    if delay_ms > 0 {
+                        std::thread::sleep(Duration::from_millis(delay_ms));
+                    }
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(response.as_bytes());
+                    let _ = stream.flush();
+                }));
+            }
+            for worker in workers {
+                let _ = worker.join();
+            }
+        });
+        (format!("http://{addr}"), server)
+    }
+
+    fn test_manager(
+        better_delay_ms: Option<u64>,
+        lrclib_delay_ms: Option<u64>,
+        timeout: Duration,
+    ) -> (LyricsManager, std::thread::JoinHandle<()>) {
+        let (base, server) = spawn_json_server(2, move |path| {
+            if path.starts_with("/better") {
+                (
+                    r#"{"ttml":"<tt xmlns:itunes=\"http://music.apple.com/lyric-ttml-internal\" itunes:timing=\"word\"><body><div><p begin=\"00:01.000\"><span>Hola</span></p><p begin=\"00:02.000\">Mundo</p></div></body></tt>"}"#.to_string(),
+                    better_delay_ms.unwrap_or(0),
+                )
+            } else {
+                (
+                    r#"[{"id":1,"trackName":"Canción","artistName":"Artista","duration":200.0,"syncedLyrics":"[00:01.00] Hola\n[00:02.00] Mundo"}]"#.to_string(),
+                    lrclib_delay_ms.unwrap_or(0),
+                )
+            }
+        });
+        let http_better = HttpClient::with_timeout(Duration::from_secs(5));
+        let better = BetterLyricsClient::new(RateLimitedClient::new(
+            "betterlyrics-test",
+            http_better,
+            Duration::from_millis(1),
+        ))
+        .with_base_url(format!("{base}/better"));
+        let http_lrclib = HttpClient::with_timeout(Duration::from_secs(5));
+        let lrclib = LrclibClient::new(RateLimitedClient::new(
+            "lrclib-test",
+            http_lrclib,
+            Duration::from_millis(1),
+        ))
+        .with_base_url(format!("{base}/lrclib"));
+        (
+            LyricsManager::new(Some(better), Some(lrclib)).with_timeout(timeout),
+            server,
+        )
+    }
 
     fn result(provider: &str, lyrics: &str, sync_type: SyncType, duration: f64) -> LyricsResult {
         let status = if sync_type == SyncType::Plain {
@@ -277,5 +368,43 @@ mod tests {
         let result = manager.search("Title", "Artist", None, None).await;
         assert_eq!(result.status, LyricsStatus::Missing);
         assert!(pick_best_synced(std::slice::from_ref(&result), "T", "A", None).is_none());
+    }
+
+    #[tokio::test]
+    async fn manager_queries_providers_in_parallel_and_prefers_higher_sync() {
+        let (mut manager, server) = test_manager(Some(150), Some(150), Duration::from_secs(2));
+        let started = Instant::now();
+        let result = manager
+            .search("Canción", "Artista", Some(200.0), Some("US123"))
+            .await;
+        let elapsed = started.elapsed();
+        server.join().unwrap();
+
+        assert_eq!(result.provider, "betterlyrics");
+        assert_eq!(result.status, LyricsStatus::Synced);
+        assert_eq!(result.sync_type, SyncType::Word);
+        assert!(result.lyrics.contains("[00:01.000] Hola"));
+        assert!(
+            elapsed < Duration::from_millis(280),
+            "los proveedores deben correr en paralelo; tardó {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn manager_times_out_slow_provider_and_uses_other() {
+        let (mut manager, server) =
+            test_manager(Some(500), Some(0), Duration::from_millis(150));
+        let started = Instant::now();
+        let result = manager.search("Canción", "Artista", Some(200.0), Some("US123")).await;
+        let elapsed = started.elapsed();
+        server.join().unwrap();
+
+        assert_eq!(result.provider, "lrclib");
+        assert_eq!(result.status, LyricsStatus::Synced);
+        assert!(result.lyrics.contains("[00:01.00] Hola"));
+        assert!(
+            elapsed < Duration::from_millis(350),
+            "el timeout por proveedor debe descartar al lento; tardó {elapsed:?}"
+        );
     }
 }

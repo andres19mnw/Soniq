@@ -5,11 +5,12 @@ use std::path::{Path, PathBuf};
 
 use soniq_core::{capture_file_times, restore_file_times, FileTimestamp, MatchCandidate, Provider};
 use soniq_metadata::{
-    apply_order_from_m3u, is_audio_path, is_auto_write_eligible, order_paths_by_m3u,
-    pick_auto_write, prepare_for_write, read_file_info, read_local_metadata, scan_folder,
-    spotify_track_id, write_metadata, write_metadata_with_cover, FinalMetadata, MtimeStamper,
-    WriteOptions, DEFAULT_ORDER_INTERVAL_MS,
+    analyze_file, apply_order_from_m3u, is_audio_path, is_auto_write_eligible,
+    order_paths_by_m3u, pick_auto_write, prepare_for_write, read_file_info, read_local_metadata,
+    scan_folder, spotify_track_id, write_metadata, write_metadata_with_cover, FinalMetadata,
+    MtimeStamper, WriteOptions, DEFAULT_ORDER_INTERVAL_MS,
 };
+use soniq_providers::ProviderRegistry;
 use soniq_tags::read_tags;
 
 fn write_silent_wav(path: &Path) {
@@ -101,6 +102,7 @@ fn reads_local_metadata_with_embedded_cover_and_fallback_title() {
         lyrics: Some("[00:01.00] Hola\n[00:02.00] Mundo".to_string()),
         cover_url: Some("http://127.0.0.1:1/never.jpg".to_string()),
         cover_bytes: Some(cover),
+        clear_cover: false,
     };
     let outcome =
         write_metadata_with_cover(&path, &final_meta, None, WriteOptions::default()).unwrap();
@@ -140,6 +142,94 @@ fn reads_local_metadata_with_embedded_cover_and_fallback_title() {
     assert_eq!(missing_info.title, "ausente");
     assert_eq!(missing_info.artist, "");
     assert_eq!(missing_info.duration_ms, 0);
+}
+
+#[test]
+fn read_local_metadata_falls_back_on_corrupt_audio() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("corrupto.wav");
+    std::fs::write(&path, b"esto no es un archivo de audio valido").unwrap();
+
+    let local = read_local_metadata(&path).unwrap();
+    assert_eq!(local.tags.title, "corrupto");
+    assert_eq!(local.duration_ms, 0);
+    assert!(local.cover.is_none());
+    assert_eq!(local.lyrics_status, soniq_core::LyricsStatus::None);
+}
+
+#[test]
+fn analyze_file_surfaces_provider_errors_without_failing() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = temp_wav_named(&directory, "pista.wav");
+    let mut registry = ProviderRegistry::new()
+        .with_spotify("soniq-python-inexistente", "spotify-bridge-inexistente.py");
+
+    let result = futures_lite_block(analyze_file(&path, &mut registry, None));
+    assert!(result.matches.is_empty());
+    assert!(
+        result.errors.iter().any(|error| error.contains("Spotify")),
+        "errores: {:?}",
+        result.errors
+    );
+    assert!(!result.warnings.is_empty());
+    assert_eq!(result.source_file, path);
+}
+
+#[test]
+fn writer_clears_cover_and_reports_cover_download_errors() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = temp_wav_named(&directory, "portada.wav");
+
+    let with_cover = FinalMetadata {
+        title: Some("Pista".to_string()),
+        ..FinalMetadata::default()
+    };
+    let outcome = write_metadata_with_cover(
+        &path,
+        &with_cover,
+        Some(png_bytes(64, 64, [10, 20, 30])),
+        WriteOptions::default(),
+    )
+    .unwrap();
+    assert!(outcome.cover_embedded);
+    assert!(outcome.cover_error.is_none());
+    assert!(read_local_metadata(&path).unwrap().cover.is_some());
+
+    let cleared = FinalMetadata {
+        clear_cover: true,
+        ..FinalMetadata::default()
+    };
+    let outcome =
+        write_metadata_with_cover(&path, &cleared, None, WriteOptions::default()).unwrap();
+    assert!(!outcome.cover_embedded);
+    assert!(outcome.cover_error.is_none());
+    assert!(read_local_metadata(&path).unwrap().cover.is_none());
+
+    let failing = FinalMetadata {
+        title: Some("Nuevo".to_string()),
+        cover_url: Some("no-es-una-url-valida".to_string()),
+        ..FinalMetadata::default()
+    };
+    let outcome =
+        futures_lite_block(write_metadata(&path, &failing, WriteOptions::default())).unwrap();
+    assert!(!outcome.cover_embedded);
+    assert!(outcome.cover_error.is_some());
+    // El fallo de portada no impide escribir el resto de tags.
+    assert_eq!(read_local_metadata(&path).unwrap().tags.title, "Nuevo");
+
+    let clear_with_url = FinalMetadata {
+        clear_cover: true,
+        cover_url: Some("no-es-una-url-valida".to_string()),
+        ..FinalMetadata::default()
+    };
+    let outcome = futures_lite_block(write_metadata(
+        &path,
+        &clear_with_url,
+        WriteOptions::default(),
+    ))
+    .unwrap();
+    assert!(!outcome.cover_embedded);
+    assert!(outcome.cover_error.is_none());
 }
 
 /// Ejecuta un future controlado por nosotros sin añadir dependencias extra al

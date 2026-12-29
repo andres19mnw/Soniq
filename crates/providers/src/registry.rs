@@ -91,11 +91,23 @@ impl ProviderRegistry {
     /// con fallback al artista principal si hay múltiples y puntúa/ordena los
     /// resultados con `FileInfo` (título, artista, álbum y duración).
     pub async fn search_for_file(&mut self, file_info: &FileInfo) -> Vec<MatchCandidate> {
+        self.search_for_file_detailed(file_info).await.0
+    }
+
+    /// Como [`Self::search_for_file`], pero devuelve también los fallos de
+    /// proveedores como mensajes legibles para diagnóstico/UI.
+    ///
+    /// Un fallo de proveedor nunca detiene la búsqueda: los candidatos de los
+    /// proveedores restantes se devuelven igualmente.
+    pub async fn search_for_file_detailed(
+        &mut self,
+        file_info: &FileInfo,
+    ) -> (Vec<MatchCandidate>, Vec<String>) {
         let normalized_artist = normalize_artist(&file_info.artist);
         let parts = artist_parts(&normalized_artist);
         let title = file_info.title.as_str();
         let (apple, deezer, spotify) = (&mut self.apple, &mut self.deezer, &mut self.spotify);
-        let (apple_results, deezer_results, spotify_results) = tokio::join!(
+        let ((apple_results, apple_errors), (deezer_results, deezer_errors), (spotify_results, spotify_errors)) = tokio::join!(
             query_apple(apple, title, &normalized_artist, &parts),
             query_deezer(deezer, title, &normalized_artist, &parts),
             query_spotify(spotify, title, &normalized_artist, &parts),
@@ -106,7 +118,12 @@ impl ProviderRegistry {
         all.extend(deezer_results);
         all.extend(spotify_results);
         score_and_sort(file_info, &mut all);
-        all
+
+        let mut errors = Vec::new();
+        errors.extend(apple_errors);
+        errors.extend(deezer_errors);
+        errors.extend(spotify_errors);
+        (all, errors)
     }
 
     /// Devuelve `true` si hay al menos un proveedor activo.
@@ -144,25 +161,30 @@ async fn query_apple(
     title: &str,
     artist: &str,
     parts: &[String],
-) -> Vec<MatchCandidate> {
+) -> (Vec<MatchCandidate>, Vec<String>) {
     let Some(client) = client.as_mut() else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
     let (limit, min_results) = provider_limits(&Provider::Apple);
+    let mut errors = Vec::new();
     let mut results = match client.search(artist, title, limit).await {
         Ok(candidates) => candidates,
         Err(error) => {
             tracing::warn!("Apple falló: {error}");
+            errors.push(format!("Apple: {error}"));
             Vec::new()
         }
     };
     if results.len() < min_results && parts.len() > 1 {
         match client.search(&parts[0], title, limit).await {
             Ok(candidates) => results.extend(candidates),
-            Err(error) => tracing::warn!("Apple falló (fallback): {error}"),
+            Err(error) => {
+                tracing::warn!("Apple falló (fallback): {error}");
+                errors.push(format!("Apple (fallback): {error}"));
+            }
         }
     }
-    results
+    (results, errors)
 }
 
 async fn query_deezer(
@@ -170,25 +192,30 @@ async fn query_deezer(
     title: &str,
     artist: &str,
     parts: &[String],
-) -> Vec<MatchCandidate> {
+) -> (Vec<MatchCandidate>, Vec<String>) {
     let Some(client) = client.as_mut() else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
     let (limit, min_results) = provider_limits(&Provider::Deezer);
+    let mut errors = Vec::new();
     let mut results = match client.search(artist, title, limit).await {
         Ok(candidates) => candidates,
         Err(error) => {
             tracing::warn!("Deezer falló: {error}");
+            errors.push(format!("Deezer: {error}"));
             Vec::new()
         }
     };
     if results.len() < min_results && parts.len() > 1 {
         match client.search(&parts[0], title, limit).await {
             Ok(candidates) => results.extend(candidates),
-            Err(error) => tracing::warn!("Deezer falló (fallback): {error}"),
+            Err(error) => {
+                tracing::warn!("Deezer falló (fallback): {error}");
+                errors.push(format!("Deezer (fallback): {error}"));
+            }
         }
     }
-    results
+    (results, errors)
 }
 
 async fn query_spotify(
@@ -196,21 +223,35 @@ async fn query_spotify(
     title: &str,
     artist: &str,
     parts: &[String],
-) -> Vec<MatchCandidate> {
+) -> (Vec<MatchCandidate>, Vec<String>) {
     let Some(bridge) = bridge.as_mut() else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
     let (limit, min_results) = provider_limits(&Provider::Spotify);
     let query = format!("{title} {artist}");
-    let mut results = bridge.search(&query, limit).await;
-    if results.is_empty() {
+    let mut errors = Vec::new();
+    let mut results = match bridge.search_detailed(&query, limit).await {
+        Ok(candidates) => candidates,
+        Err(error) => {
+            tracing::warn!("Spotify falló: {error}");
+            errors.push(format!("Spotify: {error}"));
+            Vec::new()
+        }
+    };
+    if results.is_empty() && errors.is_empty() {
         tracing::warn!("Spotify no devolvió candidatos para '{query}'");
     }
     if results.len() < min_results && parts.len() > 1 {
         let fallback_query = format!("{title} {}", parts[0]);
-        results.extend(bridge.search(&fallback_query, limit).await);
+        match bridge.search_detailed(&fallback_query, limit).await {
+            Ok(candidates) => results.extend(candidates),
+            Err(error) => {
+                tracing::warn!("Spotify falló (fallback): {error}");
+                errors.push(format!("Spotify (fallback): {error}"));
+            }
+        }
     }
-    results
+    (results, errors)
 }
 
 /// Mapa de fallos por proveedor para diagnóstico.
@@ -263,6 +304,19 @@ mod tests {
         let mut registry = ProviderRegistry::new();
         let results = registry.search_all("Artist", "Title").await;
         assert!(results.is_empty());
+    }
+
+    #[tokio::test]
+    async fn search_for_file_detailed_reports_provider_failure() {
+        let mut registry = ProviderRegistry::new()
+            .with_spotify("soniq-python-inexistente", "spotify-bridge-inexistente.py");
+        let file = FileInfo::new("Title", "Artist", "", 0);
+        let (matches, errors) = registry.search_for_file_detailed(&file).await;
+        assert!(matches.is_empty());
+        assert!(
+            errors.iter().any(|error| error.contains("Spotify")),
+            "errores: {errors:?}"
+        );
     }
 
     #[test]

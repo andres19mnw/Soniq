@@ -76,20 +76,32 @@ impl SpotifyBridge {
     /// Devuelve `[]` si el proceso falla, hace timeout o devuelve JSON
     /// inválido (nunca propaga errores que tumben el pipeline).
     pub async fn search(&mut self, query: &str, limit: usize) -> Vec<MatchCandidate> {
-        match self.run_bridge(&[
-            "--action",
-            "search",
-            "--query",
-            query,
-            "--limit",
-            &limit.to_string(),
-        ]) {
+        match self.search_detailed(query, limit).await {
             Ok(output) => output,
             Err(e) => {
                 warn!("Spotify bridge falló: {e}");
                 Vec::new()
             }
         }
+    }
+
+    /// Variante de [`Self::search`] que propaga el error del puente para
+    /// diagnóstico (el registro lo convierte en advertencia/error de proveedor).
+    pub async fn search_detailed(
+        &mut self,
+        query: &str,
+        limit: usize,
+    ) -> ProviderResult<Vec<MatchCandidate>> {
+        let limit = limit.to_string();
+        self.run_bridge_with_timeout(&[
+            "--action",
+            "search",
+            "--query",
+            query,
+            "--limit",
+            limit.as_str(),
+        ])
+        .await
     }
 
     /// Obtiene el detalle completo de una pista de Spotify por ID.
@@ -106,46 +118,8 @@ impl SpotifyBridge {
         }
     }
 
-    /// Ejecuta el puente como proceso externo y parsea la salida JSON.
-    fn run_bridge(&self, args: &[&str]) -> ProviderResult<Vec<MatchCandidate>> {
-        let mut cmd = Command::new(&self.python_exe);
-        silent_command(&mut cmd);
-        cmd.arg(&self.bridge_script).args(args);
-
-        let output = cmd
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
-            .map_err(|e| ProviderError::external_process("spotify_bridge", e.to_string()))?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(ProviderError::external_process(
-                "spotify_bridge",
-                format!(
-                    "código de salida {}: {}",
-                    output.status.code().unwrap_or(-1),
-                    stderr
-                ),
-            ));
-        }
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let parsed: SpotifyBridgeOutput = serde_json::from_str(&stdout).map_err(|e| {
-            ProviderError::external_process(
-                "spotify_bridge",
-                format!("JSON inválido en stdout: {e}"),
-            )
-        })?;
-
-        let candidates = parsed.candidates.unwrap_or_default();
-        Ok(candidates.into_iter().map(Self::map_candidate).collect())
-    }
-
-    /// Ejecuta el puente con timeout (wrapper async sobre `run_bridge`).
-    ///
-    /// Nota: `run_bridge` es síncrono porque `Command::output()` bloquea.
-    /// Se ejecuta en `tokio::task::spawn_blocking` para no bloquear el runtime.
+    /// Ejecuta el puente con timeout en un hilo bloqueante para no bloquear el
+    /// runtime de Tokio y parsea la salida JSON.
     pub async fn run_bridge_with_timeout(
         &self,
         args: &[&str],

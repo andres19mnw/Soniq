@@ -476,9 +476,6 @@ impl LrclibClient {
         if query.is_empty() {
             if let Some(isrc) = isrc.map(str::trim).filter(|value| !value.is_empty()) {
                 query.push(format!("q={}", urlencoding::encode(isrc)));
-            } else if !title.is_empty() || !artist.is_empty() {
-                let term = format!("{artist} {title}");
-                query.push(format!("q={}", urlencoding::encode(term.trim())));
             } else {
                 return Ok(missing_lyrics_result());
             }

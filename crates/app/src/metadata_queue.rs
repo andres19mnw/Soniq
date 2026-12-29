@@ -209,6 +209,7 @@ impl MetadataFields {
             lyrics,
             cover_url: non_empty(&self.cover_url),
             cover_bytes: None,
+            clear_cover: false,
         })
     }
 }

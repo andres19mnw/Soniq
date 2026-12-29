@@ -64,5 +64,6 @@ pub use pipeline::{
 };
 pub use scan::{is_audio_path, scan_folder, AudioFileEntry, AUDIO_EXTENSIONS};
 pub use writer::{
-    write_metadata, write_metadata_with_cover, FinalMetadata, WriteOptions, WriteOutcome,
+    write_metadata, write_metadata_with_cover, write_metadata_with_http, FinalMetadata,
+    WriteOptions, WriteOutcome,
 };
