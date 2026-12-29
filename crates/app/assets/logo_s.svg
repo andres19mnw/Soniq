@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1254 1254" fill="none">
+  <defs>
+    <linearGradient id="ribbonGradient" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#00D4FF"/>
+      <stop offset="50%" stop-color="#6B5FFF"/>
+      <stop offset="100%" stop-color="#B24BF3"/>
+    </linearGradient>
+  </defs>
+  <path d="M 937 293 C 750 250, 500 300, 420 420 C 340 540, 400 680, 580 720 C 760 760, 900 820, 920 920 C 940 1020, 850 1080, 700 1060 C 550 1040, 450 980, 400 920 L 460 840 C 520 880, 620 920, 700 940 C 780 960, 840 940, 840 900 C 840 860, 720 820, 580 800 C 440 780, 300 720, 280 580 C 260 440, 360 320, 500 280 C 640 240, 820 260, 937 320 Z" fill="url(#ribbonGradient)"/>
+</svg>

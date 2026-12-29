@@ -3,14 +3,22 @@
 //! GPUI rasteriza el SVG como máscara alfa y lo tiñe con `text_color`, así que
 //! todos los iconos se dibujan en un solo color y heredan el tono semántico.
 //! Los bytes viven en el binario y se sirven mediante un `AssetSource` propio.
+//! El logo de marca (`brand/logo.png`) se sirve a color, sin teñir.
 
 use std::borrow::Cow;
+
+#[path = "logo_data.rs"]
+mod logo_data;
+pub use logo_data::LOGO_PNG;
 
 /// Fuente de assets que resuelve los iconos embebidos (`icons/<n>.svg`).
 pub struct Assets;
 
 impl gpui::AssetSource for Assets {
     fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
+        if path == "brand/logo.png" {
+            return Ok(Some(Cow::Borrowed(LOGO_PNG)));
+        }
         let Some(index) = icon_index_from_path(path) else {
             return Ok(None);
         };
@@ -22,6 +30,8 @@ impl gpui::AssetSource for Assets {
             Ok((0..ALL.len())
                 .map(|index| gpui::SharedString::from(format!("{index}.svg")))
                 .collect())
+        } else if path == "brand" {
+            Ok(vec![gpui::SharedString::from("logo.png")])
         } else {
             Ok(Vec::new())
         }
@@ -86,7 +96,7 @@ mod tests {
 
 pub const PLAYLISTS: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h11"/><path d="M3 12h11"/><path d="M3 18h7"/><circle cx="17.5" cy="16" r="3.5"/><path d="M21 16V6l-3 1"/></svg>"##;
 
-pub const IMPORT: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/></svg>"##;
+pub const IMPORT: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><path d="M14 2v6h6"/><path d="M12 17v-5"/><path d="m9.5 14.5 2.5 2.5 2.5-2.5"/></svg>"##;
 
 pub const LOGS: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m5 17 6-6-6-6"/><path d="M12 19h7"/></svg>"##;
 
