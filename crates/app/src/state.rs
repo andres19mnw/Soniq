@@ -99,6 +99,8 @@ pub enum MetadataAnalysisOrigin {
 pub enum MetadataLyricsKind {
     AutoInitial,
     Refetch,
+    /// C6 (Y9): botón "Re-consultar letras" del modal de revisión.
+    ModalRefetch,
 }
 
 /// Tipo de escritura de metadatos en la vista Metadata.
@@ -3148,6 +3150,7 @@ pub fn rescan_metadata(
     db: &Database,
     title: &str,
     artist: &str,
+    album: Option<&str>,
     _tx: &Sender<BackgroundMessage>,
 ) -> Result<Vec<MatchCandidate>, String> {
     let rt =
@@ -3166,7 +3169,8 @@ pub fn rescan_metadata(
     }
 
     let mut candidates = search_candidates(&rt, &mut registry, artist, title);
-    let file_info = FileInfo::new(title, artist, "", 0);
+    // C6 (Y9): el álbum editado en el modal participate del scoring.
+    let file_info = FileInfo::new(title, artist, album.unwrap_or_default(), 0);
     score_and_sort(&file_info, &mut candidates);
 
     Ok(candidates.into_iter().take(5).collect())
@@ -3362,11 +3366,14 @@ pub fn spawn_accept_metadata(
 }
 
 /// Lanza un re-escaneo de metadatos en un hilo de fondo.
+///
+/// C6 (Y9): `album` es el override opcional del modal (afecta al scoring).
 pub fn spawn_rescan_metadata(
     db_path: PathBuf,
     video_id: String,
     title: String,
     artist: String,
+    album: Option<String>,
     tx: Sender<BackgroundMessage>,
 ) {
     thread::spawn(move || {
@@ -3376,9 +3383,41 @@ pub fn spawn_rescan_metadata(
                 .get_track(&video_id)
                 .map_err(|error| format!("no se pudo leer la pista: {error}"))?
                 .ok_or_else(|| format!("la pista {video_id} no existe"))?;
-            rescan_metadata(&db, &title, &artist, &tx)
+            rescan_metadata(&db, &title, &artist, album.as_deref(), &tx)
         })();
         let _ = tx.send(BackgroundMessage::MetadataCandidates { video_id, result });
+    });
+}
+
+/// C6 (Y9): consulta letras sincronizadas para el modal de revisión usando el
+/// título/artista actuales. El resultado llega como `MetadataLyrics` con
+/// `kind = ModalRefetch` y `path` vacío (el modal lo asocia por `video_id`).
+pub fn spawn_modal_lyrics_refetch(
+    db_path: PathBuf,
+    video_id: String,
+    title: String,
+    artist: String,
+    duration_ms: i64,
+    tx: Sender<BackgroundMessage>,
+) {
+    let video_id_for_message = video_id.clone();
+    thread::spawn(move || {
+        let result = (|| -> Result<Option<(String, String)>, String> {
+            let rt = Runtime::new()
+                .map_err(|error| format!("no se pudo iniciar el runtime async: {error}"))?;
+            let _db = open_metadata_db(&db_path)?;
+            let duration = if duration_ms > 0 {
+                Some(duration_ms as f64 / 1000.0)
+            } else {
+                None
+            };
+            rt.block_on(run_metadata_lyrics_async(title, artist, duration, None))
+        })();
+        let _ = tx.send(BackgroundMessage::MetadataLyrics {
+            path: std::path::PathBuf::from(format!("modal:{video_id_for_message}")),
+            kind: MetadataLyricsKind::ModalRefetch,
+            result: result.map_err(|error| error.to_string()),
+        });
     });
 }
 

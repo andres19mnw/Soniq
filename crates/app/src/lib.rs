@@ -54,9 +54,10 @@ use soniq_storage::{
 
 use state::{
     label_for_track_status, load_playlist_summaries, load_tracks, now_clock, spawn_apply_candidate,
-    spawn_approve, spawn_download, spawn_fetch_sync, spawn_import, spawn_rescan_metadata,
-    spawn_sync, spawn_update_deps, tone_for_log_level, tone_for_track_status, BackgroundMessage,
-    LogEntry, LogLevel, Operation, PlaylistSummary, Tone, View,
+    spawn_approve, spawn_download, spawn_fetch_sync, spawn_import, spawn_modal_lyrics_refetch,
+    spawn_rescan_metadata, spawn_sync, spawn_update_deps, tone_for_log_level,
+    tone_for_track_status, BackgroundMessage, LogEntry, LogLevel, Operation, PlaylistSummary, Tone,
+    View,
 };
 
 actions!(soniq_modal, [DismissPendingModal]);
@@ -1242,6 +1243,8 @@ impl SoniqApp {
             .value()
             .trim()
             .to_string();
+        // C6 (Y9): el álbum editado en el modal se usa como override de scoring.
+        let album = self.pending_modal_album.read(cx).value().trim().to_string();
         if title.is_empty() && artist.is_empty() {
             self.pending_modal_error =
                 Some("Escribe al menos un título o artista para re-escanear.".to_string());
@@ -1262,6 +1265,52 @@ impl SoniqApp {
             video_id,
             title,
             artist,
+            if album.is_empty() { None } else { Some(album) },
+            self.tx.clone(),
+        );
+        cx.notify();
+    }
+
+    /// C6 (Y9): "Re-consultar letras" del modal — consulta BetterLyrics/LRCLIB
+    /// con el título/artista actuales y rellena el textarea de letras.
+    fn refetch_modal_lyrics(&mut self, cx: &mut Context<Self>) {
+        if self.busy.is_some() {
+            return;
+        }
+        let Some(video_id) = self.pending_modal_track.clone() else {
+            return;
+        };
+        let title = self.pending_modal_title.read(cx).value().trim().to_string();
+        let artist = self
+            .pending_modal_artist
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if title.is_empty() && artist.is_empty() {
+            self.pending_modal_error =
+                Some("Escribe al menos un título o artista para consultar letras.".to_string());
+            cx.notify();
+            return;
+        }
+        let duration_ms = self
+            .tracks
+            .iter()
+            .find(|track| track.video_id == video_id)
+            .map(|track| track.duration_ms)
+            .unwrap_or(0);
+        self.pending_modal_error = None;
+        self.busy = Some(Operation::Sync);
+        self.push_log(
+            LogLevel::Info,
+            format!("Consultando letras de '{title}' / '{artist}'…"),
+        );
+        spawn_modal_lyrics_refetch(
+            self.db_path.clone(),
+            video_id,
+            title,
+            artist,
+            duration_ms,
             self.tx.clone(),
         );
         cx.notify();
@@ -1663,6 +1712,39 @@ impl SoniqApp {
                 self.metadata_handle_analyzed(path, origin, result, prefetched_lyrics, cx);
             }
             BackgroundMessage::MetadataLyrics { path, kind, result } => {
+                // C6 (Y9): el "Re-consultar letras" del modal no toca la vista
+                // Metadata; rellena el textarea de letras del modal.
+                if kind == state::MetadataLyricsKind::ModalRefetch {
+                    let video_id = path
+                        .to_string_lossy()
+                        .trim_start_matches("modal:")
+                        .to_string();
+                    if self.pending_modal_track.as_deref() == Some(video_id.as_str()) {
+                        match result {
+                            Ok(Some((lyrics, provider))) => {
+                                self.pending_modal_lyrics.update(cx, |input, cx| {
+                                    input.set_value(lyrics, cx)
+                                });
+                                self.pending_modal_error = None;
+                                self.push_log(
+                                    LogLevel::Success,
+                                    format!("Letras sincronizadas ({provider}) cargadas en el modal."),
+                                );
+                            }
+                            Ok(None) => {
+                                self.pending_modal_error = Some(
+                                    "Sin letras sincronizadas para este título/artista.".to_string(),
+                                );
+                            }
+                            Err(error) => {
+                                self.pending_modal_error =
+                                    Some(format!("No se pudieron consultar las letras: {error}"));
+                            }
+                        }
+                    }
+                    cx.notify();
+                    return;
+                }
                 self.metadata_handle_lyrics(path, kind, result, cx);
             }
             BackgroundMessage::MetadataEditPrepared {
@@ -2075,6 +2157,7 @@ impl SoniqApp {
             video_id,
             title,
             artist,
+            None, // el Inspector no expone override de álbum
             self.tx.clone(),
         );
         cx.notify();
@@ -5321,6 +5404,18 @@ impl SoniqApp {
                     busy,
                     cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
                         this.start_modal_rescan(cx);
+                    }),
+                ))
+                // C6 (Y9): re-consulta letras sincronizadas con el título/artista
+                // actuales y rellena el textarea.
+                .child(button(
+                    "pending-modal-refetch-lyrics",
+                    "Re-consultar letras",
+                    None,
+                    ButtonKind::Secondary,
+                    busy,
+                    cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                        this.refetch_modal_lyrics(cx);
                     }),
                 ))
                 .when(

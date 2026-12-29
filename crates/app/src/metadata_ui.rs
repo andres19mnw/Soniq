@@ -1301,6 +1301,9 @@ impl SoniqApp {
                     Err(_) => {}
                 }
             }
+            // C6 (Y9): `ModalRefetch` lo consume `handle_message` (modal de
+            // revisión); este handler nunca debe recibirlo.
+            MetadataLyricsKind::ModalRefetch => {}
         }
         cx.notify();
     }
