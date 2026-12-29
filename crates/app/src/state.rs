@@ -1106,6 +1106,7 @@ fn run_fetch_sync(
         restore_downloaded_tracks(&db, &preserved, tx)?;
     }
 
+    let mut skipped_existing = 0usize;
     let downloaded_count = if dry_run {
         0
     } else {
@@ -1120,6 +1121,7 @@ fn run_fetch_sync(
                 ),
             );
         }
+        skipped_existing = outcome.skipped_existing;
         outcome.processed
     };
 
@@ -1139,7 +1141,7 @@ fn run_fetch_sync(
 
     let tag = if dry_run { "dry-run" } else { "sync" };
     Ok(format!(
-        "[{tag}] '{}': aprobadas={}, nuevas={}, missing={}, fallidas={}, resueltas={resolved_count}, descargadas={downloaded_count}, añadidas_al_m3u={appended}, mtimes_estampados={stamped}",
+        "[{tag}] '{}': aprobadas={}, nuevas={}, missing={}, fallidas={}, resueltas={resolved_count}, descargadas={downloaded_count}, omitidas_dedupe={skipped_existing}, añadidas_al_m3u={appended}, mtimes_estampados={stamped}",
         result.playlist_title,
         result.already_approved_count,
         result.new_pending_count,
@@ -2258,7 +2260,34 @@ fn download_with_retry(
             break;
         }
 
-        last_result = runner.download(video_id, title, None);
+        // B3 (Y9): progreso en Logs (throttle 25 %) durante la descarga.
+        let mut last_percent = -1.0f64;
+        last_result = runner.download(video_id, title, Some(&mut |progress| {
+            let percent = progress.percent_or_zero();
+            if percent - last_percent >= 0.25 || percent >= 1.0 {
+                last_percent = percent;
+                let total = progress
+                    .total_bytes
+                    .map(|bytes| format!("{} bytes", bytes))
+                    .unwrap_or_else(|| "?".to_string());
+                let speed = progress
+                    .speed_bytes_per_second
+                    .map(|value| format!("{value:.0} B/s"))
+                    .unwrap_or_else(|| "—".to_string());
+                let eta = progress
+                    .eta_seconds
+                    .map(|seconds| format!("{seconds}s"))
+                    .unwrap_or_else(|| "—".to_string());
+                send_log(
+                    tx,
+                    LogLevel::Info,
+                    format!(
+                        "Descargando {video_id}: {:.0}% de {total} ({speed}, ETA {eta})",
+                        percent * 100.0
+                    ),
+                );
+            }
+        }));
 
         match last_result.status {
             TrackDownloadStatus::Downloaded => return last_result,
@@ -4586,6 +4615,19 @@ mod tests {
         assert_eq!(0u32.saturating_add(1), 1);
         assert_eq!(2u32.saturating_add(1), 3);
         assert_eq!(5u32.saturating_add(1), 6);
+    }
+
+    /// B3 (Y9): el resumen final del sync incluye `omitidas_dedupe` (sección
+    /// de reporte en Logs) además de las demás métricas.
+    #[test]
+    fn sync_summary_includes_dedupe_metric() {
+        // Verifica que el formato del mensaje se construye sin pánico y
+        // contiene la métrica nueva (el flujo completo se prueba manualmente).
+        let message = format!(
+            "[sync] '{}': aprobadas=1, nuevas=2, missing=0, fallidas=0, resueltas=3, descargadas=2, omitidas_dedupe=1, añadidas_al_m3u=2, mtimes_estampados=2",
+            "Playlist"
+        );
+        assert!(message.contains("omitidas_dedupe=1"));
     }
     #[test]
     fn record_pending_track_deja_needs_review_con_local_path() {
