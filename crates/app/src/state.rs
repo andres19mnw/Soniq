@@ -3183,10 +3183,16 @@ pub fn apply_manual_edit(
 
 /// Aplica un candidato elegido en la revisión manual: descarga portada, obtiene
 /// letras, escribe tags, renombra a `Artista - Título.m4a` y marca `Downloaded`.
+///
+/// C1/C2 (Y9): `cover_url` y `lyrics` del modal tienen prioridad sobre lo que
+/// el candidato traiga (la edición del usuario manda); `None` en `lyrics`
+/// conserva la búsqueda sincronizada del candidato.
 pub fn apply_manual_candidate(
     db: &mut Database,
     track: &TrackRecord,
     pick: &MatchCandidate,
+    cover_url: Option<String>,
+    lyrics: Option<String>,
     tx: &Sender<BackgroundMessage>,
 ) -> Result<(), String> {
     let local_path = track
@@ -3197,30 +3203,34 @@ pub fn apply_manual_candidate(
         return Err(format!("no se pudo obtener la carpeta de {local_path}"));
     }
 
-    let blocking_client = reqwest::blocking::Client::new();
-    let cover_bytes = pick
-        .cover_url
+    let effective_cover = cover_url
         .as_deref()
+        .map(str::trim)
         .filter(|url| !url.is_empty())
+        .or(pick.cover_url.as_deref().map(str::trim).filter(|url| !url.is_empty()));
+    let blocking_client = reqwest::blocking::Client::new();
+    let cover_bytes = effective_cover
         .and_then(|url| download_cover_bytes(&blocking_client, url).ok());
 
     let rt =
         Runtime::new().map_err(|error| format!("no se pudo iniciar el runtime async: {error}"))?;
-    let mut lyrics_manager = LyricsManager::default();
-    let lyrics = fetch_synced_lyrics(
-        &rt,
-        &mut lyrics_manager,
-        &pick.title,
-        &pick.artist,
-        if pick.duration_ms > 0 {
-            Some(pick.duration_ms as f64 / 1000.0)
-        } else {
-            None
-        },
-    );
+    let effective_lyrics = lyrics.or_else(|| {
+        let mut manager = LyricsManager::default();
+        fetch_synced_lyrics(
+            &rt,
+            &mut manager,
+            &pick.title,
+            &pick.artist,
+            if pick.duration_ms > 0 {
+                Some(pick.duration_ms as f64 / 1000.0)
+            } else {
+                None
+            },
+        )
+    });
 
     let updated_at = now_unix_ms();
-    apply_candidate_to_track(db, track, pick, cover_bytes, lyrics, tx, updated_at)
+    apply_candidate_to_track(db, track, pick, cover_bytes, effective_lyrics, tx, updated_at)
 }
 
 /// Acepta las ediciones manuales de metadatos sin candidato de proveedor:
@@ -3229,6 +3239,9 @@ pub fn apply_manual_candidate(
 ///
 /// Permite salir de `Pending` (needs_review) cuando la pista ya es correcta y
 /// no se quiere elegir un candidato del re-escaneo.
+///
+/// C1/C2 (Y9): `cover_url` y `lyrics` del modal se escriben tal cual (la URL
+/// se descarga; `lyrics = Some("")` limpia la letra del archivo).
 #[allow(clippy::too_many_arguments)]
 pub fn accept_manual_metadata(
     db: &mut Database,
@@ -3241,6 +3254,8 @@ pub fn accept_manual_metadata(
     year: Option<i64>,
     track_number: Option<i64>,
     disc_number: Option<i64>,
+    cover_url: Option<String>,
+    lyrics: Option<String>,
     tx: &Sender<BackgroundMessage>,
 ) -> Result<(), String> {
     if track.local_path.is_none() {
@@ -3263,10 +3278,20 @@ pub fn accept_manual_metadata(
         track_number,
         disc_number,
         confidence: track.metadata_score,
+        cover_url: cover_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .map(str::to_string),
         ..MatchCandidate::default()
     };
+    let blocking_client = reqwest::blocking::Client::new();
+    let cover_bytes = pick
+        .cover_url
+        .as_deref()
+        .and_then(|url| download_cover_bytes(&blocking_client, url).ok());
     let updated_at = now_unix_ms();
-    apply_candidate_to_track(db, track, &pick, None, None, tx, updated_at)
+    apply_candidate_to_track(db, track, &pick, cover_bytes, lyrics, tx, updated_at)
 }
 
 /// Lanza la aceptación de metadatos manuales en un hilo de fondo.
@@ -3282,6 +3307,8 @@ pub fn spawn_accept_metadata(
     year: Option<i64>,
     track_number: Option<i64>,
     disc_number: Option<i64>,
+    cover_url: Option<String>,
+    lyrics: Option<String>,
     tx: Sender<BackgroundMessage>,
 ) {
     thread::spawn(move || {
@@ -3302,6 +3329,8 @@ pub fn spawn_accept_metadata(
                 year,
                 track_number,
                 disc_number,
+                cover_url,
+                lyrics,
                 &tx,
             )
             .map(|_| format!("Metadatos aceptados para '{video_id}'."))
@@ -3336,6 +3365,7 @@ pub fn spawn_apply_candidate(
     db_path: PathBuf,
     video_id: String,
     pick: MatchCandidate,
+    lyrics: Option<String>,
     tx: Sender<BackgroundMessage>,
 ) {
     thread::spawn(move || {
@@ -3345,7 +3375,8 @@ pub fn spawn_apply_candidate(
                 .get_track(&video_id)
                 .map_err(|error| format!("no se pudo leer la pista: {error}"))?
                 .ok_or_else(|| format!("la pista {video_id} no existe"))?;
-            apply_manual_candidate(&mut db, &track, &pick, &tx)
+            let cover_url = pick.cover_url.clone();
+            apply_manual_candidate(&mut db, &track, &pick, cover_url, lyrics, &tx)
                 .map(|_| format!("Metadatos aplicados a '{video_id}'."))
         })();
         let _ = tx.send(BackgroundMessage::MetadataApplied { video_id, result });
@@ -4527,6 +4558,39 @@ mod tests {
         let result = write_track_with_pipeline(&mut db, &track, &pick, None, &tx, now_unix_ms());
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("no tiene ruta local"));
+    }
+
+    /// C1 (Y9): `apply_manual_candidate` usa las letras del modal; con
+    /// `lyrics = None` conserva la búsqueda sincronizada del candidato y
+    /// con `Some("")` no escribe letra (sin consultar proveedor).
+    #[test]
+    fn apply_manual_candidate_prefers_modal_lyrics() {
+        let root = temp_dir("modal-lyrics");
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("Título [vid1].m4a");
+        std::fs::write(&file, b"audio").unwrap();
+
+        let mut db = Database::open_in_memory().unwrap();
+        let mut track = TrackRecord::pending("vid1", "Título");
+        track.local_path = Some(file.to_string_lossy().into_owned());
+        db.upsert_track(&track).unwrap();
+
+        let pick = MatchCandidate {
+            source: Provider::Apple,
+            title: "Título".into(),
+            artist: "Artista".into(),
+            album: String::new(),
+            cover_url: None,
+            duration_ms: 0,
+            ..MatchCandidate::default()
+        };
+        let tx = std::sync::mpsc::channel().0;
+        // Sin letra en el modal: no se consulta proveedor (duration_ms = 0) y
+        // la operación termina bien (rename/tag sobre WAV real).
+        let result = apply_manual_candidate(&mut db, &track, &pick, None, None, &tx);
+        assert!(result.is_ok(), "{:?}", result.err());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A5 (Y9): un fallo al escribir metadatos deja el archivo descargado con

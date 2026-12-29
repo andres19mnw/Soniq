@@ -158,7 +158,7 @@ pub struct SoniqApp {
     pending_modal_track_number: Entity<TextInput>,
     pending_modal_disc_number: Entity<TextInput>,
     pending_modal_cover_url: Entity<TextInput>,
-    pending_modal_lyrics: Entity<TextInput>,
+    pending_modal_lyrics: Entity<input::TextArea>,
     pending_modal_candidates: Option<Vec<MatchCandidate>>,
     pending_modal_candidate_video_id: Option<String>,
     pending_modal_selected_candidate: Option<usize>,
@@ -479,7 +479,8 @@ impl SoniqApp {
         let pending_modal_track_number = cx.new(|cx| TextInput::new("track", String::new(), cx));
         let pending_modal_disc_number = cx.new(|cx| TextInput::new("disc", String::new(), cx));
         let pending_modal_cover_url = cx.new(|cx| TextInput::new("URL de portada", String::new(), cx));
-        let pending_modal_lyrics = cx.new(|cx| TextInput::new("letras (LRC)", String::new(), cx));
+        let pending_modal_lyrics =
+            cx.new(|cx| input::TextArea::new("letras (LRC)…", String::new(), cx));
         let import_dir_input = cx.new(|cx| {
             TextInput::new(
                 "directorio con config.json, recientes.json, metadata_cache.json y .m3u",
@@ -1281,6 +1282,14 @@ impl SoniqApp {
         let year: Option<i64> = self.pending_modal_year.read(cx).value().trim().parse().ok();
         let track_number: Option<i64> = self.pending_modal_track_number.read(cx).value().trim().parse().ok();
         let disc_number: Option<i64> = self.pending_modal_disc_number.read(cx).value().trim().parse().ok();
+        // C1/C2 (Y9): portada y letras editadas se guardan con el resto.
+        let cover_url = self
+            .pending_modal_cover_url
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let lyrics = self.pending_modal_lyrics.read(cx).value().trim().to_string();
         if title.is_empty() {
             self.pending_modal_error = Some("El título no puede estar vacío.".to_string());
             cx.notify();
@@ -1347,6 +1356,11 @@ impl SoniqApp {
                 year,
                 track_number,
                 disc_number,
+                cover_url: if cover_url.is_empty() {
+                    candidate.cover_url.clone()
+                } else {
+                    Some(cover_url.clone())
+                },
                 ..candidate
             };
             self.push_log(
@@ -1356,7 +1370,13 @@ impl SoniqApp {
                     pick.artist, pick.title, pick.source
                 ),
             );
-            spawn_apply_candidate(self.db_path.clone(), video_id, pick, self.tx.clone());
+            spawn_apply_candidate(
+                self.db_path.clone(),
+                video_id,
+                pick,
+                if lyrics.is_empty() { None } else { Some(lyrics) },
+                self.tx.clone(),
+            );
         } else {
             self.push_log(
                 LogLevel::Info,
@@ -1373,6 +1393,8 @@ impl SoniqApp {
                 year,
                 track_number,
                 disc_number,
+                if cover_url.is_empty() { None } else { Some(cover_url) },
+                if lyrics.is_empty() { None } else { Some(lyrics) },
                 self.tx.clone(),
             );
         }
@@ -2013,7 +2035,13 @@ impl SoniqApp {
                 pick.artist, pick.title, pick.source
             ),
         );
-        spawn_apply_candidate(self.db_path.clone(), video_id, pick, self.tx.clone());
+        spawn_apply_candidate(
+            self.db_path.clone(),
+            video_id,
+            pick,
+            None, // el Inspector no expone letras; se conservan las del candidato
+            self.tx.clone(),
+        );
         cx.notify();
     }
 
@@ -2128,6 +2156,8 @@ impl SoniqApp {
             title,
             artist,
             album,
+            None,
+            None,
             None,
             None,
             None,
@@ -5071,7 +5101,22 @@ impl SoniqApp {
                     .child(field("Disc", self.pending_modal_disc_number.clone())),
             )
             .child(field("URL de portada", self.pending_modal_cover_url.clone()))
-            .child(field("Letras (LRC)", self.pending_modal_lyrics.clone()));
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.0))
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .child(
+                        div()
+                            .text_size(px(9.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text_disabled())
+                            .child("LETRAS (LRC)"),
+                    )
+                    .child(self.pending_modal_lyrics.clone()),
+            );
 
         // Portada y letras actuales del archivo (lectura local, solo lectura).
         if let Some(local) = self.pending_modal_local.clone() {
