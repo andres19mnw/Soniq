@@ -152,12 +152,29 @@ pub struct PlaylistInfo {
     pub entries: Vec<PlaylistEntry>,
 }
 
+/// Deserializa un string tolerando `null` como cadena vacía.
+fn deserialize_null_string<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+/// Deserializa una lista tolerando `null` como lista vacía.
+fn deserialize_null_vec<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Ok(Option::<Vec<T>>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 /// Resultado de búsqueda/extracción de información de `yt-dlp`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct YtDlpVideoInfo {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_string")]
     pub id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_string")]
     pub title: String,
     #[serde(default)]
     pub duration: Option<f64>,
@@ -171,7 +188,7 @@ pub struct YtDlpVideoInfo {
     pub album: Option<String>,
     #[serde(default)]
     pub thumbnail: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_vec")]
     pub thumbnails: Vec<YtDlpThumbnail>,
     #[serde(default)]
     pub webpage_url: Option<String>,
@@ -345,7 +362,7 @@ struct RawPlaylist {
     thumbnails: Vec<YtDlpThumbnail>,
     #[serde(rename = "_type", default)]
     kind: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_vec")]
     entries: Vec<YtDlpVideoInfo>,
 }
 
@@ -1138,6 +1155,25 @@ mod tests {
         assert_eq!(parsed.total_tracks, 1200);
         assert_eq!(parsed.entries[1199].position, 1200);
         assert_eq!(parsed.total_duration_seconds, 36_000);
+    }
+
+    #[test]
+    fn parse_playlist_tolerates_null_fields() {
+        let stdout = r#"{"id":"PL1","title":"Nulls","_type":"playlist","entries":[{"id":"v1","title":null,"duration":null,"uploader":null,"thumbnails":null},{"id":null,"title":"Deleted","duration":45},{"id":"v3","title":"Three","duration":60,"thumbnail":null}]}"#;
+        let playlist = parse_playlist_json(stdout).unwrap();
+        assert_eq!(playlist.total_tracks, 2);
+        assert_eq!(playlist.entries[0].title, "v1");
+        assert_eq!(playlist.entries[0].artist, None);
+        assert_eq!(playlist.entries[0].duration_seconds, None);
+        assert_eq!(playlist.entries[1].video_id, "v3");
+        assert_eq!(playlist.entries[1].title, "Three");
+
+        let search = r#"{"id":"s","title":"Search","entries":[{"id":"v4","title":null,"thumbnails":null}]}"#;
+        let results = parse_search_results_json(search).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].video_id, "v4");
+        assert_eq!(results[0].title, "");
+        assert_eq!(results[0].thumbnail_url, None);
     }
 
     #[test]
