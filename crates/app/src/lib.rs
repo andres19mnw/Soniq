@@ -159,6 +159,9 @@ pub struct SoniqApp {
     pending_modal_disc_number: Entity<TextInput>,
     pending_modal_cover_url: Entity<TextInput>,
     pending_modal_lyrics: Entity<input::TextArea>,
+    /// C4 (Y9): evita que la lectura local tardía pise lo que el usuario
+    /// escribió antes de que llegara `PendingModalLocalRead`.
+    pending_modal_user_edited: bool,
     /// C2b (Y9): el usuario pidió quitar la portada embebida al guardar.
     pending_modal_clear_cover: bool,
     pending_modal_candidates: Option<Vec<MatchCandidate>>,
@@ -710,6 +713,7 @@ impl SoniqApp {
             pending_modal_disc_number,
             pending_modal_cover_url,
             pending_modal_lyrics,
+            pending_modal_user_edited: false,
             pending_modal_clear_cover: false,
             pending_modal_candidates: None,
             pending_modal_candidate_video_id: None,
@@ -1086,6 +1090,10 @@ impl SoniqApp {
 
     fn open_pending_modal(&mut self, track: &TrackRecord, cx: &mut Context<Self>) {
         self.pending_modal_track = Some(track.video_id.clone());
+        // C4 (Y9): captura de "el usuario editó" por campo (ver `render`):
+        // `pending_modal_user_edited` se marca en `select_pending_candidate` y
+        // en la lectura local no se vuelca nada si está a `true`.
+        self.pending_modal_user_edited = false;
         self.pending_modal_title
             .update(cx, |input, cx| input.set_value(track.title.clone(), cx));
         self.pending_modal_artist
@@ -1108,6 +1116,7 @@ impl SoniqApp {
         self.pending_modal_lyrics
             .update(cx, |input, cx| input.set_value(String::new(), cx));
         self.pending_modal_clear_cover = false;
+        self.pending_modal_user_edited = false;
         self.pending_modal_candidates = None;
         self.pending_modal_candidate_video_id = None;
         self.pending_modal_selected_candidate = None;
@@ -1138,6 +1147,7 @@ impl SoniqApp {
         self.pending_modal_error = None;
         self.pending_modal_local = None;
         self.pending_modal_clear_cover = false;
+        self.pending_modal_user_edited = false;
         cx.notify();
     }
 
@@ -1186,6 +1196,9 @@ impl SoniqApp {
         });
         self.pending_modal_selected_candidate = Some(index);
         self.pending_modal_error = None;
+        // C4 (Y9): elegir un candidato es una acción explícita; después la
+        // lectura local no debe pisar esos valores.
+        self.pending_modal_user_edited = true;
         cx.notify();
     }
 
@@ -1284,9 +1297,49 @@ impl SoniqApp {
             .trim()
             .to_string();
         let genre = self.pending_modal_genre.read(cx).value().trim().to_string();
-        let year: Option<i64> = self.pending_modal_year.read(cx).value().trim().parse().ok();
-        let track_number: Option<i64> = self.pending_modal_track_number.read(cx).value().trim().parse().ok();
-        let disc_number: Option<i64> = self.pending_modal_disc_number.read(cx).value().trim().parse().ok();
+        // C5 (Y9): validación numérica explícita (vacío = sin valor; texto o
+        // rango inválido = error visible, no se guarda en silencio).
+        let year_raw = self.pending_modal_year.read(cx).value().trim().to_string();
+        let track_raw = self
+            .pending_modal_track_number
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let disc_raw = self
+            .pending_modal_disc_number
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let (year, track_number, disc_number) = match (
+            parse_optional_i64(&year_raw),
+            parse_optional_i64(&track_raw),
+            parse_optional_i64(&disc_raw),
+        ) {
+            (Ok(year), Ok(track_number), Ok(disc_number)) => {
+                let invalid_year = year.is_some_and(|value| !(1..=9999).contains(&value));
+                let invalid_track = track_number.is_some_and(|value| value <= 0);
+                let invalid_disc = disc_number.is_some_and(|value| value <= 0);
+                if invalid_year || invalid_track || invalid_disc {
+                    self.pending_modal_error = Some(
+                        "Año (1-9999), track y disc (> 0) deben ser valores válidos; \
+                         deja el campo vacío para quitarlo."
+                            .to_string(),
+                    );
+                    cx.notify();
+                    return;
+                }
+                (year, track_number, disc_number)
+            }
+            _ => {
+                self.pending_modal_error = Some(
+                    "Año, track y disc deben ser números enteros (vacío = sin valor).".to_string(),
+                );
+                cx.notify();
+                return;
+            }
+        };
         // C1/C2 (Y9): portada y letras editadas se guardan con el resto.
         let cover_url = self
             .pending_modal_cover_url
@@ -1671,39 +1724,42 @@ impl SoniqApp {
                     match result {
                         Ok(local) => {
                             self.pending_modal_local = Some(local.clone());
-                            // Volcar tags y letras del archivo a los campos del modal
-                            // (solo si el usuario no ha editado nada todavía).
-                            self.pending_modal_album_artist
-                                .update(cx, |input, cx| {
-                                    input.set_value(local.tags.album_artist.clone(), cx)
-                                });
-                            self.pending_modal_genre
-                                .update(cx, |input, cx| input.set_value(local.tags.genre.clone(), cx));
-                            self.pending_modal_year
-                                .update(cx, |input, cx| {
-                                    input.set_value(
-                                        local.tags.year.map(|y| y.to_string()).unwrap_or_default(),
-                                        cx,
-                                    )
-                                });
-                            self.pending_modal_track_number
-                                .update(cx, |input, cx| {
-                                    input.set_value(
-                                        local.tags.track_number.map(|t| t.to_string()).unwrap_or_default(),
-                                        cx,
-                                    )
-                                });
-                            self.pending_modal_disc_number
-                                .update(cx, |input, cx| {
-                                    input.set_value(
-                                        local.tags.disc_number.map(|d| d.to_string()).unwrap_or_default(),
-                                        cx,
-                                    )
-                                });
-                            if !local.tags.lyrics.is_empty() {
-                                self.pending_modal_lyrics.update(cx, |input, cx| {
-                                    input.set_value(local.tags.lyrics.clone(), cx)
-                                });
+                            // C4 (Y9): la lectura local solo vuelca los campos
+                            // que el usuario NO haya editado a mano; si ya
+                            // escribió algo o eligió candidato, no pisa nada.
+                            if !self.pending_modal_user_edited {
+                                self.pending_modal_album_artist
+                                    .update(cx, |input, cx| {
+                                        input.set_value(local.tags.album_artist.clone(), cx)
+                                    });
+                                self.pending_modal_genre
+                                    .update(cx, |input, cx| input.set_value(local.tags.genre.clone(), cx));
+                                self.pending_modal_year
+                                    .update(cx, |input, cx| {
+                                        input.set_value(
+                                            local.tags.year.map(|y| y.to_string()).unwrap_or_default(),
+                                            cx,
+                                        )
+                                    });
+                                self.pending_modal_track_number
+                                    .update(cx, |input, cx| {
+                                        input.set_value(
+                                            local.tags.track_number.map(|t| t.to_string()).unwrap_or_default(),
+                                            cx,
+                                        )
+                                    });
+                                self.pending_modal_disc_number
+                                    .update(cx, |input, cx| {
+                                        input.set_value(
+                                            local.tags.disc_number.map(|d| d.to_string()).unwrap_or_default(),
+                                            cx,
+                                        )
+                                    });
+                                if !local.tags.lyrics.is_empty() {
+                                    self.pending_modal_lyrics.update(cx, |input, cx| {
+                                        input.set_value(local.tags.lyrics.clone(), cx)
+                                    });
+                                }
                             }
                         }
                         Err(_) => {
@@ -5728,6 +5784,31 @@ fn tone_color(tone: Tone) -> Hsla {
         Tone::Success => theme::positive(),
         Tone::Warning => theme::warning(),
         Tone::Error => theme::error(),
+    }
+}
+
+/// C5 (Y9): parsea un campo numérico opcional del modal. `Ok(None)` = vacío;
+/// `Err` = texto no numérico (el modal muestra error y no guarda).
+fn parse_optional_i64(value: &str) -> Result<Option<i64>, ()> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    trimmed.parse::<i64>().map(Some).map_err(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_optional_i64;
+
+    #[test]
+    fn parse_optional_i64_acepta_vacios_y_numeros() {
+        assert_eq!(parse_optional_i64(""), Ok(None));
+        assert_eq!(parse_optional_i64("   "), Ok(None));
+        assert_eq!(parse_optional_i64("1999"), Ok(Some(1999)));
+        assert_eq!(parse_optional_i64("-5"), Ok(Some(-5)));
+        assert_eq!(parse_optional_i64("abc"), Err(()));
+        assert_eq!(parse_optional_i64("12.5"), Err(()));
     }
 }
 
