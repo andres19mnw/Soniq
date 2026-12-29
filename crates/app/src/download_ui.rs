@@ -1487,12 +1487,21 @@ fn toggle_chip(
 }
 
 pub(crate) fn thumbnail(url: Option<&str>, size: f32) -> AnyElement {
+    // La imagen se envuelve en un div con tamaño fijo y `overflow_hidden`:
+    // sin el envoltorio el `<img>` de GPUI puede desbordar su caja (la
+    // miniatura "se pasaba" del hueco que le correspondía en la fila).
     if let Some(url) = url.map(str::trim).filter(|value| !value.is_empty()) {
-        img(SharedString::from(url.to_string()))
+        div()
             .size(px(size))
+            .flex_shrink_0()
             .rounded(px(6.0))
-            .object_fit(ObjectFit::Cover)
-            .with_fallback(move || placeholder_thumbnail(size))
+            .overflow_hidden()
+            .child(
+                img(SharedString::from(url.to_string()))
+                    .size(px(size))
+                    .object_fit(ObjectFit::Cover)
+                    .with_fallback(move || placeholder_thumbnail(size)),
+            )
             .into_any_element()
     } else {
         placeholder_thumbnail(size)

@@ -246,6 +246,9 @@ pub struct SoniqApp {
     playlist_opt_embed_thumbnail: bool,
     playlist_opt_embed_metadata: bool,
     playlist_scroll: ScrollHandle,
+    /// Scroll de la lista de archivos de la vista Metadata (auto-scroll al
+    /// seleccionar con arrastre).
+    metadata_list_scroll: ScrollHandle,
     // --- Vista Metadata (Etapa Y6) ---
     metadata_folder_input: Entity<TextInput>,
     metadata_scan_loading: bool,
@@ -277,6 +280,10 @@ pub struct SoniqApp {
     metadata_drag_active: bool,
     metadata_drag_selecting: bool,
     metadata_drag_last: Option<usize>,
+    /// Posición Y (px) del cursor mientras se arrastra, actualizada por los
+    /// `on_mouse_move` de las filas y el contenedor scrolleable. Se usa para
+    /// el auto-scroll al acercarse a los bordes de la lista.
+    metadata_drag_mouse_y: Option<f32>,
     metadata_reorder_from: Option<usize>,
     metadata_reorder_over: Option<usize>,
     metadata_recent_folders: Vec<String>,
@@ -790,6 +797,7 @@ impl SoniqApp {
             playlist_opt_embed_thumbnail: playlist_settings.embed_thumbnail,
             playlist_opt_embed_metadata: playlist_settings.embed_metadata,
             playlist_scroll: ScrollHandle::new(),
+            metadata_list_scroll: ScrollHandle::new(),
             // --- Vista Metadata (Etapa Y6) ---
             metadata_folder_input,
             metadata_scan_loading: false,
@@ -829,6 +837,7 @@ impl SoniqApp {
             metadata_drag_active: false,
             metadata_drag_selecting: true,
             metadata_drag_last: None,
+            metadata_drag_mouse_y: None,
             metadata_reorder_from: None,
             metadata_reorder_over: None,
             metadata_recent_folders,
@@ -2886,18 +2895,6 @@ impl SoniqApp {
                     .pb(px(18.0))
                     .child(
                         div()
-                            .size(px(28.0))
-                            .rounded(px(7.0))
-                            .bg(theme::accent_soft())
-                            .border_1()
-                            .border_color(theme::accent().opacity(0.28))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(svg_icon(icons::MUSIC, 15.0, theme::accent())),
-                    )
-                    .child(
-                        div()
                             .flex()
                             .flex_col()
                             .gap(px(1.0))
@@ -2926,6 +2923,12 @@ impl SoniqApp {
                     .gap(px(2.0))
                     .px(px(10.0))
                     .child(nav_item(
+                        View::Playlists,
+                        icons::PLAYLISTS,
+                        self.view == View::Playlists,
+                        cx,
+                    ))
+                    .child(nav_item(
                         View::Search,
                         icons::SEARCH,
                         self.view == View::Search,
@@ -2944,9 +2947,15 @@ impl SoniqApp {
                         cx,
                     ))
                     .child(nav_item(
-                        View::Playlists,
-                        icons::PLAYLISTS,
-                        self.view == View::Playlists,
+                        View::Metadata,
+                        icons::MUSIC,
+                        self.view == View::Metadata,
+                        cx,
+                    ))
+                    .child(nav_item(
+                        View::Inspect,
+                        icons::INSPECTOR,
+                        self.view == View::Inspect,
                         cx,
                     ))
                     .child(nav_item(
@@ -2959,18 +2968,6 @@ impl SoniqApp {
                         View::Logs,
                         icons::LOGS,
                         self.view == View::Logs,
-                        cx,
-                    ))
-                    .child(nav_item(
-                        View::Metadata,
-                        icons::MUSIC,
-                        self.view == View::Metadata,
-                        cx,
-                    ))
-                    .child(nav_item(
-                        View::Inspect,
-                        icons::INSPECTOR,
-                        self.view == View::Inspect,
                         cx,
                     )),
             )
@@ -3027,7 +3024,11 @@ impl SoniqApp {
                             .child(subtitle),
                     ),
             )
-            .child(self.inspector_toggle(cx))
+            // El toggle del Inspector solo aparece en "Playlist M3U"; en el
+            // resto de vistas el Inspector está oculto y el botón sobra.
+            .when(self.view == View::Playlists, |el| {
+                el.child(self.inspector_toggle(cx))
+            })
     }
 
     fn inspector_toggle(&self, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -3073,7 +3074,7 @@ impl SoniqApp {
             format!("{count} playlists · Dry-run, Sync y aprobación de snapshots")
         };
 
-        let header = self.view_header("Playlists", subtitle, cx);
+        let header = self.view_header("Playlist M3U", subtitle, cx);
 
         let busy = self.busy.is_some();
         let form_open = self.new_playlist_open;
@@ -5943,7 +5944,10 @@ impl Render for SoniqApp {
         let view = self.render_view(cx);
         let sidebar = self.render_sidebar(cx);
         let status_bar = self.render_status_bar(cx);
-        let inspector = if self.inspector_open {
+        // El Inspector solo tiene sentido en "Playlist M3U": en el resto de
+        // vistas se oculta por completo para que el área principal ocupe todo
+        // el ancho.
+        let inspector = if self.inspector_open && self.view == View::Playlists {
             Some(self.render_inspector(cx))
         } else {
             None

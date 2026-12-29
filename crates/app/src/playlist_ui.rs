@@ -270,7 +270,7 @@ impl SoniqApp {
 
     pub(crate) fn render_playlist(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let header = self.view_header(
-            "Playlist",
+            "Playlist downloader",
             "Inspecciona una playlist de YouTube y descarga solo las pistas que elijas."
                 .to_string(),
             cx,

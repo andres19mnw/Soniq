@@ -209,13 +209,6 @@ impl SoniqApp {
         cx.notify();
     }
 
-    pub(crate) fn metadata_toggle_sort_dir(&mut self, cx: &mut Context<Self>) {
-        self.metadata_sort_dir = self.metadata_sort_dir.flipped();
-        self.metadata_page = 0;
-        self.metadata_display_order = None;
-        cx.notify();
-    }
-
     pub(crate) fn metadata_toggle_file_selection(&mut self, index: usize, cx: &mut Context<Self>) {
         metadata_queue::toggle_selection(
             &mut self.metadata_selected,
@@ -257,6 +250,54 @@ impl SoniqApp {
         self.metadata_drag_selecting = now_selected;
         self.metadata_drag_last = Some(index);
         cx.notify();
+    }
+
+    /// Auto-scroll mientras se arrastra: se invoca desde los `on_mouse_move`
+    /// de las filas y del contenedor scrolleable. Si el cursor está en una
+    /// franja cerca del borde superior/inferior de la lista, desplaza el scroll
+    /// un paso en esa dirección. A diferencia de un timer en segundo plano, no
+    /// interfiere con la selección por arrastre (los `on_mouse_move` de las
+    /// filas siguen llegando con normalidad).
+    ///
+    /// La extensión de la selección hacia las filas reveladas ocurre de forma
+    /// natural: al desplazarse la lista, el cursor (que el usuario mueve) sigue
+    /// disparando `on_mouse_move` sobre las nuevas filas, y `metadata_drag_over`
+    /// extiende la selección. No se fuerza la selección aquí porque los
+    /// `bounds` del scroll se actualizan en el siguiente prepaint (estarían
+    /// desfasados un paso).
+    fn metadata_autoscroll_from_cursor(&mut self, cx: &mut Context<Self>) {
+        if !self.metadata_drag_active {
+            return;
+        }
+        let Some(mouse_y) = self.metadata_drag_mouse_y else {
+            return;
+        };
+        let viewport = self.metadata_list_scroll.bounds();
+        // Sin contenido scrolleable no hay nada que mover.
+        if self.metadata_list_scroll.max_offset().height <= px(0.0) {
+            return;
+        }
+        let edge = px(56.0);
+        let step = px(28.0);
+        let mouse_y_px = gpui::Pixels::from(mouse_y);
+        let near_top = mouse_y_px <= viewport.top() + edge;
+        let near_bottom = mouse_y_px >= viewport.bottom() - edge;
+        if !near_top && !near_bottom {
+            return;
+        }
+        let offset = self.metadata_list_scroll.offset();
+        let max = self.metadata_list_scroll.max_offset();
+        let mut new_y = offset.y;
+        if near_top {
+            new_y = (new_y + step).min(px(0.0));
+        } else {
+            new_y = (new_y - step).max(-max.height);
+        }
+        if new_y != offset.y {
+            self.metadata_list_scroll
+                .set_offset(gpui::Point::new(offset.x, new_y));
+            cx.notify();
+        }
     }
 
     pub(crate) fn metadata_drag_over(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -303,6 +344,9 @@ impl SoniqApp {
             );
         }
         self.metadata_drag_last = Some(index);
+        // Auto-scroll tipo explorador: si la fila arrastrada queda fuera de la
+        // ventana visible, se desplaza lo mínimo para mantenerla a la vista.
+        self.metadata_auto_scroll_to_visible(index);
         cx.notify();
     }
 
@@ -313,10 +357,58 @@ impl SoniqApp {
         {
             self.metadata_drag_active = false;
             self.metadata_drag_last = None;
+            self.metadata_drag_mouse_y = None;
             self.metadata_reorder_from = None;
             self.metadata_reorder_over = None;
             cx.notify();
         }
+    }
+
+    /// Auto-scroll de la lista al arrastrar la selección: si la fila con
+    /// `file_index` está fuera de la ventana visible, se mueve el scroll lo
+    /// mínimo necesario (arriba/abajo) para dejarla a la vista. El handle
+    /// `metadata_list_scroll` trackea las filas hijas del contenedor (cada una
+    /// con su `id`), así que `bounds_for_item` recibe su posición en la página.
+    fn metadata_auto_scroll_to_visible(&mut self, file_index: usize) {
+        let margin = px(8.0);
+        let Some(position) = self.metadata_visible_row_position(file_index) else {
+            return;
+        };
+        let Some(row) = self.metadata_list_scroll.bounds_for_item(position) else {
+            return;
+        };
+        let viewport = self.metadata_list_scroll.bounds();
+        let top = viewport.top() + margin;
+        let bottom = viewport.bottom() - margin;
+        if row.top() < top {
+            self.metadata_list_scroll
+                .set_offset(gpui::Point::new(viewport.origin.x, row.top() - top));
+        } else if row.bottom() > bottom {
+            self.metadata_list_scroll.set_offset(gpui::Point::new(
+                viewport.origin.x,
+                row.bottom() - bottom,
+            ));
+        }
+    }
+
+    /// Posición (índice dentro de la página) de la fila `file_index` en el
+    /// orden visible actual; `None` si no está en la página.
+    fn metadata_visible_row_position(&self, file_index: usize) -> Option<usize> {
+        let page_size = (self.metadata_page_size.max(1)) as usize;
+        let total_pages = if self.metadata_files.is_empty() {
+            1
+        } else {
+            self.metadata_files.len().div_ceil(page_size)
+        };
+        let current_page = self.metadata_page.min(total_pages.saturating_sub(1));
+        let start = current_page.saturating_mul(page_size);
+        let visible: Vec<usize> = self
+            .metadata_ordered_indices()
+            .into_iter()
+            .skip(start)
+            .take(page_size)
+            .collect();
+        visible.iter().position(|index| *index == file_index)
     }
 
     pub(crate) fn metadata_toggle_reorder(&mut self, cx: &mut Context<Self>) {
@@ -1622,23 +1714,33 @@ impl SoniqApp {
             MetadataStep::Scan
         };
 
-        let mut content = div()
-            .id("metadata-content")
+        // Sección superior scrolleable: tarjeta de carpeta, errores de
+        // escaneo y estado vacío. La tarjeta de ARCHIVOS va fuera (hijo
+        // directo acotado) para que su pie quede siempre visible abajo.
+        let mut top = div()
+            .id("metadata-top")
             .flex()
             .flex_col()
             .gap(px(12.0))
-            .flex_1()
-            .min_h(px(0.0))
             .w_full()
+            .flex_shrink_0()
             .overflow_y_scroll()
             .px(px(24.0))
-            .pb(px(24.0));
+            .pb(px(12.0));
+
+        // Tarjeta de ARCHIVOS: hijo directo del root (acotado a la altura
+        // disponible), con la lista scrolleable dentro y el pie fijo abajo.
+        let mut list_card: Option<Div> = None;
 
         match step {
             MetadataStep::Scan => {
-                content = content.child(self.render_metadata_folder_card(cx));
+                // "Expandir lista" oculta la tarjeta de carpeta (M3U, recientes,
+                // escaneo) para que la lista de archivos ocupe toda la pantalla.
+                if !self.metadata_expanded {
+                    top = top.child(self.render_metadata_folder_card(cx));
+                }
                 if let Some(error) = &self.metadata_scan_error {
-                    content = content.child(
+                    top = top.child(
                         div()
                             .flex()
                             .flex_row()
@@ -1660,7 +1762,7 @@ impl SoniqApp {
                     );
                 }
                 if self.metadata_scan_loading {
-                    content = content.child(
+                    top = top.child(
                         div()
                             .flex()
                             .flex_row()
@@ -1680,7 +1782,7 @@ impl SoniqApp {
                             ),
                     );
                 } else if self.metadata_files.is_empty() {
-                    content = content.child(
+                    top = top.child(
                         div()
                             .flex()
                             .flex_col()
@@ -1704,26 +1806,52 @@ impl SoniqApp {
                             )),
                     );
                 } else {
-                    content = content.child(self.render_metadata_list(cx));
+                    list_card = Some(self.render_metadata_list(cx));
                 }
             }
             MetadataStep::Processing => {
-                content = content.child(self.render_metadata_processing(cx));
+                top = top.child(self.render_metadata_processing(cx));
             }
             MetadataStep::Done => {
-                content = content.child(self.render_metadata_done(cx));
+                top = top.child(self.render_metadata_done(cx));
             }
         }
 
-        div()
+        // La sección superior se expande solo cuando no hay tarjeta de lista
+        // (si la hay, la tarjeta ocupa el espacio restante con su pie fijo).
+        // Con tarjeta de lista se limita su alto para garantizar espacio a la
+        // lista y a su pie fijo; el excedente scrollea dentro de `top`.
+        let top = if list_card.is_some() {
+            top.flex_shrink_0().max_h(px(300.0))
+        } else {
+            top.flex_1()
+        };
+
+        let mut root = div()
             .flex()
             .flex_col()
             .flex_1()
             .min_h(px(0.0))
             .w_full()
             .child(header)
-            .child(content)
-            .into_any_element()
+            .child(top);
+        if let Some(card) = list_card {
+            // El envoltorio de la tarjeta debe ser una columna flex acotada
+            // (`flex_1` + `min_h(0)`) para que la tarjeta interior, también
+            // `flex_1`, ocupe el espacio restante y su pie quede fijo abajo.
+            root = root.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .w_full()
+                    .px(px(24.0))
+                    .pb(px(24.0))
+                    .child(card),
+            );
+        }
+        root.into_any_element()
     }
 
     fn render_metadata_folder_card(&mut self, cx: &mut Context<Self>) -> Div {
@@ -2017,9 +2145,21 @@ impl SoniqApp {
                     )),
             );
 
-        let mut list = div().w_full().flex().flex_col().gap(px(8.0)).child(header_row);
+        let mut list = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            // La lista es la parte flexible de la tarjeta: ocupa el espacio
+            // restante para que el contenedor de filas (flex_1) scrollee y el
+            // pie quede fijo abajo, en modo normal y expandido.
+            .flex_1()
+            .min_h(px(0.0))
+            .child(header_row);
 
-        if !expanded {
+        // Búsqueda, orden y selección: siempre visibles, también con la lista
+        // expandida (el usuario quiere conservar estos controles al expandir).
+        {
             // Búsqueda local por nombre.
             let mut search_row = div()
                 .w_full()
@@ -2105,28 +2245,10 @@ impl SoniqApp {
                     FileSortBy::Size,
                     self.metadata_sort_by == FileSortBy::Size,
                 ));
-            if has_m3u {
-                sort_row = sort_row.child(sort_button(
-                    "M3U",
-                    FileSortBy::M3u,
-                    self.metadata_sort_by == FileSortBy::M3u,
-                ));
-            }
-            sort_row = sort_row.child(button(
-                "metadata-sort-direction",
-                match self.metadata_sort_dir {
-                    SortDir::Asc => "Ascendente ▲",
-                    SortDir::Desc => "Descendente ▼",
-                },
-                Some(match self.metadata_sort_dir {
-                    SortDir::Asc => icons::CHEVRON_UP,
-                    SortDir::Desc => icons::CHEVRON_DOWN,
-                }),
-                ButtonKind::Secondary,
-                false,
-                cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
-                    this.metadata_toggle_sort_dir(cx);
-                }),
+            sort_row = sort_row.child(sort_button(
+                "M3U",
+                FileSortBy::M3u,
+                self.metadata_sort_by == FileSortBy::M3u,
             ));
             list = list.child(sort_row);
 
@@ -2244,8 +2366,10 @@ impl SoniqApp {
                         }),
                     )
                     .on_mouse_move(cx.listener(
-                        move |this: &mut Self, _: &MouseMoveEvent, _window, cx| {
+                        move |this: &mut Self, event: &MouseMoveEvent, _window, cx| {
+                            this.metadata_drag_mouse_y = Some(f32::from(event.position.y));
                             this.metadata_drag_over(file_index, cx);
+                            this.metadata_autoscroll_from_cursor(cx);
                         },
                     ))
                     .on_mouse_up(
@@ -2335,81 +2459,109 @@ impl SoniqApp {
                 query_value
             )));
         } else {
-            list = list.child(div().flex().flex_col().gap(px(4.0)).children(rows));
+            // Contenedor scrolleable de las filas: ocupa el espacio restante
+            // (`flex_1` + `min_h(0)`) y scrollea por su cuenta; así el pie
+            // queda fijo abajo. También rastrea la posición Y del cursor para
+            // el auto-scroll continuo al arrastrar cerca de los bordes.
+            let rows_container = div()
+                .id("metadata-file-rows")
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .children(rows)
+                .flex_1()
+                .min_h(px(0.0))
+                .overflow_y_scroll()
+                .track_scroll(&self.metadata_list_scroll)
+                .on_mouse_move(cx.listener(
+                    |this: &mut Self, event: &MouseMoveEvent, _window, cx| {
+                        this.metadata_drag_mouse_y = Some(f32::from(event.position.y));
+                        this.metadata_autoscroll_from_cursor(cx);
+                    },
+                ));
+            list = list.child(rows_container);
         }
 
-        // Pie: resumen, paginación (solo si hay más de una página) y tamaño inline.
-        let footer = div()
+        // Pie fijo: resumen + paginación + acciones. Se mantiene siempre visible
+        // (no desaparece bajo la lista: la lista se recorta y solo el pie queda
+        // al final). El scroll de la lista se limita a su propio área.
+        let mut footer = div()
             .w_full()
             .flex()
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
+            .flex_col()
             .gap(px(8.0))
             .pt(px(2.0))
             .child(
                 div()
-                    .text_size(px(10.5))
-                    .text_color(theme::text_disabled())
-                    .child(if ordered.is_empty() {
-                        format!("0 de {total}")
-                    } else {
-                        format!("Mostrando {}–{} de {}", start + 1, end, ordered.len())
-                    }),
-            )
-            .child(
-                div()
+                    .w_full()
                     .flex()
                     .flex_row()
+                    .flex_wrap()
                     .items_center()
+                    .justify_between()
                     .gap(px(8.0))
-                    .when(total_pages > 1, |el| {
-                        el.child(button(
-                            "metadata-prev-page",
-                            "Anterior",
-                            None,
-                            ButtonKind::Ghost,
-                            current_page == 0,
-                            cx.listener(move |this: &mut Self, _: &ClickEvent, _window, cx| {
-                                this.metadata_prev_page(cx);
-                            }),
-                        ))
-                        .child(
-                            div()
-                                .text_size(px(10.5))
-                                .text_color(theme::text_secondary())
-                                .child(format!("{} / {}", current_page + 1, total_pages)),
-                        )
-                        .child(button(
-                            "metadata-next-page",
-                            "Siguiente",
-                            None,
-                            ButtonKind::Ghost,
-                            current_page + 1 >= total_pages,
-                            cx.listener(move |this: &mut Self, _: &ClickEvent, _window, cx| {
-                                this.metadata_next_page(cx);
-                            }),
-                        ))
-                    })
-                    .child(section_label("POR PÁGINA"))
                     .child(
                         div()
-                            .w(px(64.0))
-                            .child(self.metadata_page_size_input.clone()),
+                            .text_size(px(10.5))
+                            .text_color(theme::text_disabled())
+                            .child(if ordered.is_empty() {
+                                format!("0 de {total}")
+                            } else {
+                                format!("Mostrando {}–{} de {}", start + 1, end, ordered.len())
+                            }),
                     )
-                    .child(button(
-                        "metadata-apply-page-size",
-                        "Aplicar",
-                        None,
-                        ButtonKind::Secondary,
-                        false,
-                        cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
-                            this.metadata_apply_page_size(cx);
-                        }),
-                    )),
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .when(total_pages > 1, |el| {
+                                el.child(button(
+                                    "metadata-prev-page",
+                                    "Anterior",
+                                    None,
+                                    ButtonKind::Ghost,
+                                    current_page == 0,
+                                    cx.listener(move |this: &mut Self, _: &ClickEvent, _window, cx| {
+                                        this.metadata_prev_page(cx);
+                                    }),
+                                ))
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(theme::text_secondary())
+                                        .child(format!("{} / {}", current_page + 1, total_pages)),
+                                )
+                                .child(button(
+                                    "metadata-next-page",
+                                    "Siguiente",
+                                    None,
+                                    ButtonKind::Ghost,
+                                    current_page + 1 >= total_pages,
+                                    cx.listener(move |this: &mut Self, _: &ClickEvent, _window, cx| {
+                                        this.metadata_next_page(cx);
+                                    }),
+                                ))
+                            })
+                            .child(section_label("POR PÁGINA"))
+                            .child(
+                                div()
+                                    .w(px(64.0))
+                                    .child(self.metadata_page_size_input.clone()),
+                            )
+                            .child(button(
+                                "metadata-apply-page-size",
+                                "Aplicar",
+                                None,
+                                ButtonKind::Secondary,
+                                false,
+                                cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                                    this.metadata_apply_page_size(cx);
+                                }),
+                            )),
+                    ),
             );
-        list = list.child(footer);
 
         // Barra de acciones: procesar selección + aplicar orden (selección / M3U).
         let mut actions = div()
@@ -2471,9 +2623,14 @@ impl SoniqApp {
                     .child("Aplicando orden mtime…"),
             );
         }
-        list = list.child(actions);
+        footer = footer.child(actions);
 
-        div()
+        // Tarjeta: cabecera + herramientas, lista scrolleable y pie fijo.
+        // La tarjeta es una columna flex acotada a la altura disponible: la
+        // lista (`list`) es la parte flexible (`flex_1` + `min_h(0)`), de modo
+        // que el pie (resumen + paginación + acciones) queda SIEMPRE visible
+        // abajo sin importar cuántas filas haya.
+        let card = div()
             .w_full()
             .flex()
             .flex_col()
@@ -2483,9 +2640,12 @@ impl SoniqApp {
             .bg(theme::surface())
             .border_1()
             .border_color(theme::border())
+            .flex_1()
+            .min_h(px(0.0))
             .child(section_label(&format!("ARCHIVOS ({total})")))
             .child(list)
-            .into()
+            .child(footer);
+        card.into()
     }
 
     fn render_metadata_done(&mut self, cx: &mut Context<Self>) -> Div {
