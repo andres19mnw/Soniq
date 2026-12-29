@@ -2025,11 +2025,19 @@ pub fn spawn_update_deps(
 /// Aplica un candidato sobre una pista ya descargada: escribe tags, portada,
 /// letras, renombra a `Artista - Título.m4a` y actualiza el registro como
 /// `Downloaded`. Los `cover_bytes` y `lyrics` ya deben estar resueltos.
+/// Aplica un candidato sobre una pista ya descargada: escribe tags, portada,
+/// letras, renombra a `Artista - Título.m4a` y actualiza el registro como
+/// `Downloaded`. Los `cover_bytes` y `lyrics` ya deben estar resueltos.
+///
+/// C2b (Y9): `clear_cover` elimina la portada embebida (`CoverFront`) sin
+/// añadir una nueva (el modal "Quitar portada").
+#[allow(clippy::too_many_arguments)]
 fn apply_candidate_to_track(
     db: &mut Database,
     track: &TrackRecord,
     pick: &MatchCandidate,
     cover_bytes: Option<Vec<u8>>,
+    clear_cover: bool,
     lyrics: Option<String>,
     tx: &Sender<BackgroundMessage>,
     updated_at: i64,
@@ -2068,6 +2076,7 @@ fn apply_candidate_to_track(
         composer: pick.composer.clone(),
         cover: cover_bytes,
         lyrics,
+        clear_cover,
         ..TagUpdate::default()
     };
     if let Err(error) = write_tags(&old_path, &tag_update, WriteTagOptions::default()) {
@@ -3230,7 +3239,7 @@ pub fn apply_manual_candidate(
     });
 
     let updated_at = now_unix_ms();
-    apply_candidate_to_track(db, track, pick, cover_bytes, effective_lyrics, tx, updated_at)
+    apply_candidate_to_track(db, track, pick, cover_bytes, false, effective_lyrics, tx, updated_at)
 }
 
 /// Acepta las ediciones manuales de metadatos sin candidato de proveedor:
@@ -3242,6 +3251,7 @@ pub fn apply_manual_candidate(
 ///
 /// C1/C2 (Y9): `cover_url` y `lyrics` del modal se escriben tal cual (la URL
 /// se descarga; `lyrics = Some("")` limpia la letra del archivo).
+/// C2b (Y9): `clear_cover` elimina la portada embebida sin añadir una nueva.
 #[allow(clippy::too_many_arguments)]
 pub fn accept_manual_metadata(
     db: &mut Database,
@@ -3255,6 +3265,7 @@ pub fn accept_manual_metadata(
     track_number: Option<i64>,
     disc_number: Option<i64>,
     cover_url: Option<String>,
+    clear_cover: bool,
     lyrics: Option<String>,
     tx: &Sender<BackgroundMessage>,
 ) -> Result<(), String> {
@@ -3291,7 +3302,16 @@ pub fn accept_manual_metadata(
         .as_deref()
         .and_then(|url| download_cover_bytes(&blocking_client, url).ok());
     let updated_at = now_unix_ms();
-    apply_candidate_to_track(db, track, &pick, cover_bytes, lyrics, tx, updated_at)
+    apply_candidate_to_track(
+        db,
+        track,
+        &pick,
+        cover_bytes,
+        clear_cover,
+        lyrics,
+        tx,
+        updated_at,
+    )
 }
 
 /// Lanza la aceptación de metadatos manuales en un hilo de fondo.
@@ -3308,6 +3328,7 @@ pub fn spawn_accept_metadata(
     track_number: Option<i64>,
     disc_number: Option<i64>,
     cover_url: Option<String>,
+    clear_cover: bool,
     lyrics: Option<String>,
     tx: Sender<BackgroundMessage>,
 ) {
@@ -3330,6 +3351,7 @@ pub fn spawn_accept_metadata(
                 track_number,
                 disc_number,
                 cover_url,
+                clear_cover,
                 lyrics,
                 &tx,
             )

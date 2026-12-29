@@ -38,9 +38,9 @@ use crate::metadata_queue::{FileSortBy, MetadataQueue, SortDir};
 use soniq_metadata::{AudioFileEntry, LocalMetadata};
 
 use gpui::{
-    actions, div, prelude::*, px, svg, AnyElement, App, ClickEvent, Context, Div, Entity,
-    FontWeight, Hsla, InteractiveElement, IntoElement, KeyBinding, ParentElement, Render,
-    ScrollHandle, SharedString, Stateful, Styled, Window,
+    actions, div, img, prelude::*, px, svg, AnyElement, App, ClickEvent, Context, Div, Entity,
+    FontWeight, Hsla, Image, ImageFormat, ImageSource, InteractiveElement, IntoElement, KeyBinding,
+    ObjectFit, ParentElement, Render, ScrollHandle, SharedString, Stateful, Styled, Window,
 };
 use soniq_core::{MatchCandidate, TrackStatus};
 use soniq_downloader::{DownloadJobManager, DownloadJobSnapshot, PlaylistInfo, SearchResult};
@@ -159,6 +159,8 @@ pub struct SoniqApp {
     pending_modal_disc_number: Entity<TextInput>,
     pending_modal_cover_url: Entity<TextInput>,
     pending_modal_lyrics: Entity<input::TextArea>,
+    /// C2b (Y9): el usuario pidió quitar la portada embebida al guardar.
+    pending_modal_clear_cover: bool,
     pending_modal_candidates: Option<Vec<MatchCandidate>>,
     pending_modal_candidate_video_id: Option<String>,
     pending_modal_selected_candidate: Option<usize>,
@@ -708,6 +710,7 @@ impl SoniqApp {
             pending_modal_disc_number,
             pending_modal_cover_url,
             pending_modal_lyrics,
+            pending_modal_clear_cover: false,
             pending_modal_candidates: None,
             pending_modal_candidate_video_id: None,
             pending_modal_selected_candidate: None,
@@ -1104,6 +1107,7 @@ impl SoniqApp {
             .update(cx, |input, cx| input.set_value(String::new(), cx));
         self.pending_modal_lyrics
             .update(cx, |input, cx| input.set_value(String::new(), cx));
+        self.pending_modal_clear_cover = false;
         self.pending_modal_candidates = None;
         self.pending_modal_candidate_video_id = None;
         self.pending_modal_selected_candidate = None;
@@ -1133,6 +1137,7 @@ impl SoniqApp {
         self.pending_modal_selected_candidate = None;
         self.pending_modal_error = None;
         self.pending_modal_local = None;
+        self.pending_modal_clear_cover = false;
         cx.notify();
     }
 
@@ -1290,6 +1295,7 @@ impl SoniqApp {
             .trim()
             .to_string();
         let lyrics = self.pending_modal_lyrics.read(cx).value().trim().to_string();
+        let clear_cover = self.pending_modal_clear_cover;
         if title.is_empty() {
             self.pending_modal_error = Some("El título no puede estar vacío.".to_string());
             cx.notify();
@@ -1394,6 +1400,7 @@ impl SoniqApp {
                 track_number,
                 disc_number,
                 if cover_url.is_empty() { None } else { Some(cover_url) },
+                clear_cover,
                 if lyrics.is_empty() { None } else { Some(lyrics) },
                 self.tx.clone(),
             );
@@ -2162,6 +2169,7 @@ impl SoniqApp {
             None,
             None,
             None,
+            false, // clear_cover: el Inspector no expone "Quitar portada"
             None,
             self.tx.clone(),
         );
@@ -5100,7 +5108,47 @@ impl SoniqApp {
                     .child(field("Track", self.pending_modal_track_number.clone()))
                     .child(field("Disc", self.pending_modal_disc_number.clone())),
             )
-            .child(field("URL de portada", self.pending_modal_cover_url.clone()))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.0))
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .child(
+                        div()
+                            .text_size(px(9.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text_disabled())
+                            .child("URL DE PORTADA"),
+                    )
+                    .child(self.pending_modal_cover_url.clone())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(button(
+                                "pending-modal-clear-cover",
+                                if self.pending_modal_clear_cover {
+                                    "Portada se quitará al guardar"
+                                } else {
+                                    "Quitar portada"
+                                },
+                                None,
+                                ButtonKind::Ghost,
+                                busy,
+                                cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                                    this.pending_modal_clear_cover = !this.pending_modal_clear_cover;
+                                    this.pending_modal_cover_url
+                                        .update(cx, |input, cx| input.set_value(String::new(), cx));
+                                    this.pending_modal_error = None;
+                                    cx.notify();
+                                }),
+                            )),
+                    ),
+            )
             .child(
                 div()
                     .flex()
@@ -5120,29 +5168,24 @@ impl SoniqApp {
 
         // Portada y letras actuales del archivo (lectura local, solo lectura).
         if let Some(local) = self.pending_modal_local.clone() {
+            // C3 (Y9): la portada embebida se muestra como imagen real
+            // (decodificando su mime), igual que en Inspect.
             let cover_block = if let Some(cover) = &local.cover {
+                let format =
+                    ImageFormat::from_mime_type(&cover.mime).unwrap_or(ImageFormat::Png);
+                let image = Image::from_bytes(format, cover.data.clone());
                 div()
                     .flex()
                     .flex_col()
                     .items_center()
                     .gap(px(6.0))
                     .child(
-                        div()
+                        img(ImageSource::Image(std::sync::Arc::new(image)))
                             .size(px(88.0))
-                            .bg(theme::accent_soft())
                             .rounded(px(4.0))
-                            .overflow_hidden()
-                            .flex()
-                            .items_center()
-                            .justify_center()
+                            .object_fit(ObjectFit::Cover)
                             .border_1()
-                            .border_color(theme::border())
-                            .child(
-                                div()
-                                    .text_size(px(8.0))
-                                    .text_color(theme::text_disabled())
-                                    .child("portada"),
-                            ),
+                            .border_color(theme::border()),
                     )
                     .child(
                         div()
