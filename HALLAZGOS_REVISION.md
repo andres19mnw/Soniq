@@ -135,16 +135,16 @@ en SQLite.
 | 1 | ~~**"Eliminar cookies" no borra nada**~~ **Resuelto:** `start_delete_cookies` ahora borra el archivo del disco (`std::fs::remove_file`), elimina la clave `KEY_COOKIES_TXT` de SQLite inmediatamente y actualiza el estado/en memoria. | `lib.rs:start_delete_cookies` | — |
 | 2 | ~~**"Importar cookies" tampoco importa**~~ **Resuelto:** `start_import_cookies` ahora copia el archivo a la carpeta de la base de datos (`cookies.txt` junto a `soniq.db`), registra la ruta destino en SQLite inmediatamente y actualiza el estado/en memoria. | `lib.rs:start_import_cookies` | — |
 | 3 | ~~**La "consulta opcional de última versión (GitHub)" no existe**~~ **Resuelto:** añadida `spawn_check_yt_dlp_latest_version` (consulta `https://api.github.com/yt-dlp/yt-dlp/releases/latest`); el aviso de actualización ahora compara la **versión instalada** contra la **última versión de GitHub** (antes comparaba contra la ruta configurada, casi siempre distinta). El botón "Comprobar versión" lanza ambas consultas. | `state.rs:spawn_check_yt_dlp_latest_version`, `lib.rs:handle_message`, `lib.rs:start_check_yt_dlp_version` | — |
-| 4 | **"Restablecer valores por defecto" no persiste**: rellena los inputs y structs en memoria pero no llama a `save_settings`, así que al reiniciar vuelven los valores guardados. Tampoco restablece las rutas (`yt_dlp`, `ffmpeg`, `cookies_txt`, `spotify_venv`) ni el umbral heredado. | `lib.rs:2096-2140` | Medio |
+| 4 | ~~**"Restablecer valores por defecto" no persiste**~~ **Resuelto:** `start_reset_settings` ahora rellena inputs, structs, rutas (`yt_dlp`, `ffmpeg`, `cookies_txt`, `spotify_venv`) y umbral heredado, y **persiste** todo en SQLite (`save_app_settings`, `save_match_threshold`, `save_*_settings`, limpia `KEY_COOKIES_CONFIGURED_AT`) con feedback "guardado/error". | `lib.rs:start_reset_settings` | — |
 | 5 | ~~`start_check_yt_dlp_version` usa `self.settings.yt_dlp` (la última **guardada**) en vez del valor actual del input~~ **Resuelto:** ahora usa el valor actual del input `yt_dlp_input`. | `lib.rs:start_check_yt_dlp_version` | — |
 
 ### Entregables de la etapa que no están
 
 | # | Falta | Dónde |
 |---|---|---|
-| 6 | No hay selector nativo de archivo para cookies (solo campo de texto con ruta); la etapa pide "importar/reemplazar cookies `.txt` (selector nativo o ruta)". | `lib.rs:3594-3666` |
-| 7 | `cookies_configured_at` solo se pone al importar en memoria; no se persiste ni se carga al iniciar, así que la fecha desaparece al reiniciar. | `lib.rs:586`, `2173` |
-| 8 | No hay feedback "guardado/error" visible tras guardar (solo log); el `feedback` de la tarjeta es estático. | `lib.rs:3249-3311` |
+| 6 | ~~No hay selector nativo de archivo para cookies (solo campo de texto con ruta); la etapa pide "importar/reemplazar cookies `.txt` (selector nativo o ruta)".~~ **Aceptado como ruta:** no hay crate de diálogo nativo disponible en el workspace (mismo caso que los modales de carpetas); el plan permite "selector nativo **o ruta**" y el campo de ruta ya funciona. | `lib.rs:3594-3666` | — |
+| 7 | ~~`cookies_configured_at` solo se pone al importar en memoria; no se persiste ni se carga al iniciar, así que la fecha desaparece al reiniciar.~~ **Resuelto:** nueva clave `KEY_COOKIES_CONFIGURED_AT` en SQLite; se persiste al importar, se limpia al eliminar y se carga al iniciar. | `lib.rs`, `settings.rs` | — |
+| 8 | ~~No hay feedback "guardado/error" visible tras guardar (solo log); el `feedback` de la tarjeta es estático.~~ **Resuelto:** `feedback_element` muestra el mensaje dinámicamente junto a Guardar/Restablecer y se poda a los 3 s; ahora también lo usan `start_reset_settings` e importar/eliminar cookies. | `lib.rs:render_settings`, `lib.rs:start_reset_settings` | — |
 
 ---
 

@@ -48,8 +48,8 @@ use soniq_m3u::M3uEntry;
 use soniq_storage::{
     load_app_settings, load_download_settings, load_metadata_settings, load_playlist_settings,
     save_app_settings, save_download_settings, save_metadata_settings, save_playlist_settings,
-    AppSettingsDto, Database, DownloadHistoryEntry, DownloadSettings, MetadataSettings,
-    PlaylistSettings, TrackRecord,
+    set_setting, AppSettingsDto, Database, DownloadHistoryEntry, DownloadSettings,
+    MetadataSettings, PlaylistSettings, TrackRecord, KEY_COOKIES_CONFIGURED_AT, KEY_COOKIES_TXT,
 };
 
 use state::{
@@ -352,6 +352,7 @@ impl SoniqApp {
         );
 
         let mut settings = AppSettingsDto::default();
+        let mut cookies_configured_at: Option<String> = None;
         let mut playlists: Vec<PlaylistSummary> = Vec::new();
         let mut tracks: Vec<TrackRecord> = Vec::new();
         let mut selected_playlist_id: Option<i64> = None;
@@ -372,6 +373,10 @@ impl SoniqApp {
                         format!("No se pudieron cargar los ajustes: {error}"),
                     ),
                 }
+                cookies_configured_at = soniq_storage::get_setting(&db, KEY_COOKIES_CONFIGURED_AT)
+                    .ok()
+                    .flatten()
+                    .filter(|value| !value.trim().is_empty());
                 match load_download_settings(&db) {
                     Ok(loaded) => download_settings = loaded,
                     Err(error) => startup_log(
@@ -677,7 +682,7 @@ impl SoniqApp {
             new_playlist_m3u,
             remote_open: false,
             cookies_status,
-            cookies_configured_at: None,
+            cookies_configured_at,
             busy: None,
             update_deps_result: None,
             save_feedback: None,
@@ -2365,7 +2370,42 @@ impl SoniqApp {
 
     // --- Acciones de Ajustes (Etapa Y8) ---
 
+    /// Restablece **todos** los ajustes a sus valores por defecto (inputs,
+    /// structs en memoria y rutas) y **persiste** el resultado en SQLite para
+    /// que sobrevivan al reinicio (hallazgo Y8-4).
     fn start_reset_settings(&mut self, cx: &mut Context<Self>) {
+        // Rutas por defecto (vacías; la app resuelve yt-dlp/ffmpeg del PATH).
+        let default_yt_dlp = String::new();
+        let default_ffmpeg = String::new();
+        let default_cookies = String::new();
+        let default_spotify = String::new();
+        let default_threshold = state::DEFAULT_MATCH_THRESHOLD;
+
+        let _ = self
+            .yt_dlp_input
+            .update(cx, |input, cx| input.set_value(default_yt_dlp.clone(), cx));
+        let _ = self
+            .ffmpeg_input
+            .update(cx, |input, cx| input.set_value(default_ffmpeg.clone(), cx));
+        let _ = self
+            .cookies_input
+            .update(cx, |input, cx| input.set_value(default_cookies.clone(), cx));
+        let _ = self
+            .spotify_input
+            .update(cx, |input, cx| input.set_value(default_spotify.clone(), cx));
+        let _ = self.match_threshold_input.update(
+            cx,
+            |input, cx| input.set_value(default_threshold.to_string(), cx),
+        );
+        self.settings = AppSettingsDto {
+            yt_dlp: default_yt_dlp,
+            ffmpeg: default_ffmpeg,
+            cookies_txt: default_cookies,
+            spotify_venv: default_spotify,
+        };
+        self.cookies_status = "No configurado".to_string();
+        self.cookies_configured_at = None;
+
         self.download_settings = DownloadSettings::default();
         self.playlist_settings = PlaylistSettings::default();
         self.metadata_settings = MetadataSettings::default();
@@ -2407,8 +2447,47 @@ impl SoniqApp {
             .update(cx, |input, cx| input.set_value("100", cx));
         self.settings_metadata_prefetch_lyrics = true;
         self.settings_metadata_auto_write_enabled = true;
+
+        // Persistir en SQLite (mismas claves que `save_settings`).
+        let result = (|| -> Result<(), String> {
+            let mut db = Database::open(&self.db_path)
+                .map_err(|error| format!("no se pudo abrir la base de datos: {error}"))?;
+            save_app_settings(&mut db, &self.settings)
+                .map_err(|error| format!("no se pudieron guardar las rutas: {error}"))?;
+            state::save_match_threshold(&mut db, default_threshold)
+                .map_err(|error| format!("no se pudo guardar el umbral: {error}"))?;
+            save_download_settings(&mut db, &self.download_settings)
+                .map_err(|error| format!("no se pudieron guardar las descargas: {error}"))?;
+            save_playlist_settings(&mut db, &self.playlist_settings)
+                .map_err(|error| format!("no se pudieron guardar las playlists: {error}"))?;
+            save_metadata_settings(&mut db, &self.metadata_settings)
+                .map_err(|error| format!("no se pudo guardar metadata: {error}"))?;
+            set_setting(&mut db, KEY_COOKIES_CONFIGURED_AT, "")
+                .map_err(|error| format!("no se pudo limpiar la fecha de cookies: {error}"))?;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => {
+                self.save_feedback = Some(SaveFeedback {
+                    ok: true,
+                    message: "Valores por defecto restablecidos y guardados.".to_string(),
+                    at: Instant::now(),
+                });
+                self.push_log(LogLevel::Info, "Valores por defecto restablecidos.".to_string());
+            }
+            Err(error) => {
+                self.save_feedback = Some(SaveFeedback {
+                    ok: false,
+                    message: "No se pudo guardar".to_string(),
+                    at: Instant::now(),
+                });
+                self.push_log(
+                    LogLevel::Error,
+                    format!("No se pudieron guardar los valores por defecto: {error}"),
+                );
+            }
+        }
         cx.notify();
-        self.push_log(LogLevel::Info, "Valores por defecto restablecidos.".to_string());
     }
 
     fn start_delete_cookies(&mut self, cx: &mut Context<Self>) {
@@ -2430,8 +2509,10 @@ impl SoniqApp {
         let result = (|| -> Result<(), String> {
             let mut db = Database::open(&self.db_path)
                 .map_err(|error| format!("no se pudo abrir la base de datos: {error}"))?;
-            soniq_storage::set_setting(&mut db, soniq_storage::KEY_COOKIES_TXT, "")
+            soniq_storage::set_setting(&mut db, KEY_COOKIES_TXT, "")
                 .map_err(|error| format!("no se pudo eliminar la configuración: {error}"))?;
+            soniq_storage::set_setting(&mut db, KEY_COOKIES_CONFIGURED_AT, "")
+                .map_err(|error| format!("no se pudo eliminar la fecha: {error}"))?;
             Ok(())
         })();
         match result {
@@ -2489,14 +2570,17 @@ impl SoniqApp {
         // y registrar la ruta destino en SQLite inmediatamente.
         let db_dir = self.db_path.parent().unwrap_or(Path::new("."));
         let dest = db_dir.join("cookies.txt");
+        let configured_at = now_clock();
         let result = (|| -> Result<String, String> {
             std::fs::copy(source, &dest)
                 .map_err(|error| format!("no se pudo copiar a '{}': {error}", dest.display()))?;
             let dest_display = dest.to_string_lossy().into_owned();
             let mut db = Database::open(&self.db_path)
                 .map_err(|error| format!("no se pudo abrir la base de datos: {error}"))?;
-            soniq_storage::set_setting(&mut db, soniq_storage::KEY_COOKIES_TXT, &dest_display)
+            soniq_storage::set_setting(&mut db, KEY_COOKIES_TXT, &dest_display)
                 .map_err(|error| format!("no se pudo registrar la ruta: {error}"))?;
+            soniq_storage::set_setting(&mut db, KEY_COOKIES_CONFIGURED_AT, &configured_at)
+                .map_err(|error| format!("no se pudo registrar la fecha: {error}"))?;
             Ok(dest_display)
         })();
         match result {
@@ -2504,7 +2588,7 @@ impl SoniqApp {
                 self.cookies_input
                     .update(cx, |input, cx| input.set_value(dest_display.clone(), cx));
                 self.cookies_status = "Configurado".to_string();
-                self.cookies_configured_at = Some(now_clock());
+                self.cookies_configured_at = Some(configured_at);
                 self.settings.cookies_txt = dest_display.clone();
                 self.push_log(
                     LogLevel::Success,

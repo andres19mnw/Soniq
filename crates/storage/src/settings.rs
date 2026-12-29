@@ -20,6 +20,8 @@ pub const KEY_METADATA_SETTINGS: &str = "app.metadata";
 /// Clave heredada del umbral; se mantiene sincronizada con Metadata.
 pub const KEY_MATCH_THRESHOLD: &str = "app.match_threshold";
 pub const DEFAULT_MATCH_THRESHOLD: i64 = 80;
+/// Fecha (texto libre) en que se configuraron las cookies de YouTube.
+pub const KEY_COOKIES_CONFIGURED_AT: &str = "app.cookies_configured_at";
 
 /// Valores por defecto para descargas individuales.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

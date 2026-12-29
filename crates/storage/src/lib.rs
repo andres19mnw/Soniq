@@ -38,9 +38,9 @@ pub use settings::{
     get_setting, load_app_settings, load_download_settings, load_metadata_settings,
     load_playlist_settings, save_app_settings, save_download_settings, save_metadata_settings,
     save_playlist_settings, set_setting, DownloadSettings, MetadataSettings, PlaylistSettings,
-    DEFAULT_MATCH_THRESHOLD, KEY_COOKIES_TXT, KEY_DOWNLOAD_SETTINGS, KEY_FFMPEG,
-    KEY_MATCH_THRESHOLD, KEY_METADATA_SETTINGS, KEY_PLAYLIST_SETTINGS, KEY_SPOTIFY_VENV,
-    KEY_YT_DLP,
+    DEFAULT_MATCH_THRESHOLD, KEY_COOKIES_CONFIGURED_AT, KEY_COOKIES_TXT, KEY_DOWNLOAD_SETTINGS,
+    KEY_FFMPEG, KEY_MATCH_THRESHOLD, KEY_METADATA_SETTINGS, KEY_PLAYLIST_SETTINGS,
+    KEY_SPOTIFY_VENV, KEY_YT_DLP,
 };
 
 /// Versión del esquema aplicada por las migraciones iniciales.
