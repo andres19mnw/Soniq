@@ -43,3 +43,8 @@ pub const STAGE: &str = "etapa-2";
 pub fn planned_providers() -> [&'static str; 5] {
     ["apple", "deezer", "betterlyrics", "spotify", "lrclib"]
 }
+
+/// Contenido del script puente de Spotify (`spotify_bridge.py`), incrustado en
+/// el binario para que la app pueda materializarlo en disco sin depender de
+/// rutas relativas al ejecutable.
+pub const SPOTIFY_BRIDGE_SCRIPT: &str = include_str!("../scripts/spotify_bridge.py");

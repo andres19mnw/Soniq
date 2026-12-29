@@ -61,8 +61,8 @@ impl View {
         match self {
             View::Search => "Buscar",
             View::Downloads => "Descargas",
-            View::Playlist => "Playlist",
-            View::Playlists => "Playlists",
+            View::Playlist => "Playlist downloader",
+            View::Playlists => "Playlist M3U",
             View::Metadata => "Metadata",
             View::Inspect => "Inspect",
             View::Import => "Importar",
@@ -1880,6 +1880,84 @@ pub fn python_in_venv(venv: &Path) -> PathBuf {
     }
 }
 
+/// Resuelve el entorno `uv`/`venv` de Spotify a partir del ajuste configurado.
+///
+/// Si el ajuste está vacío, auto-detecta el entorno buscando un venv con
+/// `spotify_scraper` instalado en las ubicaciones típicas (directorio del
+/// ejecutable, directorio actual, `UtilsMusic/spotify-venv` y sus variantes).
+/// Devuelve `None` si no encuentra ningún entorno válido.
+pub fn resolve_spotify_venv(configured: &str) -> Option<PathBuf> {
+    let trimmed = configured.trim();
+    if !trimmed.is_empty() {
+        let path = PathBuf::from(trimmed);
+        if python_in_venv(&path).is_file() {
+            return Some(path);
+        }
+    }
+
+    // Auto-detección: candidatos de venv con `spotify_scraper` instalado.
+    // El entorno típico vive en el directorio hermano de `Soniq`
+    // (`UtilsMusic/spotify-venv`) o dentro del propio directorio de trabajo.
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("spotify-venv"));
+            candidates.push(dir.join(".venv"));
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("spotify-venv"));
+        candidates.push(cwd.join(".venv"));
+        // El entorno suele estar en el directorio hermano de Soniq.
+        if let Some(parent) = cwd.parent() {
+            candidates.push(parent.join("spotify-venv"));
+        }
+    }
+
+    for candidate in &candidates {
+        let python = python_in_venv(candidate);
+        if !python.is_file() {
+            continue;
+        }
+        // Verifica que `spotify_scraper` sea importable en ese entorno.
+        if venv_has_spotify_scraper(&python) {
+            return Some(candidate.clone());
+        }
+    }
+    None
+}
+
+/// Comprueba (silenciosamente) si un `python.exe` puede importar
+/// `spotify_scraper`. Un fallo de importación devuelve `false` sin propagar.
+fn venv_has_spotify_scraper(python: &Path) -> bool {
+    let output = std::process::Command::new(python)
+        .args(["-c", "import spotify_scraper"])
+        .stderr(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .output();
+    matches!(output, Ok(result) if result.status.success())
+}
+
+/// Materializa el script puente de Spotify (incrustado en el binario) junto al
+/// ejecutable y devuelve su ruta. Si no se puede escribir, devuelve `None`
+/// (el puente de Spotify queda desactivado para esa sesión).
+pub fn ensure_spotify_bridge_script(_db_path: &Path) -> Option<PathBuf> {
+    let dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from("."));
+    let script = dir.join("spotify_bridge.py");
+    if script.is_file() {
+        return Some(script);
+    }
+    fs::write(&script, soniq_providers::SPOTIFY_BRIDGE_SCRIPT)
+        .map_err(|error| {
+            eprintln!("no se pudo escribir el puente de Spotify: {error}");
+        })
+        .ok()?;
+    Some(script)
+}
+
 /// Actualiza `yt-dlp` y `spotifyscraper` (si hay entorno Spotify) sin ventanas.
 pub fn spawn_update_deps(
     yt_dlp_configured: String,
@@ -2758,10 +2836,13 @@ fn process_new_pending_downloads(
     let spotify_venv = get_setting(db, KEY_SPOTIFY_VENV)
         .map_err(|error| format!("no se pudo leer la configuración de Spotify: {error}"))?
         .unwrap_or_default();
-    if !spotify_venv.is_empty() {
-        let python = python_in_venv(Path::new(&spotify_venv));
-        if python.is_file() {
-            registry = registry.with_spotify(python.to_string_lossy().into_owned(), "");
+    if let Some(venv) = resolve_spotify_venv(&spotify_venv) {
+        let python = python_in_venv(&venv);
+        if let Some(script) = ensure_spotify_bridge_script(Path::new(".")) {
+            registry = registry.with_spotify(
+                python.to_string_lossy().into_owned(),
+                script.to_string_lossy().into_owned(),
+            );
         }
     }
 
@@ -3161,10 +3242,13 @@ pub fn rescan_metadata(
     let spotify_venv = get_setting(db, KEY_SPOTIFY_VENV)
         .map_err(|error| format!("no se pudo leer la configuración de Spotify: {error}"))?
         .unwrap_or_default();
-    if !spotify_venv.is_empty() {
-        let python = python_in_venv(Path::new(&spotify_venv));
-        if python.is_file() {
-            registry = registry.with_spotify(python.to_string_lossy().into_owned(), "");
+    if let Some(venv) = resolve_spotify_venv(&spotify_venv) {
+        let python = python_in_venv(&venv);
+        if let Some(script) = ensure_spotify_bridge_script(Path::new(".")) {
+            registry = registry.with_spotify(
+                python.to_string_lossy().into_owned(),
+                script.to_string_lossy().into_owned(),
+            );
         }
     }
 
@@ -3455,10 +3539,13 @@ fn metadata_providers(db: &Database) -> Result<(ProviderRegistry, LyricsManager)
     let spotify_venv = get_setting(db, KEY_SPOTIFY_VENV)
         .map_err(|error| format!("no se pudo leer la configuración de Spotify: {error}"))?
         .unwrap_or_default();
-    if !spotify_venv.is_empty() {
-        let python = python_in_venv(Path::new(&spotify_venv));
-        if python.is_file() {
-            registry = registry.with_spotify(python.to_string_lossy().into_owned(), "");
+    if let Some(venv) = resolve_spotify_venv(&spotify_venv) {
+        let python = python_in_venv(&venv);
+        if let Some(script) = ensure_spotify_bridge_script(Path::new(".")) {
+            registry = registry.with_spotify(
+                python.to_string_lossy().into_owned(),
+                script.to_string_lossy().into_owned(),
+            );
         }
     }
     let lyrics_manager = LyricsManager::default();
@@ -3572,17 +3659,13 @@ async fn run_metadata_spotify_async(
     let spotify_venv = get_setting(db, KEY_SPOTIFY_VENV)
         .map_err(|error| format!("no se pudo leer la configuración de Spotify: {error}"))?
         .unwrap_or_default();
-    let python = if spotify_venv.is_empty() {
-        "python".to_string()
-    } else {
-        let candidate = python_in_venv(Path::new(&spotify_venv));
-        if candidate.is_file() {
-            candidate.to_string_lossy().into_owned()
-        } else {
-            "python".to_string()
-        }
+    let python = match resolve_spotify_venv(&spotify_venv) {
+        Some(venv) => python_in_venv(&venv).to_string_lossy().into_owned(),
+        None => "python".to_string(),
     };
-    let mut bridge = SpotifyBridge::new(python, "");
+    let script = ensure_spotify_bridge_script(Path::new("."))
+        .ok_or_else(|| "no se pudo materializar el puente de Spotify".to_string())?;
+    let mut bridge = SpotifyBridge::new(python, script.to_string_lossy().into_owned());
     lookup_spotify_track(&mut bridge, &id_or_url)
         .await
         .map_err(|error| format!("{error}"))
