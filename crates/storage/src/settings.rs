@@ -324,4 +324,215 @@ mod tests {
             90
         );
     }
+
+    #[test]
+    fn download_settings_normalize_quality_and_container() {
+        let mut db = Database::open_in_memory().unwrap();
+        let settings = DownloadSettings {
+            quality: "  HIGH ".into(),
+            container: " OPUS ".into(),
+            ..Default::default()
+        };
+        save_download_settings(&mut db, &settings).unwrap();
+        let loaded = load_download_settings(&db).unwrap();
+        assert_eq!(loaded.quality, "high");
+        assert_eq!(loaded.container, "opus");
+
+        let stored = get_setting(&db, KEY_DOWNLOAD_SETTINGS).unwrap().unwrap();
+        assert!(stored.contains("\"quality\":\"high\""));
+        assert!(stored.contains("\"container\":\"opus\""));
+
+        let invalid = DownloadSettings {
+            quality: "raro".into(),
+            container: "mp3".into(),
+            embed_thumbnail: false,
+            embed_metadata: false,
+        };
+        save_download_settings(&mut db, &invalid).unwrap();
+        let loaded = load_download_settings(&db).unwrap();
+        assert_eq!(loaded.quality, "best");
+        assert_eq!(loaded.container, "auto");
+        assert!(!loaded.embed_thumbnail);
+        assert!(!loaded.embed_metadata);
+
+        for (quality, container) in [("best", "auto"), ("medium", "m4a"), ("low", "original")] {
+            let valid = DownloadSettings {
+                quality: quality.into(),
+                container: container.into(),
+                ..Default::default()
+            };
+            save_download_settings(&mut db, &valid).unwrap();
+            assert_eq!(load_download_settings(&db).unwrap(), valid);
+        }
+    }
+
+    #[test]
+    fn playlist_settings_normalizes_and_clamps() {
+        let mut db = Database::open_in_memory().unwrap();
+
+        let valid = PlaylistSettings {
+            quality: "MEDIUM".into(),
+            container: " M4A ".into(),
+            embed_thumbnail: false,
+            embed_metadata: false,
+            skip_existing: true,
+            retries: 3,
+            tracks_per_page: 250,
+        };
+        save_playlist_settings(&mut db, &valid).unwrap();
+        let mut expected = valid.clone();
+        expected.quality = "medium".into();
+        expected.container = "m4a".into();
+        assert_eq!(load_playlist_settings(&db).unwrap(), expected);
+
+        let invalid = PlaylistSettings {
+            quality: "raro".into(),
+            container: "mp3".into(),
+            retries: 99,
+            tracks_per_page: 1,
+            ..Default::default()
+        };
+        save_playlist_settings(&mut db, &invalid).unwrap();
+        let loaded = load_playlist_settings(&db).unwrap();
+        assert_eq!(loaded.quality, "best");
+        assert_eq!(loaded.container, "auto");
+        assert_eq!(loaded.retries, 5);
+        assert_eq!(loaded.tracks_per_page, 10);
+
+        let high = PlaylistSettings {
+            tracks_per_page: 5000,
+            ..Default::default()
+        };
+        save_playlist_settings(&mut db, &high).unwrap();
+        assert_eq!(load_playlist_settings(&db).unwrap().tracks_per_page, 1000);
+    }
+
+    #[test]
+    fn metadata_settings_roundtrip_and_clamps() {
+        let mut db = Database::open_in_memory().unwrap();
+
+        let valid = MetadataSettings {
+            prefetch_delay_ms: 1500,
+            prefetch_count: 3,
+            prefetch_lyrics: false,
+            auto_write_enabled: false,
+            auto_write_threshold: 65,
+            files_per_page: 250,
+        };
+        save_metadata_settings(&mut db, &valid).unwrap();
+        assert_eq!(load_metadata_settings(&db).unwrap(), valid);
+        assert_eq!(
+            get_setting(&db, KEY_MATCH_THRESHOLD).unwrap().as_deref(),
+            Some("65")
+        );
+
+        let low = MetadataSettings {
+            prefetch_delay_ms: 99999,
+            prefetch_count: 0,
+            auto_write_threshold: -5,
+            files_per_page: 1,
+            ..Default::default()
+        };
+        save_metadata_settings(&mut db, &low).unwrap();
+        let loaded = load_metadata_settings(&db).unwrap();
+        assert_eq!(loaded.prefetch_delay_ms, 10_000);
+        assert_eq!(loaded.prefetch_count, 1);
+        assert_eq!(loaded.auto_write_threshold, 0);
+        assert_eq!(loaded.files_per_page, 25);
+        assert_eq!(
+            get_setting(&db, KEY_MATCH_THRESHOLD).unwrap().as_deref(),
+            Some("0")
+        );
+
+        let high = MetadataSettings {
+            prefetch_count: 99,
+            auto_write_threshold: 150,
+            files_per_page: 5000,
+            ..Default::default()
+        };
+        save_metadata_settings(&mut db, &high).unwrap();
+        let loaded = load_metadata_settings(&db).unwrap();
+        assert_eq!(loaded.prefetch_count, 10);
+        assert_eq!(loaded.auto_write_threshold, 100);
+        assert_eq!(loaded.files_per_page, 1000);
+        assert_eq!(
+            get_setting(&db, KEY_MATCH_THRESHOLD).unwrap().as_deref(),
+            Some("100")
+        );
+    }
+
+    #[test]
+    fn metadata_settings_corrupt_json_falls_back_to_defaults_and_legacy() {
+        let mut db = Database::open_in_memory().unwrap();
+        set_setting(&mut db, KEY_METADATA_SETTINGS, "{no es json").unwrap();
+        assert_eq!(
+            load_metadata_settings(&db).unwrap(),
+            MetadataSettings::default()
+        );
+
+        set_setting(&mut db, KEY_MATCH_THRESHOLD, " 120 ").unwrap();
+        assert_eq!(
+            load_metadata_settings(&db).unwrap().auto_write_threshold,
+            100
+        );
+
+        set_setting(&mut db, KEY_MATCH_THRESHOLD, "no-numero").unwrap();
+        assert_eq!(
+            load_metadata_settings(&db).unwrap().auto_write_threshold,
+            DEFAULT_MATCH_THRESHOLD
+        );
+    }
+
+    #[test]
+    fn settings_json_with_missing_fields_uses_defaults() {
+        let mut db = Database::open_in_memory().unwrap();
+
+        set_setting(&mut db, KEY_DOWNLOAD_SETTINGS, r#"{"quality":"high"}"#).unwrap();
+        let downloads = load_download_settings(&db).unwrap();
+        assert_eq!(downloads.quality, "high");
+        assert_eq!(downloads.container, "auto");
+        assert!(downloads.embed_thumbnail);
+        assert!(downloads.embed_metadata);
+
+        set_setting(&mut db, KEY_PLAYLIST_SETTINGS, r#"{"retries":4}"#).unwrap();
+        let playlist = load_playlist_settings(&db).unwrap();
+        assert_eq!(playlist.retries, 4);
+        assert_eq!(playlist.quality, "best");
+        assert_eq!(playlist.container, "auto");
+        assert_eq!(playlist.tracks_per_page, 100);
+        assert!(!playlist.skip_existing);
+
+        set_setting(&mut db, KEY_METADATA_SETTINGS, r#"{"files_per_page":300}"#).unwrap();
+        let metadata = load_metadata_settings(&db).unwrap();
+        assert_eq!(metadata.files_per_page, 300);
+        assert_eq!(metadata.prefetch_delay_ms, 3000);
+        assert_eq!(metadata.prefetch_count, 1);
+        assert!(metadata.prefetch_lyrics);
+        assert!(metadata.auto_write_enabled);
+        assert_eq!(metadata.auto_write_threshold, DEFAULT_MATCH_THRESHOLD);
+    }
+
+    #[test]
+    fn app_settings_roundtrip_and_missing_defaults() {
+        let mut db = Database::open_in_memory().unwrap();
+        let defaults = load_app_settings(&db).unwrap();
+        assert_eq!(defaults, crate::AppSettingsDto::default());
+
+        let dto = crate::AppSettingsDto {
+            yt_dlp: "C:/tools/yt-dlp.exe".into(),
+            ffmpeg: "C:/tools/ffmpeg.exe".into(),
+            cookies_txt: "C:/cookies.txt".into(),
+            spotify_venv: "C:/venv".into(),
+        };
+        save_app_settings(&mut db, &dto).unwrap();
+        assert_eq!(load_app_settings(&db).unwrap(), dto);
+
+        let mut db = Database::open_in_memory().unwrap();
+        set_setting(&mut db, KEY_YT_DLP, "C:/solo-yt-dlp.exe").unwrap();
+        let partial = load_app_settings(&db).unwrap();
+        assert_eq!(partial.yt_dlp, "C:/solo-yt-dlp.exe");
+        assert_eq!(partial.ffmpeg, "");
+        assert_eq!(partial.cookies_txt, "");
+        assert_eq!(partial.spotify_venv, "");
+    }
 }
