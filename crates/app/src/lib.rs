@@ -330,7 +330,7 @@ pub struct SoniqApp {
     metadata_auto_writing: bool,
     metadata_auto_write_error: Option<String>,
     metadata_order_applying: Option<&'static str>,
-    metadata_prefetch_in_flight: Option<PathBuf>,
+    metadata_prefetch_in_flight: HashSet<PathBuf>,
     metadata_query_sub: Option<gpui::Subscription>,
     // --- Vista Inspect (Etapa Y7) ---
     inspect_folder_input: Entity<TextInput>,
@@ -881,7 +881,7 @@ impl SoniqApp {
             metadata_auto_writing: false,
             metadata_auto_write_error: None,
             metadata_order_applying: None,
-            metadata_prefetch_in_flight: None,
+            metadata_prefetch_in_flight: HashSet::new(),
             metadata_query_sub: None,
             // --- Vista Inspect (Etapa Y7) ---
             inspect_folder_input,
@@ -2522,6 +2522,11 @@ impl SoniqApp {
         cx.notify();
     }
 
+    fn bump_settings_prefetch_concurrency(&mut self, delta: i64, cx: &mut Context<Self>) {
+        settings_persist::bump_prefetch_concurrency(&mut self.metadata_settings, delta);
+        cx.notify();
+    }
+
     fn set_metadata_page_size_option(&mut self, size: u32, cx: &mut Context<Self>) {
         settings_persist::set_metadata_page_size(
             &mut self.metadata_settings,
@@ -2604,6 +2609,7 @@ impl SoniqApp {
                 .to_string(),
             metadata_prefetch_delay_ms: self.metadata_settings.prefetch_delay_ms,
             metadata_prefetch_count: self.metadata_settings.prefetch_count,
+            metadata_prefetch_concurrency: self.metadata_settings.prefetch_concurrency,
             metadata_prefetch_lyrics: self.settings_metadata_prefetch_lyrics,
             metadata_auto_write_enabled: self.settings_metadata_auto_write_enabled,
             metadata_auto_write_threshold: self
@@ -4049,6 +4055,8 @@ impl SoniqApp {
         // Valores actuales leídos de los structs (no de los inputs de texto).
         let playlist_retries_value = self.playlist_settings.retries as i64;
         let metadata_auto_write_threshold_value = self.metadata_settings.auto_write_threshold;
+        let metadata_prefetch_concurrency_value =
+            self.metadata_settings.prefetch_concurrency as i64;
 
         // ===== Tarjeta: Descargas =====
         let downloads_card = div()
@@ -4329,6 +4337,24 @@ impl SoniqApp {
                             }),
                         ),
                     ))
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(inspector_label("Prefetch en paralelo (1-10)"))
+                    .child(stepper_row(
+                        "settings-metadata-prefetch-concurrency",
+                        metadata_prefetch_concurrency_value,
+                        1,
+                        10,
+                        cx,
+                        Self::bump_settings_prefetch_concurrency,
+                    ))
+                    .child(hint(
+                        "Canciones analizadas de fondo a la vez; cada proveedor aplica su propio rate limit global.",
+                    )),
             )
             .child(
                 div()

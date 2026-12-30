@@ -77,6 +77,7 @@ impl Default for PlaylistSettings {
 pub struct MetadataSettings {
     pub prefetch_delay_ms: u32,
     pub prefetch_count: u32,
+    pub prefetch_concurrency: u32,
     pub prefetch_lyrics: bool,
     pub auto_write_enabled: bool,
     pub auto_write_threshold: i64,
@@ -88,6 +89,7 @@ impl Default for MetadataSettings {
         Self {
             prefetch_delay_ms: 3000,
             prefetch_count: 1,
+            prefetch_concurrency: 5,
             prefetch_lyrics: true,
             auto_write_enabled: true,
             auto_write_threshold: DEFAULT_MATCH_THRESHOLD,
@@ -132,6 +134,7 @@ impl MetadataSettings {
     fn sanitized(mut self) -> Self {
         self.prefetch_delay_ms = self.prefetch_delay_ms.min(10_000);
         self.prefetch_count = self.prefetch_count.clamp(1, 10);
+        self.prefetch_concurrency = self.prefetch_concurrency.clamp(1, 10);
         self.auto_write_threshold = self.auto_write_threshold.clamp(0, 100);
         self.files_per_page = self.files_per_page.clamp(25, 1000);
         self
@@ -392,6 +395,7 @@ mod tests {
         let valid = MetadataSettings {
             prefetch_delay_ms: 1500,
             prefetch_count: 3,
+            prefetch_concurrency: 7,
             prefetch_lyrics: false,
             auto_write_enabled: false,
             auto_write_threshold: 65,
@@ -407,6 +411,7 @@ mod tests {
         let low = MetadataSettings {
             prefetch_delay_ms: 99999,
             prefetch_count: 0,
+            prefetch_concurrency: 0,
             auto_write_threshold: -5,
             files_per_page: 1,
             ..Default::default()
@@ -415,6 +420,7 @@ mod tests {
         let loaded = load_metadata_settings(&db).unwrap();
         assert_eq!(loaded.prefetch_delay_ms, 10_000);
         assert_eq!(loaded.prefetch_count, 1);
+        assert_eq!(loaded.prefetch_concurrency, 1);
         assert_eq!(loaded.auto_write_threshold, 0);
         assert_eq!(loaded.files_per_page, 25);
         assert_eq!(
@@ -424,6 +430,7 @@ mod tests {
 
         let high = MetadataSettings {
             prefetch_count: 99,
+            prefetch_concurrency: 99,
             auto_write_threshold: 150,
             files_per_page: 5000,
             ..Default::default()
@@ -431,6 +438,7 @@ mod tests {
         save_metadata_settings(&mut db, &high).unwrap();
         let loaded = load_metadata_settings(&db).unwrap();
         assert_eq!(loaded.prefetch_count, 10);
+        assert_eq!(loaded.prefetch_concurrency, 10);
         assert_eq!(loaded.auto_write_threshold, 100);
         assert_eq!(loaded.files_per_page, 1000);
         assert_eq!(
@@ -485,6 +493,7 @@ mod tests {
         assert_eq!(metadata.files_per_page, 300);
         assert_eq!(metadata.prefetch_delay_ms, 3000);
         assert_eq!(metadata.prefetch_count, 1);
+        assert_eq!(metadata.prefetch_concurrency, 5);
         assert!(metadata.prefetch_lyrics);
         assert!(metadata.auto_write_enabled);
         assert_eq!(metadata.auto_write_threshold, DEFAULT_MATCH_THRESHOLD);

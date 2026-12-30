@@ -104,7 +104,7 @@ impl SoniqApp {
         self.metadata_scan_path = folder.clone();
         self.metadata_files.clear();
         self.metadata_queue.reset();
-        self.metadata_prefetch_in_flight = None;
+        self.metadata_prefetch_in_flight.clear();
         self.metadata_selected.clear();
         self.metadata_ordered_selection.clear();
         self.metadata_display_order = None;
@@ -130,7 +130,7 @@ impl SoniqApp {
         self.metadata_ordered_selection.clear();
         self.metadata_display_order = None;
         self.metadata_queue.reset();
-        self.metadata_prefetch_in_flight = None;
+        self.metadata_prefetch_in_flight.clear();
         self.metadata_auto_writing = false;
         self.metadata_auto_write_error = None;
         self.metadata_write_error = None;
@@ -750,7 +750,7 @@ impl SoniqApp {
             return;
         }
         self.metadata_queue.reset();
-        self.metadata_prefetch_in_flight = None;
+        self.metadata_prefetch_in_flight.clear();
         self.metadata_queue.start(files);
         // Igual que YTDL: el orden de selección se consume al iniciar la cola.
         self.metadata_ordered_selection.clear();
@@ -885,50 +885,44 @@ impl SoniqApp {
         cx.notify();
     }
 
-    /// Lanza como máximo un análisis de prefetch en segundo plano. La cadena
-    /// avanza cuando llega la respuesta de la entrada en vuelo, siempre que la
-    /// canción actual ya esté asentada (concurrencia real 1).
+    /// Rellena los huecos libres del pool de prefetch en segundo plano.
+    ///
+    /// El prefetch es independiente del avance de la cola: no espera a que la
+    /// canción actual se escriba, tenga letras o termine su auto-write. Cada
+    /// hueco libre lanza de inmediato la siguiente entrada pendiente y, cuando
+    /// un análisis termina, su hueco se rellena en el acto.
     fn metadata_schedule_prefetch(&mut self, cx: &mut Context<Self>) {
         if !self.metadata_queue.is_active() || self.metadata_queue.is_done() {
             return;
         }
-        if self.metadata_prefetch_in_flight.is_some() {
-            return;
-        }
-        if !self.metadata_queue.current_settled() {
-            return;
-        }
-        // El prefetch corre sin delay: lo limitante es el rate limiting por
-        // proveedor (intervalos + backoff en `soniq-providers`), no un timer
-        // artificial.
         let prefetch_lyrics = self.metadata_settings.prefetch_lyrics;
-        self.metadata_run_prefetch(prefetch_lyrics, cx);
-    }
-
-    fn metadata_run_prefetch(&mut self, prefetch_lyrics: bool, cx: &mut Context<Self>) {
-        if self.metadata_prefetch_in_flight.is_some() {
-            return;
+        let max_concurrency = self.metadata_settings.prefetch_concurrency.clamp(1, 10) as usize;
+        let mut launched = false;
+        while self.metadata_prefetch_in_flight.len() < max_concurrency {
+            let Some(index) = self.metadata_queue.next_prefetch_index() else {
+                break;
+            };
+            let Some(entry) = self.metadata_queue.entries.get_mut(index) else {
+                break;
+            };
+            entry.status = QueueEntryStatus::Analyzing;
+            entry.error = None;
+            entry.auto_lyrics_status = AutoLyricsStatus::Idle;
+            let path = entry.file.path.clone();
+            self.metadata_prefetch_in_flight.insert(path.clone());
+            state::spawn_metadata_analyze(
+                self.db_path.clone(),
+                path,
+                None,
+                MetadataAnalysisOrigin::Prefetch,
+                prefetch_lyrics,
+                self.tx.clone(),
+            );
+            launched = true;
         }
-        let Some(index) = self.metadata_queue.next_prefetch_index() else {
-            return;
-        };
-        let Some(entry) = self.metadata_queue.entries.get_mut(index) else {
-            return;
-        };
-        entry.status = QueueEntryStatus::Analyzing;
-        entry.error = None;
-        entry.auto_lyrics_status = AutoLyricsStatus::Idle;
-        let path = entry.file.path.clone();
-        self.metadata_prefetch_in_flight = Some(path.clone());
-        state::spawn_metadata_analyze(
-            self.db_path.clone(),
-            path,
-            None,
-            MetadataAnalysisOrigin::Prefetch,
-            prefetch_lyrics,
-            self.tx.clone(),
-        );
-        cx.notify();
+        if launched {
+            cx.notify();
+        }
     }
 
     fn metadata_maybe_auto_write(&mut self, cx: &mut Context<Self>) {
@@ -1339,7 +1333,7 @@ impl SoniqApp {
 
     /// «Volver a archivos» / `handleBack`: limpia la cola y la selección.
     pub(crate) fn metadata_back_to_files(&mut self, cx: &mut Context<Self>) {
-        self.metadata_prefetch_in_flight = None;
+        self.metadata_prefetch_in_flight.clear();
         self.metadata_queue.reset();
         metadata_queue::clear_selection(
             &mut self.metadata_selected,
@@ -1384,7 +1378,7 @@ impl SoniqApp {
         cx: &mut Context<Self>,
     ) {
         if origin == MetadataAnalysisOrigin::Prefetch
-            && self.metadata_prefetch_in_flight.as_deref() != Some(path.as_path())
+            && !self.metadata_prefetch_in_flight.contains(&path)
         {
             // Respuesta tardía de una cola cancelada/reiniciada: no tocar la
             // cola actual ni un `in_flight` de otra ruta.
@@ -1421,7 +1415,7 @@ impl SoniqApp {
             }
         }
         if origin == MetadataAnalysisOrigin::Prefetch {
-            self.metadata_prefetch_in_flight = None;
+            self.metadata_prefetch_in_flight.remove(&path);
         }
         if is_current {
             self.metadata_sync_form_inputs(cx);

@@ -3642,10 +3642,10 @@ async fn run_metadata_deezer_async(
     _db: &Database,
 ) -> Result<(MatchCandidate, Option<String>), String> {
     let http = HttpClient::with_timeout(Duration::from_secs(10));
-    let mut deezer = DeezerClient::new(RateLimitedClient::new(
+    let mut deezer = DeezerClient::new(RateLimitedClient::new_shared(
         "deezer",
         http,
-        Duration::from_millis(500),
+        Duration::from_millis(250),
     ));
     let (enriched, warning) = enrich_deezer_details(&matches, candidate_index, &mut deezer).await;
     Ok((enriched, warning))

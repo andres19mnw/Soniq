@@ -30,6 +30,7 @@ pub struct SettingsDraft {
     pub playlist_tracks_per_page: String,
     pub metadata_prefetch_delay_ms: u32,
     pub metadata_prefetch_count: u32,
+    pub metadata_prefetch_concurrency: u32,
     pub metadata_prefetch_lyrics: bool,
     pub metadata_auto_write_enabled: bool,
     pub metadata_auto_write_threshold: String,
@@ -71,6 +72,7 @@ impl SettingsDraft {
             playlist_tracks_per_page: playlist.tracks_per_page.to_string(),
             metadata_prefetch_delay_ms: metadata.prefetch_delay_ms,
             metadata_prefetch_count: metadata.prefetch_count,
+            metadata_prefetch_concurrency: metadata.prefetch_concurrency,
             metadata_prefetch_lyrics: metadata.prefetch_lyrics,
             metadata_auto_write_enabled: metadata.auto_write_enabled,
             metadata_auto_write_threshold: metadata.auto_write_threshold.to_string(),
@@ -138,6 +140,7 @@ pub fn persist_settings(db: &mut Database, draft: &SettingsDraft) -> Result<Save
     let metadata = MetadataSettings {
         prefetch_delay_ms: draft.metadata_prefetch_delay_ms.min(10_000),
         prefetch_count: draft.metadata_prefetch_count.clamp(1, 10),
+        prefetch_concurrency: draft.metadata_prefetch_concurrency.clamp(1, 10),
         prefetch_lyrics: draft.metadata_prefetch_lyrics,
         auto_write_enabled: draft.metadata_auto_write_enabled,
         auto_write_threshold: parse_clamped_i64(&draft.metadata_auto_write_threshold, 80, 0, 100),
@@ -192,6 +195,12 @@ pub fn bump_playlist_retries(settings: &mut PlaylistSettings, delta: i64) -> u32
 pub fn bump_auto_write_threshold(settings: &mut MetadataSettings, delta: i64) -> i64 {
     let next = (settings.auto_write_threshold + delta).clamp(0, 100);
     settings.auto_write_threshold = next;
+    next
+}
+
+pub fn bump_prefetch_concurrency(settings: &mut MetadataSettings, delta: i64) -> u32 {
+    let next = (settings.prefetch_concurrency as i64 + delta).clamp(1, 10) as u32;
+    settings.prefetch_concurrency = next;
     next
 }
 
@@ -295,6 +304,7 @@ mod tests {
             50,
         );
         bump_auto_write_threshold(&mut metadata, 9); // 80 -> 89
+        bump_prefetch_concurrency(&mut metadata, 2); // 5 -> 7
         let mut metadata_page_size = 100;
         let mut metadata_page = 1;
         let mut metadata_order = Some(vec![0, 1]);
@@ -325,6 +335,7 @@ mod tests {
             playlist_tracks_per_page: playlist.tracks_per_page.to_string(),
             metadata_prefetch_delay_ms: metadata.prefetch_delay_ms,
             metadata_prefetch_count: metadata.prefetch_count,
+            metadata_prefetch_concurrency: metadata.prefetch_concurrency,
             metadata_prefetch_lyrics: metadata.prefetch_lyrics,
             metadata_auto_write_enabled: metadata.auto_write_enabled,
             metadata_auto_write_threshold: metadata.auto_write_threshold.to_string(),
@@ -356,6 +367,7 @@ mod tests {
         assert_eq!(reloaded_metadata.files_per_page, 250);
         assert_eq!(reloaded_metadata.prefetch_delay_ms, 3000);
         assert_eq!(reloaded_metadata.prefetch_count, 1);
+        assert_eq!(reloaded_metadata.prefetch_concurrency, 7);
         assert_eq!(saved.metadata, reloaded_metadata);
         assert_eq!(saved.match_threshold, 89);
     }
@@ -373,6 +385,7 @@ mod tests {
         draft.playlist_tracks_per_page = "1".into();
         draft.metadata_prefetch_delay_ms = 99_999;
         draft.metadata_prefetch_count = 0;
+        draft.metadata_prefetch_concurrency = 0;
         draft.metadata_auto_write_threshold = "-3".into();
         draft.metadata_files_per_page = "5000".into();
         draft.metadata_prefetch_lyrics = false;
@@ -389,6 +402,7 @@ mod tests {
         assert_eq!(saved.playlist.tracks_per_page, 10);
         assert_eq!(saved.metadata.prefetch_delay_ms, 10_000);
         assert_eq!(saved.metadata.prefetch_count, 1);
+        assert_eq!(saved.metadata.prefetch_concurrency, 1);
         assert_eq!(saved.metadata.auto_write_threshold, 0);
         assert_eq!(saved.metadata.files_per_page, 1000);
         assert!(!saved.metadata.prefetch_lyrics);

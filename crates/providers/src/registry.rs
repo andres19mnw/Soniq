@@ -41,22 +41,25 @@ impl ProviderRegistry {
     /// Crea un registro con todos los proveedores activados usando un
     /// `HttpClient` compartido para los clientes HTTP.
     pub fn with_all_providers(http: HttpClient) -> Self {
-        let apple_interval = Duration::from_secs(3); // ~20 llamadas/min
-        let deezer_interval = Duration::from_millis(500);
-        let betterlyrics_interval = Duration::from_secs(1);
+        // Límites globales compartidos entre todas las canciones/hilos.
+        // Apple: ~20 req/min oficial (~3 s). Deezer: ~50 req/5 s (~10 req/s),
+        // usamos 4 req/s con margen. BetterLyrics: ~2 req/s.
+        let apple_interval = Duration::from_secs(3);
+        let deezer_interval = Duration::from_millis(250);
+        let betterlyrics_interval = Duration::from_millis(500);
 
         Self {
-            apple: Some(AppleClient::new(RateLimitedClient::new(
+            apple: Some(AppleClient::new(RateLimitedClient::new_shared(
                 "apple",
                 http.clone(),
                 apple_interval,
             ))),
-            deezer: Some(DeezerClient::new(RateLimitedClient::new(
+            deezer: Some(DeezerClient::new(RateLimitedClient::new_shared(
                 "deezer",
                 http,
                 deezer_interval,
             ))),
-            betterlyrics: Some(BetterLyricsClient::new(RateLimitedClient::new(
+            betterlyrics: Some(BetterLyricsClient::new(RateLimitedClient::new_shared(
                 "betterlyrics",
                 HttpClient::with_timeout(Duration::from_secs(10)),
                 betterlyrics_interval,

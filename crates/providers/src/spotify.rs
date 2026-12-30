@@ -9,9 +9,11 @@
 use std::os::windows::process::CommandExt;
 
 use std::process::{Command, Stdio};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use serde::Deserialize;
+use tokio::sync::Semaphore;
 use tracing::warn;
 
 use crate::error::{ProviderError, ProviderResult};
@@ -19,6 +21,13 @@ use soniq_core::{MatchCandidate, Provider};
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 const SPOTIFY_TIMEOUT_SECS: u64 = 10;
+/// Como máximo dos procesos Python del puente a la vez.
+const SPOTIFY_MAX_CONCURRENT: usize = 2;
+
+fn spotify_process_limit() -> &'static Arc<Semaphore> {
+    static LIMIT: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    LIMIT.get_or_init(|| Arc::new(Semaphore::new(SPOTIFY_MAX_CONCURRENT)))
+}
 
 /// Resultado de búsqueda del puente de Spotify.
 #[derive(Debug, Deserialize)]
@@ -130,7 +139,15 @@ impl SpotifyBridge {
         let args_owned: Vec<String> = args.iter().map(|s| s.to_string()).collect();
 
         tokio::time::timeout(timeout, async move {
+            let permit = spotify_process_limit()
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|e| ProviderError::unavailable("spotify", e.to_string()))?;
             tokio::task::spawn_blocking(move || {
+                // El permiso vive dentro del proceso bloqueante: si el timeout
+                // cancela el join, no se libera hasta que el proceso termina.
+                let _permit = permit;
                 let args_refs: Vec<&str> = args_owned.iter().map(|s| s.as_str()).collect();
                 let mut cmd = Command::new(&python_exe);
                 silent_command(&mut cmd);

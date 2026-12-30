@@ -335,7 +335,11 @@ impl BetterLyricsClient {
 impl Default for BetterLyricsClient {
     fn default() -> Self {
         let http = HttpClient::with_user_agent(Duration::from_secs(10), "Soniq/0.1.0 (metadata)");
-        let rate_limited = RateLimitedClient::new("betterlyrics", http, Duration::from_secs(1));
+        let rate_limited = RateLimitedClient::new_shared(
+            "betterlyrics",
+            http,
+            Duration::from_millis(500),
+        );
         Self::new(rate_limited)
     }
 }
@@ -509,7 +513,12 @@ impl LrclibClient {
 impl Default for LrclibClient {
     fn default() -> Self {
         let http = HttpClient::with_user_agent(Duration::from_secs(10), "Soniq/0.1.0 (metadata)");
-        let rate_limited = RateLimitedClient::new("lrclib", http, Duration::from_millis(500));
+        // LRCLIB identificado: ~90 req/min (~0.67 s); usamos 700 ms de margen.
+        let rate_limited = RateLimitedClient::new_shared(
+            "lrclib",
+            http,
+            Duration::from_millis(700),
+        );
         Self::new(rate_limited)
     }
 }
