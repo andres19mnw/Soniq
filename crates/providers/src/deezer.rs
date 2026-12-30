@@ -33,14 +33,12 @@ struct DeezerTrack {
 /// Artista de Deezer.
 #[derive(Debug, Deserialize, Clone)]
 struct DeezerArtist {
-    id: Option<i64>,
     name: Option<String>,
 }
 
 /// Álbum de Deezer.
 #[derive(Debug, Deserialize, Clone)]
 struct DeezerAlbum {
-    id: Option<i64>,
     title: Option<String>,
     cover_xl: Option<String>,
     cover_big: Option<String>,
@@ -288,10 +286,6 @@ mod tests {
             "total": 1
         }"#
         .to_string()
-    }
-
-    fn json_empty_search_response() -> String {
-        r#"{"data": [], "total": 0}"#.to_string()
     }
 
     #[test]

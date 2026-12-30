@@ -4408,9 +4408,8 @@ mod tests {
 
     #[test]
     fn auto_write_threshold_is_strictly_above_80() {
-        use soniq_core::{auto_write_pick, FileInfo, MatchCandidate, Provider};
+        use soniq_core::{auto_write_pick, MatchCandidate, Provider};
 
-        let file = FileInfo::new("Song", "Artist", "Album", 200_000);
         let eligible = MatchCandidate {
             source: Provider::Apple,
             title: "Song".into(),
@@ -4440,7 +4439,7 @@ mod tests {
         };
 
         // Lista ya ordenada (mejor primero): auto_write_pick elige el primero elegible.
-        let mut candidates = vec![eligible.clone(), at_threshold.clone(), below.clone()];
+        let candidates = vec![eligible.clone(), at_threshold.clone(), below.clone()];
         assert_eq!(auto_write_pick(&candidates), Some(&eligible));
 
         // Solo el que supera estrictamente 80 es elegible individualmente.

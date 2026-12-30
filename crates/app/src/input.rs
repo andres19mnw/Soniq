@@ -757,8 +757,6 @@ pub struct TextArea {
     last_lines: Vec<ShapedLine>,
     last_bounds: Option<Bounds<Pixels>>,
     is_selecting: bool,
-    /// C4 (Y9): el usuario ha tecleado/pegado en el campo (no volcado programático).
-    edited: bool,
 }
 
 impl TextArea {
@@ -777,17 +775,11 @@ impl TextArea {
             last_lines: Vec::new(),
             last_bounds: None,
             is_selecting: false,
-            edited: false,
         }
     }
 
     pub fn value(&self) -> String {
         self.content.to_string()
-    }
-
-    /// `true` si el usuario ha editado el campo (no solo volcado programático).
-    pub fn edited(&self) -> bool {
-        self.edited
     }
 
     pub fn set_value(&mut self, value: impl Into<SharedString>, cx: &mut Context<Self>) {
@@ -1138,7 +1130,6 @@ impl EntityInputHandler for TextArea {
             range.start + normalized.len()..range.start + normalized.len();
         self.selection_reversed = false;
         self.marked_range.take();
-        self.edited = true;
         cx.notify();
     }
 
@@ -1173,7 +1164,6 @@ impl EntityInputHandler for TextArea {
                 range.start + normalized.len()..range.start + normalized.len()
             });
         self.selection_reversed = false;
-        self.edited = true;
         cx.notify();
     }
 

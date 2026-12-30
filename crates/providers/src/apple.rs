@@ -12,22 +12,12 @@ use soniq_core::{MatchCandidate, Provider};
 /// Respuesta de la iTunes Search API.
 #[derive(Debug, Deserialize)]
 struct ItunesResponse {
-    #[serde(rename = "resultCount")]
-    result_count: i32,
     results: Vec<ItunesTrack>,
 }
 
 /// Una pista de iTunes Search API.
 #[derive(Debug, Deserialize)]
 struct ItunesTrack {
-    #[serde(rename = "wrapperType")]
-    wrapper_type: Option<String>,
-    #[serde(rename = "kind")]
-    kind: Option<String>,
-    #[serde(rename = "artistId")]
-    artist_id: Option<i64>,
-    #[serde(rename = "collectionId")]
-    collection_id: Option<i64>,
     #[serde(rename = "trackId")]
     track_id: Option<i64>,
     #[serde(rename = "artistName")]
@@ -40,8 +30,6 @@ struct ItunesTrack {
     artwork_url_100: Option<String>,
     #[serde(rename = "releaseDate")]
     release_date: Option<String>,
-    #[serde(rename = "primaryGenreName")]
-    primary_genre_name: Option<String>,
     #[serde(rename = "trackNumber")]
     track_number: Option<i64>,
     #[serde(rename = "discNumber")]

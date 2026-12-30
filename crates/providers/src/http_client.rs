@@ -93,7 +93,7 @@ impl HttpClient {
 /// concreto.
 #[derive(Debug)]
 pub struct RateLimitedClient {
-    name: String,
+    _name: String,
     http: HttpClient,
     limiter: RateLimiter,
 }
@@ -102,7 +102,7 @@ impl RateLimitedClient {
     /// Crea un cliente con límite de tasa para un proveedor.
     pub fn new(name: impl Into<String>, http: HttpClient, min_interval: Duration) -> Self {
         Self {
-            name: name.into(),
+            _name: name.into(),
             http,
             limiter: RateLimiter::new(min_interval),
         }

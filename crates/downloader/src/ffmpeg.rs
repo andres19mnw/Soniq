@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use crate::error::{DownloadError, ErrorClass};
 use crate::process::run_silent_lines;
-use crate::progress::{parse_ffmpeg_progress, DownloadProgress, ProgressStatus};
+use crate::progress::{parse_ffmpeg_progress, DownloadProgress};
 
 /// Configuración de `ffmpeg`.
 #[derive(Debug, Clone)]

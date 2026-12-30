@@ -77,7 +77,7 @@ fn dry_run_no_mutation() {
 fn sync_then_approve_marks_tracks() {
     let dir = TempDir::new().unwrap();
     let db_path = dir.path().join("test.db");
-    let (mut db, playlist_id) = setup_db_with_playlist(&db_path);
+    let (db, playlist_id) = setup_db_with_playlist(&db_path);
 
     let remote_path = write_remote_json(
         dir.path(),
