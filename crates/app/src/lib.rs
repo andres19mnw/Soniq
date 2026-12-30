@@ -60,12 +60,15 @@ use state::{
     View,
 };
 
-actions!(soniq_modal, [DismissPendingModal]);
+actions!(soniq_modal, [DismissPendingModal, DismissConfirmModal]);
 
 /// Registra los atajos de teclado globales de la app.
 pub fn register_keybindings(cx: &mut App) {
     input::register_keybindings(cx);
-    cx.bind_keys([KeyBinding::new("escape", DismissPendingModal, None)]);
+    cx.bind_keys([
+        KeyBinding::new("escape", DismissPendingModal, None),
+        KeyBinding::new("escape", DismissConfirmModal, None),
+    ]);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,6 +108,12 @@ struct SaveFeedback {
     at: Instant,
 }
 
+/// Acción destructiva que espera confirmación en un modal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfirmAction {
+    ResetSettings,
+}
+
 /// C8 (Y9): copia de los campos del modal de revisión para restaurarlos al
 /// pulsar "Ninguno – editar manualmente".
 #[derive(Debug, Clone, Default)]
@@ -142,6 +151,9 @@ pub struct SoniqApp {
     remote_input: Entity<TextInput>,
     youtube_input: Entity<TextInput>,
     match_threshold_input: Entity<TextInput>,
+    /// Valor en memoria del umbral de coincidencia (0-100), sincronizado con
+    /// `match_threshold_input` y persistido en `soniq.db`.
+    match_threshold: i64,
     /// Formulario «Nueva playlist» (oculto por defecto).
     new_playlist_open: bool,
     new_playlist_title: Entity<TextInput>,
@@ -156,6 +168,7 @@ pub struct SoniqApp {
     log_scroll: ScrollHandle,
     inspector_scroll: ScrollHandle,
     tracks_scroll: ScrollHandle,
+    settings_scroll: ScrollHandle,
     /// Campos de edición manual de la pista seleccionada (Inspector).
     inspector_edit_title: Entity<TextInput>,
     inspector_edit_artist: Entity<TextInput>,
@@ -195,6 +208,9 @@ pub struct SoniqApp {
     pending_modal_local: Option<LocalMetadata>,
     /// Señal de cancelación para la descarga en curso (una sola corrida a la vez).
     download_cancelled: Option<Arc<AtomicBool>>,
+    /// Modal de confirmación para acciones destructivas (p. ej. restablecer
+    /// ajustes). `None` = cerrado; `Some` = abierto con la acción a confirmar.
+    confirm_action: Option<ConfirmAction>,
     /// Gestor compartido de jobs de descarga (Buscar/Playlist/Descargas).
     #[allow(dead_code)]
     download_manager: Arc<DownloadJobManager>,
@@ -363,8 +379,6 @@ pub struct SoniqApp {
     settings_playlist_quality_input: Entity<TextInput>,
     settings_playlist_container_input: Entity<TextInput>,
     settings_playlist_retries_input: Entity<TextInput>,
-    settings_metadata_prefetch_delay_input: Entity<TextInput>,
-    settings_metadata_prefetch_count_input: Entity<TextInput>,
     settings_metadata_auto_write_threshold_input: Entity<TextInput>,
 }
 
@@ -646,12 +660,6 @@ impl SoniqApp {
         let settings_playlist_retries_input = cx.new(|cx| {
             TextInput::new("reintentos (0-5)", playlist_settings.retries.to_string(), cx)
         });
-        let settings_metadata_prefetch_delay_input = cx.new(|cx| {
-            TextInput::new("delay prefetch (ms)", metadata_settings.prefetch_delay_ms.to_string(), cx)
-        });
-        let settings_metadata_prefetch_count_input = cx.new(|cx| {
-            TextInput::new("count prefetch (1-10)", metadata_settings.prefetch_count.to_string(), cx)
-        });
         let settings_metadata_auto_write_threshold_input = cx.new(|cx| {
             TextInput::new("umbral auto-write (0-100)", metadata_settings.auto_write_threshold.to_string(), cx)
         });
@@ -680,6 +688,8 @@ impl SoniqApp {
                 entity.update(cx, |app, cx| {
                     if app.pending_modal_track.is_some() {
                         app.close_pending_modal(cx);
+                    } else if app.confirm_action.is_some() {
+                        app.close_confirm_modal(cx);
                     } else if app.metadata_folder_browser_open {
                         app.close_metadata_folder_browser(cx);
                     } else if app.inspect_folder_browser_open {
@@ -710,6 +720,7 @@ impl SoniqApp {
             remote_input,
             youtube_input,
             match_threshold_input,
+            match_threshold,
             new_playlist_open: false,
             new_playlist_title,
             new_playlist_url,
@@ -725,6 +736,7 @@ impl SoniqApp {
             log_scroll: ScrollHandle::new(),
             inspector_scroll: ScrollHandle::new(),
             tracks_scroll: ScrollHandle::new(),
+            settings_scroll: ScrollHandle::new(),
             inspector_edit_title,
             inspector_edit_artist,
             inspector_edit_album,
@@ -752,6 +764,7 @@ impl SoniqApp {
             pending_modal_scroll: ScrollHandle::new(),
             pending_modal_local: None,
             download_cancelled: None,
+            confirm_action: None,
             download_manager,
             download_jobs_snapshots: HashMap::new(),
             download_history,
@@ -820,8 +833,6 @@ impl SoniqApp {
             settings_playlist_quality_input,
             settings_playlist_container_input,
             settings_playlist_retries_input,
-            settings_metadata_prefetch_delay_input,
-            settings_metadata_prefetch_count_input,
             settings_metadata_auto_write_threshold_input,
             metadata_m3u_entries: Vec::new(),
             metadata_m3u_name: None,
@@ -2455,6 +2466,79 @@ impl SoniqApp {
         cx.notify();
     }
 
+    // --- Setters de Ajustes (chips de selección y steppers) ---
+
+    fn set_download_quality_option(&mut self, quality: String, cx: &mut Context<Self>) {
+        self.download_settings.quality = quality.clone();
+        let _ = self
+            .settings_download_quality_input
+            .update(cx, |input, cx| input.set_value(quality, cx));
+        cx.notify();
+    }
+
+    fn set_download_container_option(&mut self, container: String, cx: &mut Context<Self>) {
+        self.download_settings.container = container.clone();
+        let _ = self
+            .settings_download_container_input
+            .update(cx, |input, cx| input.set_value(container, cx));
+        cx.notify();
+    }
+
+    fn set_playlist_quality_option(&mut self, quality: String, cx: &mut Context<Self>) {
+        self.playlist_settings.quality = quality.clone();
+        let _ = self
+            .settings_playlist_quality_input
+            .update(cx, |input, cx| input.set_value(quality, cx));
+        cx.notify();
+    }
+
+    fn set_playlist_container_option(&mut self, container: String, cx: &mut Context<Self>) {
+        self.playlist_settings.container = container.clone();
+        let _ = self
+            .settings_playlist_container_input
+            .update(cx, |input, cx| input.set_value(container, cx));
+        cx.notify();
+    }
+
+    fn bump_settings_retries(&mut self, delta: i64, cx: &mut Context<Self>) {
+        let next = (self.playlist_settings.retries as i64 + delta).clamp(0, 5);
+        self.playlist_settings.retries = next as u32;
+        let _ = self
+            .settings_playlist_retries_input
+            .update(cx, |input, cx| input.set_value(next.to_string(), cx));
+        cx.notify();
+    }
+
+    fn bump_settings_auto_write_threshold(&mut self, delta: i64, cx: &mut Context<Self>) {
+        let next = (self.metadata_settings.auto_write_threshold + delta).clamp(0, 100);
+        self.metadata_settings.auto_write_threshold = next;
+        let _ = self
+            .settings_metadata_auto_write_threshold_input
+            .update(cx, |input, cx| input.set_value(next.to_string(), cx));
+        cx.notify();
+    }
+
+    fn set_metadata_page_size_option(&mut self, size: u32, cx: &mut Context<Self>) {
+        self.metadata_page_size = size;
+        self.metadata_settings.files_per_page = size;
+        self.metadata_page = 0;
+        self.metadata_display_order = None;
+        let _ = self
+            .metadata_page_size_input
+            .update(cx, |input, cx| input.set_value(size.to_string(), cx));
+        cx.notify();
+    }
+
+    fn set_playlist_page_size_option(&mut self, size: u32, cx: &mut Context<Self>) {
+        self.playlist_page_size = size;
+        self.playlist_settings.tracks_per_page = size;
+        self.playlist_page = 0;
+        let _ = self
+            .playlist_page_size_input
+            .update(cx, |input, cx| input.set_value(size.to_string(), cx));
+        cx.notify();
+    }
+
     fn save_settings(&mut self, cx: &mut Context<Self>) {
         let dto = AppSettingsDto {
             yt_dlp: self.yt_dlp_input.read(cx).value().trim().to_string(),
@@ -2476,6 +2560,7 @@ impl SoniqApp {
                 .unwrap_or(state::DEFAULT_MATCH_THRESHOLD)
                 .clamp(0, 100);
             state::save_match_threshold(&mut db, threshold)?;
+            self.match_threshold = threshold;
 
             // --- Preferencias de descargas (Etapa Y8) ---
             let downloads = DownloadSettings {
@@ -2537,22 +2622,9 @@ impl SoniqApp {
                 .map_err(|error| format!("no se pudieron guardar los ajustes de playlist: {error}"))?;
 
             // --- Preferencias de Metadata (Etapa Y8) ---
-            let prefetch_delay_ms: u32 = self
-                .settings_metadata_prefetch_delay_input
-                .read(cx)
-                .value()
-                .trim()
-                .parse()
-                .unwrap_or(3000)
-                .min(10_000);
-            let prefetch_count: u32 = self
-                .settings_metadata_prefetch_count_input
-                .read(cx)
-                .value()
-                .trim()
-                .parse()
-                .unwrap_or(1)
-                .clamp(1, 10);
+            // El prefetch ya no usa delay ni count (lo limitante es el rate
+            // limiting por proveedor); se conservan los campos del struct por
+            // compatibilidad con la base de datos.
             let files_per_page: u32 = self
                 .metadata_page_size_input
                 .read(cx)
@@ -2562,8 +2634,8 @@ impl SoniqApp {
                 .unwrap_or(100)
                 .clamp(25, 1000);
             let metadata = MetadataSettings {
-                prefetch_delay_ms,
-                prefetch_count,
+                prefetch_delay_ms: 0,
+                prefetch_count: u32::MAX,
                 prefetch_lyrics: self.settings_metadata_prefetch_lyrics,
                 auto_write_enabled: self.settings_metadata_auto_write_enabled,
                 auto_write_threshold: self
@@ -2630,6 +2702,21 @@ impl SoniqApp {
 
     // --- Acciones de Ajustes (Etapa Y8) ---
 
+    /// Abre el modal de confirmación para una acción destructiva.
+    fn open_confirm_modal(&mut self, action: ConfirmAction, cx: &mut Context<Self>) {
+        self.confirm_action = Some(action);
+        cx.notify();
+    }
+
+    /// Cierra el modal de confirmación sin ejecutar nada.
+    fn close_confirm_modal(&mut self, cx: &mut Context<Self>) {
+        if self.confirm_action.is_none() {
+            return;
+        }
+        self.confirm_action = None;
+        cx.notify();
+    }
+
     /// Restablece **todos** los ajustes a sus valores por defecto (inputs,
     /// structs en memoria y rutas) y **persiste** el resultado en SQLite para
     /// que sobrevivan al reinicio (hallazgo Y8-4).
@@ -2657,6 +2744,7 @@ impl SoniqApp {
             cx,
             |input, cx| input.set_value(default_threshold.to_string(), cx),
         );
+        self.match_threshold = default_threshold;
         self.settings = AppSettingsDto {
             yt_dlp: default_yt_dlp,
             ffmpeg: default_ffmpeg,
@@ -2692,12 +2780,6 @@ impl SoniqApp {
         self.settings_playlist_embed_thumbnail = true;
         self.settings_playlist_embed_metadata = true;
         self.settings_playlist_skip_existing = false;
-        let _ = self
-            .settings_metadata_prefetch_delay_input
-            .update(cx, |input, cx| input.set_value("3000", cx));
-        let _ = self
-            .settings_metadata_prefetch_count_input
-            .update(cx, |input, cx| input.set_value("1", cx));
         let _ = self.settings_metadata_auto_write_threshold_input.update(
             cx,
             |input, cx| input.set_value("80", cx),
@@ -2789,6 +2871,14 @@ impl SoniqApp {
             }
         }
         cx.notify();
+    }
+
+    /// Ejecuta la acción destructiva confirmada en el modal.
+    fn confirm_action_action(&mut self, cx: &mut Context<Self>) {
+        match self.confirm_action.take() {
+            Some(ConfirmAction::ResetSettings) => self.start_reset_settings(cx),
+            None => cx.notify(),
+        }
     }
 
     fn start_check_yt_dlp_version(&mut self, cx: &mut Context<Self>) {
@@ -3991,13 +4081,17 @@ impl SoniqApp {
             ButtonKind::DangerGhost,
             busy,
             cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
-                this.start_reset_settings(cx);
+                this.open_confirm_modal(ConfirmAction::ResetSettings, cx);
             }),
         );
 
+        // Valores actuales leídos de los structs (no de los inputs de texto).
+        let playlist_retries_value = self.playlist_settings.retries as i64;
+        let metadata_auto_write_threshold_value = self.metadata_settings.auto_write_threshold;
+
         // ===== Tarjeta: Descargas =====
         let downloads_card = div()
-            .w_full()
+            .min_w(px(0.0))
             .flex_shrink_0()
             .flex()
             .flex_col()
@@ -4012,22 +4106,45 @@ impl SoniqApp {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(4.0))
+                    .gap(px(6.0))
                     .child(inspector_label("Calidad por defecto"))
-                    .child(self.settings_download_quality_input.clone()),
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(6.0))
+                            .children(download_quality_chips(
+                                self.download_settings.quality.clone(),
+                                cx,
+                            )),
+                    ),
             )
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(4.0))
+                    .gap(px(6.0))
                     .child(inspector_label("Formato por defecto"))
-                    .child(self.settings_download_container_input.clone()),
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(6.0))
+                            .children(download_container_chips(
+                                self.download_settings.container.clone(),
+                                cx,
+                            )),
+                    ),
             )
             .child(
                 div()
                     .flex()
                     .flex_row()
+                    .flex_wrap()
                     .items_center()
                     .gap(px(8.0))
                     .child(button(
@@ -4064,7 +4181,7 @@ impl SoniqApp {
 
         // ===== Tarjeta: Playlists =====
         let playlists_card = div()
-            .w_full()
+            .min_w(px(0.0))
             .flex_shrink_0()
             .flex()
             .flex_col()
@@ -4079,38 +4196,82 @@ impl SoniqApp {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(4.0))
+                    .gap(px(6.0))
                     .child(inspector_label("Calidad por defecto"))
-                    .child(self.settings_playlist_quality_input.clone()),
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(6.0))
+                            .children(playlist_quality_chips(
+                                self.playlist_settings.quality.clone(),
+                                cx,
+                            )),
+                    ),
             )
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(4.0))
+                    .gap(px(6.0))
                     .child(inspector_label("Formato por defecto"))
-                    .child(self.settings_playlist_container_input.clone()),
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(6.0))
+                            .children(playlist_container_chips(
+                                self.playlist_settings.container.clone(),
+                                cx,
+                            )),
+                    ),
             )
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(4.0))
+                    .gap(px(6.0))
                     .child(inspector_label("Reintentos (0-5)"))
-                    .child(self.settings_playlist_retries_input.clone()),
+                    .child(stepper_row(
+                        "settings-playlist-retries",
+                        playlist_retries_value,
+                        0,
+                        5,
+                        cx,
+                        Self::bump_settings_retries,
+                    )),
             )
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(4.0))
+                    .gap(px(6.0))
                     .child(inspector_label("Pistas por página (10-1000)"))
-                    .child(self.playlist_page_size_input.clone()),
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(6.0))
+                            .children(page_size_chips(
+                                "settings-playlist-page-size",
+                                self.playlist_page_size,
+                                1000,
+                                cx,
+                                Self::set_playlist_page_size_option,
+                            )),
+                    ),
             )
             .child(
                 div()
                     .flex()
                     .flex_row()
+                    .flex_wrap()
                     .items_center()
                     .gap(px(8.0))
                     .child(button(
@@ -4162,7 +4323,7 @@ impl SoniqApp {
 
         // ===== Tarjeta: Metadata =====
         let metadata_card = div()
-            .w_full()
+            .min_w(px(0.0))
             .flex_shrink_0()
             .flex()
             .flex_col()
@@ -4177,38 +4338,64 @@ impl SoniqApp {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(4.0))
-                    .child(inspector_label("Delay de prefetch (ms)"))
-                    .child(self.settings_metadata_prefetch_delay_input.clone()),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .child(inspector_label("Count de prefetch (1-10)"))
-                    .child(self.settings_metadata_prefetch_count_input.clone()),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
+                    .gap(px(6.0))
                     .child(inspector_label("Umbral auto-write (0-100)"))
-                    .child(self.settings_metadata_auto_write_threshold_input.clone()),
+                    .child(div().flex().flex_row().items_center().gap(px(8.0)).child(
+                        button(
+                            "settings-metadata-auto-write-threshold-minus",
+                            "−",
+                            None,
+                            ButtonKind::Secondary,
+                            metadata_auto_write_threshold_value <= 0,
+                            cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                                this.bump_settings_auto_write_threshold(-1, cx);
+                            }),
+                        ),
+                    ).child(
+                        div()
+                            .w(px(72.0))
+                            .flex_shrink_0()
+                            .child(self.settings_metadata_auto_write_threshold_input.clone()),
+                    ).child(
+                        button(
+                            "settings-metadata-auto-write-threshold-plus",
+                            "+",
+                            None,
+                            ButtonKind::Secondary,
+                            metadata_auto_write_threshold_value >= 100,
+                            cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                                this.bump_settings_auto_write_threshold(1, cx);
+                            }),
+                        ),
+                    ))
             )
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(4.0))
+                    .gap(px(6.0))
                     .child(inspector_label("Archivos por página (25-1000)"))
-                    .child(self.metadata_page_size_input.clone()),
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(6.0))
+                            .children(page_size_chips(
+                                "settings-metadata-page-size",
+                                self.metadata_page_size,
+                                1000,
+                                cx,
+                                Self::set_metadata_page_size_option,
+                            )),
+                    ),
             )
             .child(
                 div()
                     .flex()
                     .flex_row()
+                    .flex_wrap()
                     .items_center()
                     .gap(px(8.0))
                     .child(button(
@@ -4245,7 +4432,7 @@ impl SoniqApp {
 
         // ===== Tarjeta: Rutas de herramientas =====
         let routes_card = div()
-            .w_full()
+            .min_w(px(0.0))
             .flex_shrink_0()
             .flex()
             .flex_col()
@@ -4259,25 +4446,11 @@ impl SoniqApp {
             .child(settings_row("yt-dlp", &self.yt_dlp_input))
             .child(settings_row("ffmpeg", &self.ffmpeg_input))
             .child(settings_row("cookies.txt", &self.cookies_input))
-            .child(settings_row("Spotify uv/venv", &self.spotify_input))
-            .child(settings_row(
-                "Umbral de coincidencia",
-                &self.match_threshold_input,
-            ))
-            .child(divider())
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(14.0))
-                    .min_h(px(32.0))
-            );
+            .child(settings_row("Spotify uv/venv", &self.spotify_input));
 
         // ===== Tarjeta: Autenticación YouTube =====
         let cookies_card = div()
-            .w_full()
+            .min_w(px(0.0))
             .flex_shrink_0()
             .flex()
             .flex_col()
@@ -4353,7 +4526,7 @@ impl SoniqApp {
 
         // ===== Tarjeta: Versión de yt-dlp =====
         let yt_dlp_card = div()
-            .w_full()
+            .min_w(px(0.0))
             .flex_shrink_0()
             .flex()
             .flex_col()
@@ -4543,23 +4716,49 @@ impl SoniqApp {
                     .flex_col()
                     .flex_1()
                     .min_h(px(0.0))
+                    .track_scroll(&self.settings_scroll)
                     .overflow_y_scroll()
                     .px(px(24.0))
                     .pb(px(24.0))
                     .child(
                         div()
                             .w_full()
-                            .max_w(px(820.0))
                             .flex()
                             .flex_col()
                             .gap(px(16.0))
-                            .child(downloads_card)
-                            .child(playlists_card)
-                            .child(metadata_card)
-                            .child(routes_card)
-                            .child(cookies_card)
-                            .child(yt_dlp_card)
-                            .child(divider())
+                            .child(
+                                // Dos columnas verticales con las tarjetas
+                                // repartidas por altura para evitar huecos.
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .flex_row()
+                                    .items_start()
+                                    .gap(px(16.0))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(16.0))
+                                            .child(downloads_card)
+                                            .child(playlists_card)
+                                            .child(metadata_card),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(16.0))
+                                            .child(routes_card)
+                                            .child(cookies_card)
+                                            .child(yt_dlp_card)
+                                            .child(maintenance_card),
+                                    ),
+                            )
                             .child(
                                 div()
                                     .flex()
@@ -4584,8 +4783,7 @@ impl SoniqApp {
                                             .child(save_button)
                                             .child(reset_button),
                                     ),
-                            )
-                            .child(maintenance_card),
+                            ),
                     ),
             )
             .into_any_element()
@@ -5863,6 +6061,134 @@ impl SoniqApp {
         )
     }
 
+    /// Modal de confirmación para acciones destructivas (p. ej. restablecer
+    /// ajustes). Estilo idéntico a `pending_modal`: backdrop oscuro, tarjeta
+    /// centrada y cierre con Escape o clic fuera.
+    fn render_confirm_modal(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let action = self.confirm_action?;
+        let busy = self.busy.is_some();
+
+        let (title, message, confirm_label) = match action {
+            ConfirmAction::ResetSettings => (
+                "Restablecer valores por defecto",
+                "Se borrarán todas las rutas y preferencias de Ajustes (yt-dlp, ffmpeg, cookies, Spotify, calidad, formato, umbral, paginación, etc.) y se guardarán los valores por defecto en soniq.db. Esta acción no se puede deshacer.",
+                "Restablecer",
+            ),
+        };
+
+        let cancel_button = button(
+            "confirm-modal-cancel",
+            "Cancelar",
+            None,
+            ButtonKind::Secondary,
+            busy,
+            cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                this.close_confirm_modal(cx);
+            }),
+        );
+        let confirm_button = button(
+            "confirm-modal-confirm",
+            confirm_label,
+            Some(icons::WARNING),
+            ButtonKind::DangerGhost,
+            busy,
+            cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                this.confirm_action_action(cx);
+            }),
+        );
+
+        let card = div()
+            .id("confirm-modal-card")
+            .w_full()
+            .max_w(px(460.0))
+            .max_h(px(420.0))
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            .rounded(px(theme::CONTAINER_RADIUS))
+            .bg(theme::surface())
+            .border_1()
+            .border_color(theme::border())
+            .shadow(vec![gpui::BoxShadow {
+                color: gpui::Hsla {
+                    h: 0.0,
+                    s: 0.0,
+                    l: 0.0,
+                    a: 0.55,
+                },
+                offset: gpui::point(px(0.0), px(12.0)),
+                blur_radius: px(32.0),
+                spread_radius: px(0.0),
+            }])
+            .overflow_hidden()
+            .on_mouse_down_out(cx.listener(
+                |this: &mut Self, _: &gpui::MouseDownEvent, _window, cx| {
+                    this.close_confirm_modal(cx);
+                },
+            ))
+            .p(px(20.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(svg_icon(icons::WARNING, 16.0, theme::error()))
+                    .child(
+                        div()
+                            .text_size(px(14.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text())
+                            .child(title),
+                    ),
+            )
+            .child(
+                div()
+                    .id("confirm-modal-body")
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.0))
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .overflow_y_scroll()
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .line_height(px(17.0))
+                            .text_color(theme::text_secondary())
+                            .whitespace_normal()
+                            .child(message),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(8.0))
+                    .child(cancel_button)
+                    .child(confirm_button),
+            );
+
+        Some(
+            div()
+                .id("confirm-modal-backdrop")
+                .absolute()
+                .top(px(0.0))
+                .left(px(0.0))
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p(px(24.0))
+                .bg(theme::bg().opacity(0.72))
+                .occlude()
+                .child(card)
+                .into_any_element(),
+        )
+    }
+
     fn render_status_bar(&self, _cx: &mut Context<Self>) -> AnyElement {
         let busy = self.busy.is_some();
         let state = self.status_text();
@@ -5953,6 +6279,7 @@ impl Render for SoniqApp {
             None
         };
         let pending_modal = self.render_pending_modal(cx);
+        let confirm_modal = self.render_confirm_modal(cx);
         let folder_browser = self.render_folder_browser(cx);
         let metadata_folder_browser = self.render_metadata_folder_browser(cx);
         let inspect_folder_browser = self.render_inspect_folder_browser(cx);
@@ -5989,6 +6316,7 @@ impl Render for SoniqApp {
             )
             .child(status_bar)
             .when_some(pending_modal, |el, modal| el.child(modal))
+            .when_some(confirm_modal, |el, modal| el.child(modal))
             .when_some(folder_browser, |el, modal| el.child(modal))
             .when_some(metadata_folder_browser, |el, modal| el.child(modal))
             .when_some(inspect_folder_browser, |el, modal| el.child(modal))
@@ -6711,6 +7039,175 @@ fn file_row(icon_data: &'static [u8], filename: &'static str, description: &'sta
                 .whitespace_normal()
                 .child(description),
         )
+}
+
+const SETTINGS_QUALITY_OPTIONS: [(&str, &str); 4] = [
+    ("best", "Mejor"),
+    ("high", "Alta"),
+    ("medium", "Media"),
+    ("low", "Baja"),
+];
+
+const SETTINGS_CONTAINER_OPTIONS: [(&str, &str); 4] = [
+    ("auto", "Auto"),
+    ("m4a", "M4A"),
+    ("opus", "Opus"),
+    ("original", "Original"),
+];
+
+fn download_quality_chips(current: String, cx: &Context<SoniqApp>) -> Vec<gpui::Stateful<Div>> {
+    SETTINGS_QUALITY_OPTIONS
+        .iter()
+        .enumerate()
+        .map(|(index, (value, label))| {
+            let id = format!("settings-download-quality-{index}");
+            let value = value.to_string();
+            download_ui::option_chip(
+                id,
+                *label,
+                value == current,
+                cx.listener(move |this: &mut SoniqApp, _: &ClickEvent, _window, cx| {
+                    this.set_download_quality_option(value.clone(), cx);
+                }),
+            )
+        })
+        .collect()
+}
+
+fn download_container_chips(current: String, cx: &Context<SoniqApp>) -> Vec<gpui::Stateful<Div>> {
+    SETTINGS_CONTAINER_OPTIONS
+        .iter()
+        .enumerate()
+        .map(|(index, (value, label))| {
+            let id = format!("settings-download-container-{index}");
+            let value = value.to_string();
+            download_ui::option_chip(
+                id,
+                *label,
+                value == current,
+                cx.listener(move |this: &mut SoniqApp, _: &ClickEvent, _window, cx| {
+                    this.set_download_container_option(value.clone(), cx);
+                }),
+            )
+        })
+        .collect()
+}
+
+fn playlist_quality_chips(current: String, cx: &Context<SoniqApp>) -> Vec<gpui::Stateful<Div>> {
+    SETTINGS_QUALITY_OPTIONS
+        .iter()
+        .enumerate()
+        .map(|(index, (value, label))| {
+            let id = format!("settings-playlist-quality-{index}");
+            let value = value.to_string();
+            download_ui::option_chip(
+                id,
+                *label,
+                value == current,
+                cx.listener(move |this: &mut SoniqApp, _: &ClickEvent, _window, cx| {
+                    this.set_playlist_quality_option(value.clone(), cx);
+                }),
+            )
+        })
+        .collect()
+}
+
+fn playlist_container_chips(current: String, cx: &Context<SoniqApp>) -> Vec<gpui::Stateful<Div>> {
+    SETTINGS_CONTAINER_OPTIONS
+        .iter()
+        .enumerate()
+        .map(|(index, (value, label))| {
+            let id = format!("settings-playlist-container-{index}");
+            let value = value.to_string();
+            download_ui::option_chip(
+                id,
+                *label,
+                value == current,
+                cx.listener(move |this: &mut SoniqApp, _: &ClickEvent, _window, cx| {
+                    this.set_playlist_container_option(value.clone(), cx);
+                }),
+            )
+        })
+        .collect()
+}
+
+/// Chips con presets de tamaño de página (los extremos `min`/`max` siempre
+/// presentes junto a los pasos intermedios).
+fn page_size_chips(
+    id_base: &str,
+    current: u32,
+    max: u32,
+    cx: &Context<SoniqApp>,
+    on_select: fn(&mut SoniqApp, u32, &mut Context<SoniqApp>),
+) -> Vec<gpui::Stateful<Div>> {
+    let presets: Vec<u32> = if max >= 1000 {
+        vec![10, 25, 50, 100, 250, 500, 1000]
+    } else {
+        vec![25, 50, 100, 200, 500, 1000]
+    };
+    presets
+        .into_iter()
+        .filter(|preset| *preset <= max)
+        .enumerate()
+        .map(|(index, preset)| {
+            let id = format!("{id_base}-{index}");
+            download_ui::option_chip(
+                id,
+                &preset.to_string(),
+                current == preset,
+                cx.listener(move |this: &mut SoniqApp, _: &ClickEvent, _window, cx| {
+                    on_select(this, preset, cx);
+                }),
+            )
+        })
+        .collect()
+}
+
+/// Fila de stepper: botón `−`, valor en medio y botón `+`. El valor se
+/// mantiene en el struct y se refleja en los chips/inputs al guardar.
+fn stepper_row(
+    id_base: &str,
+    value: i64,
+    min: i64,
+    max: i64,
+    cx: &Context<SoniqApp>,
+    on_bump: fn(&mut SoniqApp, i64, &mut Context<SoniqApp>),
+) -> Div {
+    let step = if max - min > 20 { 1 } else { 1 };
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .child(button(
+            format!("{id_base}-minus"),
+            "−",
+            None,
+            ButtonKind::Secondary,
+            value <= min,
+            cx.listener(move |this: &mut SoniqApp, _: &ClickEvent, _window, cx| {
+                on_bump(this, -step, cx);
+            }),
+        ))
+        .child(
+            div()
+                .w(px(56.0))
+                .text_center()
+                .text_size(px(12.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme::text())
+                .child(value.to_string()),
+        )
+        .child(button(
+            format!("{id_base}-plus"),
+            "+",
+            None,
+            ButtonKind::Secondary,
+            value >= max,
+            cx.listener(move |this: &mut SoniqApp, _: &ClickEvent, _window, cx| {
+                on_bump(this, step, cx);
+            }),
+        ))
 }
 
 fn settings_row(label: &'static str, input: &Entity<TextInput>) -> Div {

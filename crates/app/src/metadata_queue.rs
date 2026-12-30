@@ -724,14 +724,17 @@ impl MetadataQueue {
     }
 
     /// Índices de las siguientes `count` entradas pendientes para prefetch.
+    /// Con `count = usize::MAX` se cubren todas las pendientes (el límite real
+    /// lo pone el rate limiting por proveedor).
     pub fn prefetch_pending_indices(&self, count: usize) -> Vec<usize> {
         let mut indices = Vec::new();
         if self.current_index >= self.entries.len() {
             return indices;
         }
-        let max_offset = count.min(self.entries.len().saturating_sub(self.current_index + 1));
-        for offset in 1..=max_offset {
-            let index = self.current_index + offset;
+        for index in (self.current_index + 1)..self.entries.len() {
+            if indices.len() >= count {
+                break;
+            }
             if let Some(entry) = self.entries.get(index) {
                 if entry.status == QueueEntryStatus::Pending {
                     indices.push(index);

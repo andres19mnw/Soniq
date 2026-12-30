@@ -1429,9 +1429,9 @@ fn search_result_from_video_info(info: &YtDlpVideoInfo) -> SearchResult {
     }
 }
 
-fn option_chip(
+pub(crate) fn option_chip(
     id: impl Into<SharedString>,
-    label: &'static str,
+    label: impl Into<SharedString>,
     selected: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> Stateful<Div> {
@@ -1470,7 +1470,7 @@ fn option_chip(
         .hover(|style| style.border_color(theme::accent().opacity(0.35)))
         .active(|style| style.opacity(0.85))
         .on_click(on_click)
-        .child(label)
+        .child(label.into())
 }
 
 fn toggle_chip(
@@ -1484,6 +1484,14 @@ fn toggle_chip(
         chip = chip.child(svg_icon(icons::CHECK, 11.0, theme::accent()));
     }
     chip
+}
+
+/// Extrae la resolución (`ANCHOxALTO`) de una URL de portada. Devuelve el
+/// patrón encontrado (`600x600bb`, `300x300`, etc.) o `None` si la URL no lo
+/// trae embebido (p. ej. las de Spotify).
+pub(crate) fn cover_resolution(url: &str) -> Option<String> {
+    let re = regex::Regex::new(r"(\d{2,4}x\d{2,4})").ok()?;
+    re.captures(url).map(|caps| caps[1].to_string())
 }
 
 pub(crate) fn thumbnail(url: Option<&str>, size: f32) -> AnyElement {

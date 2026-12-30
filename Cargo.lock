@@ -5291,6 +5291,7 @@ name = "soniq-app"
 version = "0.1.0"
 dependencies = [
  "gpui",
+ "regex",
  "reqwest",
  "serde",
  "serde_json",

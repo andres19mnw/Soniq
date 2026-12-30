@@ -795,18 +795,16 @@ impl SoniqApp {
         if !self.metadata_queue.is_active() || self.metadata_queue.is_done() {
             return;
         }
-        let count = self.metadata_settings.prefetch_count.max(1) as usize;
-        let delay_ms = self.metadata_settings.prefetch_delay_ms as u64;
         let prefetch_lyrics = self.metadata_settings.prefetch_lyrics;
+        // El prefetch corre sin delay: lo limitante es el rate limiting por
+        // proveedor (intervalos + backoff en `soniq-providers`), no un timer
+        // artificial. Se cubren todas las entradas pendientes de la cola.
         self.metadata_prefetch_generation = self.metadata_prefetch_generation.wrapping_add(1);
         let generation = self.metadata_prefetch_generation;
         cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(delay_ms.max(1)))
-                .await;
             let _ = this.update(cx, |app, cx| {
                 if app.metadata_prefetch_generation == generation {
-                    app.metadata_run_prefetch(count, prefetch_lyrics, cx);
+                    app.metadata_run_prefetch(usize::MAX, prefetch_lyrics, cx);
                 }
             });
         })
@@ -1721,6 +1719,16 @@ impl SoniqApp {
             cx,
         );
 
+        // Seguridad en render: si la cola sigue activa pero no hay entrada
+        // actual (p. ej. se saltó la última canción), se vuelve a la lista de
+        // archivos en vez de quedar atrapado en "No hay entradas en la cola".
+        if self.metadata_queue.is_active()
+            && !self.metadata_queue.is_done()
+            && self.metadata_queue.current().is_none()
+        {
+            self.metadata_back_to_files(cx);
+        }
+
         let step = if self.metadata_queue.is_active() {
             if self.metadata_queue.is_done() {
                 MetadataStep::Done
@@ -1753,7 +1761,9 @@ impl SoniqApp {
             MetadataStep::Scan => {
                 // "Expandir lista" oculta la tarjeta de carpeta (M3U, recientes,
                 // escaneo) para que la lista de archivos ocupe toda la pantalla.
-                if !self.metadata_expanded {
+                // Solo cuando HAY archivos: sin archivos la tarjeta debe verse
+                // siempre, o el usuario queda sin forma de volver a escanear.
+                if !self.metadata_expanded || self.metadata_files.is_empty() {
                     top = top.child(self.render_metadata_folder_card(cx));
                 }
                 if let Some(error) = &self.metadata_scan_error {
@@ -3311,6 +3321,18 @@ impl SoniqApp {
                                 .text_color(theme::text())
                                 .whitespace_normal()
                                 .child(details_text),
+                        )
+                        .when_some(
+                            cover.and_then(crate::download_ui::cover_resolution),
+                            |row, resolution| {
+                                row.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(px(10.0))
+                                        .text_color(theme::text_secondary())
+                                        .child(format!("{resolution} px")),
+                                )
+                            },
                         ),
                 );
             if is_expanded {
@@ -3575,6 +3597,18 @@ impl SoniqApp {
                             .text_color(theme::text_secondary())
                             .whitespace_normal()
                             .child(cover_value.clone()),
+                    )
+                    .when_some(
+                        crate::download_ui::cover_resolution(&cover_value),
+                        |row, resolution| {
+                            row.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(10.0))
+                                    .text_color(theme::text_secondary())
+                                    .child(format!("{resolution} px")),
+                            )
+                        },
                     ),
             );
         }
@@ -3626,6 +3660,17 @@ impl SoniqApp {
                                 .text_size(px(9.0))
                                 .text_color(theme::text_secondary())
                                 .child(provider),
+                        )
+                        .when_some(
+                            crate::download_ui::cover_resolution(&url),
+                            |column, resolution| {
+                                column.child(
+                                    div()
+                                        .text_size(px(8.5))
+                                        .text_color(theme::text_disabled())
+                                        .child(format!("{resolution} px")),
+                                )
+                            },
                         )
                         .on_click(cx.listener(
                             move |this: &mut Self, _: &ClickEvent, _window, cx| {

@@ -21,7 +21,8 @@ fn main() {
 
             let bounds = Bounds::centered(None, size(px(1180.0), px(760.0)), cx);
             let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                // Abre maximizada; los bounds quedan como tamaño de restauración.
+                window_bounds: Some(WindowBounds::Maximized(bounds)),
                 titlebar: Some(TitlebarOptions {
                     title: Some(SharedString::from("Soniq")),
                     appears_transparent: false,

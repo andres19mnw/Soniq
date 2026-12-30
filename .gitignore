@@ -1,3 +1,7 @@
 /target/
 **/*.rs.bak
 *.pdb
+soniq.db
+soniq.db-wal
+soniq.db-shm
+.opencode/

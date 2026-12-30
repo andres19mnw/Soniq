@@ -21,6 +21,7 @@ soniq-metadata.workspace = true
 soniq-providers.workspace = true
 soniq-tags.workspace = true
 reqwest.workspace = true
+regex.workspace = true
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
