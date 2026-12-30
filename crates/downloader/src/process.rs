@@ -312,12 +312,6 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn silent_command_no_panic() {
-        let mut cmd = Command::new("echo");
-        silent_command(&mut cmd);
-    }
-
-    #[test]
     fn run_silent_echo() {
         let (program, args) = echo_args("hola", "mundo");
         let output = run_silent(program, &args, None).unwrap();
@@ -349,12 +343,6 @@ mod tests {
     }
 
     #[test]
-    fn run_silent_nonexistent_command() {
-        let result = run_silent("comando_que_no_existe_xyz", &[], None);
-        assert!(result.is_err());
-    }
-
-    #[test]
     fn error_classification() {
         use std::io::ErrorKind;
         let permanent = std::io::Error::new(ErrorKind::PermissionDenied, "403 Forbidden");
@@ -365,17 +353,6 @@ mod tests {
 
         let unknown = std::io::Error::new(ErrorKind::Other, "algo raro");
         assert_eq!(DownloadError::classify(&unknown), ErrorClass::Unknown);
-    }
-
-    #[test]
-    fn timeout_variant_exists() {
-        // Verifica que la variante Timeout se puede construir y coincidir.
-        let err = DownloadError::Timeout {
-            tool: "test".to_string(),
-            timeout_secs: 5,
-        };
-        assert!(matches!(err, DownloadError::Timeout { .. }));
-        assert_eq!(err.to_string().contains("timeout"), true);
     }
 
     #[cfg(windows)]

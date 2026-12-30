@@ -1089,20 +1089,6 @@ mod tests {
     }
 
     #[test]
-    fn default_options() {
-        let opts = YtDlpOptions::default();
-        assert_eq!(opts.quality, "best");
-        assert_eq!(opts.container, "auto");
-        assert!(opts.embed_metadata);
-        assert!(opts.embed_thumbnail);
-        assert_eq!(opts.timeout_secs, 300);
-        assert_eq!(opts.retries, 2);
-        assert!(opts.cookies.is_none());
-        assert!(!opts.overwrite);
-        assert!(!opts.skip_existing);
-    }
-
-    #[test]
     fn search_filter_parse() {
         assert_eq!(SearchFilter::parse("songs"), SearchFilter::Songs);
         assert_eq!(SearchFilter::parse("videos"), SearchFilter::Videos);
@@ -1297,19 +1283,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn download_result_default_status() {
-        let result = DownloadResult {
-            video_id: "test".to_string(),
-            title: "Test".to_string(),
-            local_path: None,
-            file_size: None,
-            status: TrackDownloadStatus::Pending,
-            last_error: None,
-        };
-        assert_eq!(result.status, TrackDownloadStatus::Pending);
     }
 
     #[test]

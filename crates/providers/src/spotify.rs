@@ -239,19 +239,4 @@ mod tests {
         assert!(candidate.cover_url.is_some());
     }
 
-    #[test]
-    fn silent_command_no_panic_on_windows() {
-        // En CI no-Windows esto solo verifica que no panic.
-        let mut cmd = Command::new("python");
-        silent_command(&mut cmd);
-        // Si llegamos aquí, no hubo panic.
-    }
-
-    #[test]
-    fn default_bridge_values() {
-        let bridge = SpotifyBridge::default();
-        assert_eq!(bridge.python_exe, "python");
-        assert_eq!(bridge.bridge_script, "spotify_bridge.py");
-        assert_eq!(bridge.timeout_secs, SPOTIFY_TIMEOUT_SECS);
-    }
 }

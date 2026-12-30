@@ -4448,13 +4448,6 @@ mod tests {
         assert!(!soniq_core::is_auto_write_eligible(&below));
     }
 
-    #[test]
-    fn load_match_threshold_defaults_to_80() {
-        // No hay DB real aquí; se valida la constante y el clamp.
-        assert_eq!(crate::state::DEFAULT_MATCH_THRESHOLD, 80);
-        assert_eq!(crate::state::KEY_MATCH_THRESHOLD, "app.match_threshold");
-    }
-
     // ------------------------------------------------------------------
     // Etapa Y9: dedupe contra descargas manuales/conocidas
     // ------------------------------------------------------------------

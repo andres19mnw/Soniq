@@ -556,14 +556,6 @@ mod tests {
     }
 
     #[test]
-    fn lyrics_result_default() {
-        let result = missing_lyrics_result();
-        assert_eq!(result.status, LyricsStatus::Missing);
-        assert_eq!(result.sync_type, SyncType::None);
-        assert!(!is_synced_lyrics_result(&result));
-    }
-
-    #[test]
     fn lrclib_discards_plain_and_picks_synced() {
         let records = vec![
             LrclibRecord {

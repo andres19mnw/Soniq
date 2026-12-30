@@ -309,13 +309,6 @@ mod tests {
         assert!(candidate.confidence.is_none());
     }
 
-    #[test]
-    fn map_track_empty_search() {
-        let json = json_empty_search_response();
-        let response: DeezerSearchResponse = serde_json::from_str(&json).unwrap();
-        assert!(response.data.is_empty());
-    }
-
     #[tokio::test]
     async fn search_constructs_correct_url() {
         let http = HttpClient::with_timeout(Duration::from_secs(10));

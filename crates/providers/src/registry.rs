@@ -281,13 +281,6 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn registro_vacio_no_tiene_proveedores() {
-        let registry = ProviderRegistry::new();
-        assert!(!registry.has_providers());
-        assert!(registry.active_providers().is_empty());
-    }
-
-    #[test]
     fn registro_con_todos_los_proveedores() {
         let http = HttpClient::with_timeout(Duration::from_secs(10));
         let registry = ProviderRegistry::with_all_providers(http);

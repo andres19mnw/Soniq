@@ -153,22 +153,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_options() {
-        let opts = FfmpegOptions::default();
-        assert_eq!(opts.executable, PathBuf::from("ffmpeg"));
-        assert_eq!(opts.timeout_secs, 300);
-    }
-
-    #[test]
-    fn extract_audio_constructs_args() {
-        let opts = FfmpegOptions::default();
-        let runner = FfmpegRunner::new(opts);
-        // Solo verificamos que el runner se crea correctamente.
-        // La ejecución real requiere ffmpeg instalado.
-        let _ = runner;
-    }
-
-    #[test]
     fn classify_error_maps_ffmpeg_errors() {
         use std::io::ErrorKind;
         let perm = std::io::Error::new(ErrorKind::PermissionDenied, "403 Forbidden");
@@ -184,10 +168,4 @@ mod tests {
         );
     }
 
-    #[test]
-    fn progress_status_default() {
-        let p = DownloadProgress::new();
-        assert_eq!(p.status, ProgressStatus::Descargando);
-        assert!(!p.is_complete());
-    }
 }

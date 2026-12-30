@@ -259,28 +259,6 @@ mod tests {
     use crate::Database;
 
     #[test]
-    fn defaults_match_youtube_downloader() {
-        let downloads = DownloadSettings::default();
-        assert_eq!(downloads.quality, "best");
-        assert_eq!(downloads.container, "auto");
-        assert!(downloads.embed_thumbnail);
-        assert!(downloads.embed_metadata);
-
-        let playlist = PlaylistSettings::default();
-        assert!(!playlist.skip_existing);
-        assert_eq!(playlist.retries, 2);
-        assert_eq!(playlist.tracks_per_page, 100);
-
-        let metadata = MetadataSettings::default();
-        assert_eq!(metadata.prefetch_delay_ms, 3000);
-        assert_eq!(metadata.prefetch_count, 1);
-        assert!(metadata.prefetch_lyrics);
-        assert!(metadata.auto_write_enabled);
-        assert_eq!(metadata.auto_write_threshold, 80);
-        assert_eq!(metadata.files_per_page, 100);
-    }
-
-    #[test]
     fn download_and_playlist_settings_roundtrip_and_sanitize() {
         let mut db = Database::open_in_memory().unwrap();
         let mut downloads = load_download_settings(&db).unwrap();

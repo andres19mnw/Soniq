@@ -227,26 +227,6 @@ mod tests {
     };
 
     #[test]
-    fn default_draft_roundtrips_to_storage_defaults() {
-        let mut db = Database::open_in_memory().unwrap();
-        let saved = persist_settings(&mut db, &SettingsDraft::defaults()).unwrap();
-
-        assert_eq!(load_app_settings(&db).unwrap(), AppSettingsDto::default());
-        assert_eq!(saved.download, DownloadSettings::default());
-        assert_eq!(saved.playlist, PlaylistSettings::default());
-        assert_eq!(saved.metadata, MetadataSettings::default());
-        assert_eq!(saved.match_threshold, state::DEFAULT_MATCH_THRESHOLD);
-        assert_eq!(
-            load_metadata_settings(&db).unwrap(),
-            MetadataSettings::default()
-        );
-        assert_eq!(
-            get_setting(&db, KEY_MATCH_THRESHOLD).unwrap().as_deref(),
-            Some("80")
-        );
-    }
-
-    #[test]
     fn setter_helpers_update_clamp_and_reset_page_state() {
         let mut downloads = DownloadSettings::default();
         set_download_quality(&mut downloads, "high");

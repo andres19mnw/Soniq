@@ -19,14 +19,3 @@ pub const STAGE: &str = "etapa-3";
 
 /// Intervalo por defecto al estampar `mtime` del delta nuevo, en milisegundos.
 pub const DEFAULT_INTERVAL_MS: u64 = 2_000;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn constants_are_sane() {
-        assert_eq!(STAGE, "etapa-3");
-        assert_eq!(DEFAULT_INTERVAL_MS, 2_000);
-    }
-}

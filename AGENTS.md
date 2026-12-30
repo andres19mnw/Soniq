@@ -22,6 +22,13 @@ Aplicación nativa en Rust (`soniq-cli` + `soniq-app` en GPUI) ubicada en `utils
 - **Lectura quirúrgica:** no leas archivos de más de 250 líneas completos. Usa búsqueda (`grep`/`rg`) y lee solo el rango de líneas necesario.
 - **No repetir lecturas:** si ya inspeccionaste un archivo en la sesión, no vuelvas a leerlo entero para cambios menores.
 
+## Política de pruebas (tests)
+- **Solo tests de riesgo real**, no un test por cada helper o cambio. Priorizar lógica pura con riesgo de pérdida/corrupción de datos o regresiones: parser/escritor `.m3u`, matcher, SQLite/migraciones, snapshots/orden/`mtime`, ajustes (round-trip/sanitización), prefetch secuencial y lógica pura con muchos bordes.
+- **No añadir** tests que solo verifican constants, getters, constructores, setters triviales, valores `Default`, variantes de enum o que dupliquen la implementación sin aportar una regresión concreta.
+- **UI/GPUI:** no unit-testear el pegamento de la UI; usar prueba manual con checklist. Solo extraer y testear lógica pura si es reutilizable o tiene bordes claros.
+- **Ejecución económica:** durante el trabajo correr `cargo test -p <crate> -q <filtro>`; la suite completa `cargo test --workspace -q` solo al cerrar etapa o cuando el cambio toque varios crates.
+- **Mantener la suite limpia:** si un test deja de aportar (duplica otro, prueba algo trivial o es frágil), eliminarlo en vez de acumular deuda.
+
 ## Estructura del workspace
 - `crates/core`: modelos (`MatchCandidate`, `FileInfo`), matcher nativo, normalización, errores.
 - `crates/storage`: SQLite (WAL), migraciones (`migrations/001_init.sql`), manifiesto `videoId`, snapshots, caché.

@@ -270,11 +270,4 @@ mod tests {
         assert!(fail_result.last_error.is_some());
     }
 
-    #[test]
-    fn cola_vacia() {
-        let queue = DownloadQueue::new();
-        assert!(queue.is_empty());
-        assert_eq!(queue.len(), 0);
-        assert!(queue.results().is_empty());
-    }
 }

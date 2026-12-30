@@ -94,14 +94,4 @@ mod tests {
         assert!((result[0].1 - expected_ns).abs() < 1_000_000_000, "mtime demasiado lejos de ahora");
     }
 
-    #[test]
-    fn default_interval_is_2000_ms() {
-        let base_ms = 1_000_000_000_000;
-        let result = compute_mtime_assignments(
-            &["a".to_string(), "b".to_string()],
-            crate::DEFAULT_INTERVAL_MS,
-            Some(base_ms),
-        );
-        assert_eq!(result[1].1, (base_ms - 2_000) * 1_000_000);
-    }
 }
