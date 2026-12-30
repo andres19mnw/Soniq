@@ -723,6 +723,29 @@ impl MetadataQueue {
         }
     }
 
+    /// `true` cuando la entrada actual ya no tiene trabajo propio en curso y se
+    /// puede prefetchear la siguiente con concurrencia 1.
+    ///
+    /// Espera a que termine el análisis de la actual (`Pending`/`Analyzing`) y
+    /// a que terminen sus auto-letras (`Loading` o `Fetch` aún sin lanzar).
+    /// `Error` cuenta como asentada para que una canción sin candidatos o con
+    /// fallo de proveedor no bloquee el prefetch del resto de la cola.
+    pub fn current_settled(&self) -> bool {
+        let Some(entry) = self.current() else {
+            return false;
+        };
+        if matches!(
+            entry.status,
+            QueueEntryStatus::Pending | QueueEntryStatus::Analyzing
+        ) {
+            return false;
+        }
+        if entry.auto_lyrics_status == AutoLyricsStatus::Loading {
+            return false;
+        }
+        !matches!(self.auto_lyrics_action(), AutoLyricsAction::Fetch { .. })
+    }
+
     /// Primer índice posterior al actual con estado `Pending`, usado por el
     /// prefetch estrictamente secuencial (concurrencia 1). Devuelve `None` si
     /// la cola no está activa, ya terminó o no quedan pendientes posteriores.
@@ -733,27 +756,6 @@ impl MetadataQueue {
         let start = self.current_index.checked_add(1)?;
         (start..self.entries.len())
             .find(|&index| self.entries[index].status == QueueEntryStatus::Pending)
-    }
-
-    /// Índices de las siguientes `count` entradas pendientes para prefetch.
-    /// Con `count = usize::MAX` se cubren todas las pendientes (el límite real
-    /// lo pone el rate limiting por proveedor).
-    pub fn prefetch_pending_indices(&self, count: usize) -> Vec<usize> {
-        let mut indices = Vec::new();
-        if self.current_index >= self.entries.len() {
-            return indices;
-        }
-        for index in (self.current_index + 1)..self.entries.len() {
-            if indices.len() >= count {
-                break;
-            }
-            if let Some(entry) = self.entries.get(index) {
-                if entry.status == QueueEntryStatus::Pending {
-                    indices.push(index);
-                }
-            }
-        }
-        indices
     }
 }
 
@@ -1311,6 +1313,41 @@ mod tests {
         done.entries[0].status = QueueEntryStatus::Completed;
         assert!(done.is_done());
         assert_eq!(done.next_prefetch_index(), None);
+    }
+
+    #[test]
+    fn current_settled_espera_analisis_y_auto_letras() {
+        let mut queue = MetadataQueue::new();
+        assert!(!queue.current_settled());
+
+        queue.start(vec![entry("a.mp3", 1, 1, 1), entry("b.mp3", 1, 1, 1)]);
+        assert!(!queue.current_settled()); // Pending
+
+        queue.current_mut().unwrap().status = QueueEntryStatus::Analyzing;
+        assert!(!queue.current_settled());
+
+        // Mejor candidato > 80 %: aún falta lanzar/esperar auto-letras.
+        let high = vec![candidate(Provider::Apple, "T", "Alb", 0.95)];
+        queue.entries[0].apply_analysis(&analysis(high));
+        assert_eq!(queue.entries[0].status, QueueEntryStatus::Ready);
+        assert!(!queue.current_settled());
+        queue.entries[0].auto_lyrics_status = AutoLyricsStatus::Loading;
+        assert!(!queue.current_settled());
+        queue.entries[0].auto_lyrics_status = AutoLyricsStatus::Found;
+        assert!(queue.current_settled());
+        queue.entries[0].auto_lyrics_status = AutoLyricsStatus::NotFound;
+        assert!(queue.current_settled());
+
+        // Candidato en el umbral exacto: MarkNotFound es síncrono, no bloquea.
+        let low = vec![candidate(Provider::Apple, "T", "Alb", 0.80)];
+        queue.entries[0].apply_analysis(&analysis(low));
+        assert_eq!(queue.auto_lyrics_action(), AutoLyricsAction::MarkNotFound);
+        assert!(queue.current_settled());
+
+        // Sin candidatos o con error de análisis no se bloquea el resto.
+        queue.entries[0].apply_analysis(&analysis(Vec::new()));
+        assert_eq!(queue.entries[0].status, QueueEntryStatus::Error);
+        assert!(queue.current_settled());
     }
 
     #[test]

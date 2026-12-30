@@ -104,11 +104,11 @@ impl SoniqApp {
         self.metadata_scan_path = folder.clone();
         self.metadata_files.clear();
         self.metadata_queue.reset();
+        self.metadata_prefetch_in_flight = None;
         self.metadata_selected.clear();
         self.metadata_ordered_selection.clear();
         self.metadata_display_order = None;
         self.metadata_page = 0;
-        self.metadata_prefetch_generation = self.metadata_prefetch_generation.wrapping_add(1);
         cx.notify();
 
         let tx = self.tx.clone();
@@ -130,7 +130,7 @@ impl SoniqApp {
         self.metadata_ordered_selection.clear();
         self.metadata_display_order = None;
         self.metadata_queue.reset();
-        self.metadata_prefetch_generation = self.metadata_prefetch_generation.wrapping_add(1);
+        self.metadata_prefetch_in_flight = None;
         self.metadata_auto_writing = false;
         self.metadata_auto_write_error = None;
         self.metadata_write_error = None;
@@ -750,6 +750,7 @@ impl SoniqApp {
             return;
         }
         self.metadata_queue.reset();
+        self.metadata_prefetch_in_flight = None;
         self.metadata_queue.start(files);
         // Igual que YTDL: el orden de selección se consume al iniciar la cola.
         self.metadata_ordered_selection.clear();
@@ -761,8 +762,6 @@ impl SoniqApp {
     }
 
     pub(crate) fn metadata_after_queue_advance(&mut self, cx: &mut Context<Self>) {
-        // Cancela cualquier prefetch diferido pendiente.
-        self.metadata_prefetch_generation = self.metadata_prefetch_generation.wrapping_add(1);
         self.metadata_prepare_loading = false;
         self.metadata_direct_writing = None;
         self.metadata_write_loading = false;
@@ -796,6 +795,7 @@ impl SoniqApp {
                     return;
                 }
             }
+            self.metadata_schedule_prefetch(cx);
         } else {
             self.metadata_clear_form(cx);
         }
@@ -885,56 +885,49 @@ impl SoniqApp {
         cx.notify();
     }
 
+    /// Lanza como máximo un análisis de prefetch en segundo plano. La cadena
+    /// avanza cuando llega la respuesta de la entrada en vuelo, siempre que la
+    /// canción actual ya esté asentada (concurrencia real 1).
     fn metadata_schedule_prefetch(&mut self, cx: &mut Context<Self>) {
         if !self.metadata_queue.is_active() || self.metadata_queue.is_done() {
             return;
         }
-        let prefetch_lyrics = self.metadata_settings.prefetch_lyrics;
-        // El prefetch corre sin delay: lo limitante es el rate limiting por
-        // proveedor (intervalos + backoff en `soniq-providers`), no un timer
-        // artificial. Se cubren todas las entradas pendientes de la cola.
-        self.metadata_prefetch_generation = self.metadata_prefetch_generation.wrapping_add(1);
-        let generation = self.metadata_prefetch_generation;
-        cx.spawn(async move |this, cx| {
-            let _ = this.update(cx, |app, cx| {
-                if app.metadata_prefetch_generation == generation {
-                    app.metadata_run_prefetch(usize::MAX, prefetch_lyrics, cx);
-                }
-            });
-        })
-        .detach();
-    }
-
-    fn metadata_run_prefetch(
-        &mut self,
-        count: usize,
-        prefetch_lyrics: bool,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.metadata_queue.is_active() || self.metadata_queue.is_done() {
+        if self.metadata_prefetch_in_flight.is_some() {
             return;
         }
-        let indices = self.metadata_queue.prefetch_pending_indices(count);
-        for index in indices {
-            let Some(entry) = self.metadata_queue.entries.get_mut(index) else {
-                continue;
-            };
-            if entry.status != QueueEntryStatus::Pending {
-                continue;
-            }
-            entry.status = QueueEntryStatus::Analyzing;
-            entry.error = None;
-            entry.auto_lyrics_status = AutoLyricsStatus::Idle;
-            let path = entry.file.path.clone();
-            state::spawn_metadata_analyze(
-                self.db_path.clone(),
-                path,
-                None,
-                MetadataAnalysisOrigin::Prefetch,
-                prefetch_lyrics,
-                self.tx.clone(),
-            );
+        if !self.metadata_queue.current_settled() {
+            return;
         }
+        // El prefetch corre sin delay: lo limitante es el rate limiting por
+        // proveedor (intervalos + backoff en `soniq-providers`), no un timer
+        // artificial.
+        let prefetch_lyrics = self.metadata_settings.prefetch_lyrics;
+        self.metadata_run_prefetch(prefetch_lyrics, cx);
+    }
+
+    fn metadata_run_prefetch(&mut self, prefetch_lyrics: bool, cx: &mut Context<Self>) {
+        if self.metadata_prefetch_in_flight.is_some() {
+            return;
+        }
+        let Some(index) = self.metadata_queue.next_prefetch_index() else {
+            return;
+        };
+        let Some(entry) = self.metadata_queue.entries.get_mut(index) else {
+            return;
+        };
+        entry.status = QueueEntryStatus::Analyzing;
+        entry.error = None;
+        entry.auto_lyrics_status = AutoLyricsStatus::Idle;
+        let path = entry.file.path.clone();
+        self.metadata_prefetch_in_flight = Some(path.clone());
+        state::spawn_metadata_analyze(
+            self.db_path.clone(),
+            path,
+            None,
+            MetadataAnalysisOrigin::Prefetch,
+            prefetch_lyrics,
+            self.tx.clone(),
+        );
         cx.notify();
     }
 
@@ -1346,7 +1339,7 @@ impl SoniqApp {
 
     /// «Volver a archivos» / `handleBack`: limpia la cola y la selección.
     pub(crate) fn metadata_back_to_files(&mut self, cx: &mut Context<Self>) {
-        self.metadata_prefetch_generation = self.metadata_prefetch_generation.wrapping_add(1);
+        self.metadata_prefetch_in_flight = None;
         self.metadata_queue.reset();
         metadata_queue::clear_selection(
             &mut self.metadata_selected,
@@ -1390,16 +1383,21 @@ impl SoniqApp {
         prefetched_lyrics: Option<Result<(String, String), String>>,
         cx: &mut Context<Self>,
     ) {
+        if origin == MetadataAnalysisOrigin::Prefetch
+            && self.metadata_prefetch_in_flight.as_deref() != Some(path.as_path())
+        {
+            // Respuesta tardía de una cola cancelada/reiniciada: no tocar la
+            // cola actual ni un `in_flight` de otra ruta.
+            return;
+        }
         let is_current = self
             .metadata_queue
             .current()
             .map(|entry| entry.file.path == path)
             .unwrap_or(false);
-        let mut has_matches = false;
         if let Some(entry) = self.metadata_queue.entry_mut_by_path(&path) {
             match result {
                 Ok(analysis) => {
-                    has_matches = !analysis.matches.is_empty();
                     entry.apply_analysis(&analysis);
                     if origin == MetadataAnalysisOrigin::Prefetch {
                         match prefetched_lyrics {
@@ -1422,16 +1420,17 @@ impl SoniqApp {
                 }
             }
         }
+        if origin == MetadataAnalysisOrigin::Prefetch {
+            self.metadata_prefetch_in_flight = None;
+        }
         if is_current {
             self.metadata_sync_form_inputs(cx);
         }
         if self.metadata_queue.is_active() && !self.metadata_queue.is_done() {
-            if has_matches {
-                self.metadata_schedule_prefetch(cx);
-            }
             if is_current {
                 self.metadata_run_current_effects(cx);
             }
+            self.metadata_schedule_prefetch(cx);
         }
         cx.notify();
     }
@@ -1490,6 +1489,12 @@ impl SoniqApp {
             // C6 (Y9): `ModalRefetch` lo consume `handle_message` (modal de
             // revisión); este handler nunca debe recibirlo.
             MetadataLyricsKind::ModalRefetch => {}
+        }
+        if kind == MetadataLyricsKind::AutoInitial
+            && self.metadata_queue.is_active()
+            && !self.metadata_queue.is_done()
+        {
+            self.metadata_schedule_prefetch(cx);
         }
         cx.notify();
     }

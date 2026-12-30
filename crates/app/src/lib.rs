@@ -330,7 +330,7 @@ pub struct SoniqApp {
     metadata_auto_writing: bool,
     metadata_auto_write_error: Option<String>,
     metadata_order_applying: Option<&'static str>,
-    metadata_prefetch_generation: u64,
+    metadata_prefetch_in_flight: Option<PathBuf>,
     metadata_query_sub: Option<gpui::Subscription>,
     // --- Vista Inspect (Etapa Y7) ---
     inspect_folder_input: Entity<TextInput>,
@@ -881,7 +881,7 @@ impl SoniqApp {
             metadata_auto_writing: false,
             metadata_auto_write_error: None,
             metadata_order_applying: None,
-            metadata_prefetch_generation: 0,
+            metadata_prefetch_in_flight: None,
             metadata_query_sub: None,
             // --- Vista Inspect (Etapa Y7) ---
             inspect_folder_input,
