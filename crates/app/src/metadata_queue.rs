@@ -1095,6 +1095,44 @@ pub fn m3u_entry_names(entries: &[soniq_m3u::M3uEntry]) -> Vec<String> {
         .collect()
 }
 
+/// Recorta una lista ordenada a la página indicada (base 0) de `page_size`
+/// elementos. Fuera de rango o página vacía devuelve una porción vacía.
+pub fn visible_page_indices(ordered: &[usize], page: usize, page_size: usize) -> &[usize] {
+    if page_size == 0 {
+        return &[];
+    }
+    let start = page.saturating_mul(page_size);
+    if start >= ordered.len() {
+        return &[];
+    }
+    let end = start.saturating_add(page_size).min(ordered.len());
+    &ordered[start..end]
+}
+
+/// Fila (posición dentro de la página) bajo la coordenada vertical `y`, dadas
+/// las bandas `(top, bottom)` de las filas en coordenadas de pantalla. Si el
+/// cursor queda fuera de la lista devuelve la primera/última fila (arrastre
+/// tipo explorador); en los huecos entre filas elige la más cercana.
+pub fn row_at_y(rows: &[(f32, f32)], y: f32) -> Option<usize> {
+    if rows.is_empty() {
+        return None;
+    }
+    let mut best: Option<(usize, f32)> = None;
+    for (index, &(top, bottom)) in rows.iter().enumerate() {
+        let distance = if y < top {
+            top - y
+        } else if y > bottom {
+            y - bottom
+        } else {
+            return Some(index);
+        };
+        if best.map_or(true, |(_, best_distance)| distance < best_distance) {
+            best = Some((index, distance));
+        }
+    }
+    best.map(|(index, _)| index)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1444,5 +1482,31 @@ mod tests {
         assert_eq!(fields.lyrics, "");
         assert!(entry.lyrics.is_none());
         assert_eq!(entry.status, QueueEntryStatus::Ready);
+    }
+
+    #[test]
+    fn visible_page_indices_recorta_paginas() {
+        let ordered = [5, 4, 3, 2, 1];
+        assert_eq!(visible_page_indices(&ordered, 0, 2), &[5, 4]);
+        assert_eq!(visible_page_indices(&ordered, 1, 2), &[3, 2]);
+        assert_eq!(visible_page_indices(&ordered, 2, 2), &[1]);
+        assert_eq!(visible_page_indices(&ordered, 3, 2), &[] as &[usize]);
+        assert_eq!(visible_page_indices(&[], 0, 2), &[] as &[usize]);
+        assert_eq!(visible_page_indices(&ordered, 0, 0), &[] as &[usize]);
+    }
+
+    #[test]
+    fn row_at_y_mapea_bandas_y_extremos() {
+        let rows = [(100.0, 140.0), (144.0, 184.0), (188.0, 228.0)];
+        assert_eq!(row_at_y(&rows, 100.0), Some(0));
+        assert_eq!(row_at_y(&rows, 140.0), Some(0));
+        // Huecos entre filas: la más cercana (empate conserva la anterior).
+        assert_eq!(row_at_y(&rows, 142.0), Some(0));
+        assert_eq!(row_at_y(&rows, 143.0), Some(1));
+        assert_eq!(row_at_y(&rows, 200.0), Some(2));
+        // Fuera de la lista: clamp a primera/última fila (arrastre tipo explorador).
+        assert_eq!(row_at_y(&rows, 10.0), Some(0));
+        assert_eq!(row_at_y(&rows, 400.0), Some(2));
+        assert_eq!(row_at_y(&[], 100.0), None);
     }
 }

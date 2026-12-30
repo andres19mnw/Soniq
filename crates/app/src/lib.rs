@@ -300,6 +300,10 @@ pub struct SoniqApp {
     /// `on_mouse_move` de las filas y el contenedor scrolleable. Se usa para
     /// el auto-scroll al acercarse a los bordes de la lista.
     metadata_drag_mouse_y: Option<f32>,
+    /// Posición Y donde inició el arrastre; el auto-scroll no arranca hasta que
+    /// el puntero se mueve lo suficiente (un clic mantenido no debe scrollear).
+    metadata_drag_origin_y: Option<f32>,
+    metadata_autoscroll_generation: u64,
     metadata_reorder_from: Option<usize>,
     metadata_reorder_over: Option<usize>,
     metadata_recent_folders: Vec<String>,
@@ -849,6 +853,8 @@ impl SoniqApp {
             metadata_drag_selecting: true,
             metadata_drag_last: None,
             metadata_drag_mouse_y: None,
+            metadata_drag_origin_y: None,
+            metadata_autoscroll_generation: 0,
             metadata_reorder_from: None,
             metadata_reorder_over: None,
             metadata_recent_folders,

@@ -36,6 +36,44 @@ use crate::{download_ui::thumbnail, icons, theme};
 /// Intervalo fijo (ms) para estampar el orden `mtime` desde Metadata (paridad YTDL).
 const METADATA_ORDER_INTERVAL_MS: u64 = 2000;
 
+/// Auto-scroll continuo al arrastrar en la lista de archivos de Metadata.
+const AUTOSCROLL_TICK_MS: u64 = 30;
+const AUTOSCROLL_EDGE: f32 = 56.0;
+const AUTOSCROLL_STEP: f32 = 16.0;
+/// Movimiento mínimo desde el clic para considerarlo arrastre y auto-scrollear.
+const AUTOSCROLL_DRAG_THRESHOLD: f32 = 4.0;
+
+/// Calcula el nuevo offset Y tras un paso de auto-scroll, o `None` si el
+/// cursor no está en la franja superior/inferior o ya no se puede mover.
+fn autoscroll_next_offset(
+    offset_y: f32,
+    max_height: f32,
+    viewport_top: f32,
+    viewport_bottom: f32,
+    mouse_y: f32,
+    edge: f32,
+    step: f32,
+) -> Option<f32> {
+    if max_height <= 0.0 {
+        return None;
+    }
+    let near_top = mouse_y <= viewport_top + edge;
+    let near_bottom = mouse_y >= viewport_bottom - edge;
+    if !near_top && !near_bottom {
+        return None;
+    }
+    let new_y = if near_top {
+        (offset_y + step).min(0.0)
+    } else {
+        (offset_y - step).max(-max_height)
+    };
+    if (new_y - offset_y).abs() <= f32::EPSILON {
+        None
+    } else {
+        Some(new_y)
+    }
+}
+
 impl SoniqApp {
     // -----------------------------------------------------------------------
     // Acciones: carpeta y escaneo
@@ -209,15 +247,6 @@ impl SoniqApp {
         cx.notify();
     }
 
-    pub(crate) fn metadata_toggle_file_selection(&mut self, index: usize, cx: &mut Context<Self>) {
-        metadata_queue::toggle_selection(
-            &mut self.metadata_selected,
-            &mut self.metadata_ordered_selection,
-            index,
-        );
-        cx.notify();
-    }
-
     pub(crate) fn metadata_select_page(&mut self, indices: &[usize], cx: &mut Context<Self>) {
         metadata_queue::toggle_selection_set(
             &mut self.metadata_selected,
@@ -235,7 +264,12 @@ impl SoniqApp {
         cx.notify();
     }
 
-    pub(crate) fn metadata_begin_drag_select(&mut self, index: usize, cx: &mut Context<Self>) {
+    pub(crate) fn metadata_begin_drag_select(
+        &mut self,
+        index: usize,
+        mouse_y: Option<f32>,
+        cx: &mut Context<Self>,
+    ) {
         if self.metadata_reorder_enabled {
             if let Some(position) = self.metadata_visible_position(index) {
                 self.metadata_reorder_from = Some(position);
@@ -249,55 +283,116 @@ impl SoniqApp {
         self.metadata_drag_active = true;
         self.metadata_drag_selecting = now_selected;
         self.metadata_drag_last = Some(index);
+        self.metadata_drag_mouse_y = mouse_y;
+        self.metadata_drag_origin_y = mouse_y;
+        self.metadata_start_autoscroll_loop(cx);
         cx.notify();
     }
 
-    /// Auto-scroll mientras se arrastra: se invoca desde los `on_mouse_move`
-    /// de las filas y del contenedor scrolleable. Si el cursor está en una
-    /// franja cerca del borde superior/inferior de la lista, desplaza el scroll
-    /// un paso en esa dirección. A diferencia de un timer en segundo plano, no
-    /// interfiere con la selección por arrastre (los `on_mouse_move` de las
-    /// filas siguen llegando con normalidad).
-    ///
-    /// La extensión de la selección hacia las filas reveladas ocurre de forma
-    /// natural: al desplazarse la lista, el cursor (que el usuario mueve) sigue
-    /// disparando `on_mouse_move` sobre las nuevas filas, y `metadata_drag_over`
-    /// extiende la selección. No se fuerza la selección aquí porque los
-    /// `bounds` del scroll se actualizan en el siguiente prepaint (estarían
-    /// desfasados un paso).
-    fn metadata_autoscroll_from_cursor(&mut self, cx: &mut Context<Self>) {
+    /// Fila (índice de archivo) que queda bajo `mouse_y` con el offset vertical
+    /// `offset_y` aplicado. `bounds_for_item` devuelve coordenadas de layout
+    /// (sin scroll), así que se suma el offset para pasar a pantalla.
+    fn metadata_row_under_cursor(&self, mouse_y: f32, offset_y: f32) -> Option<usize> {
+        let ordered = self.metadata_ordered_indices();
+        let page_size = self.metadata_page_size.max(1) as usize;
+        let total_pages = if ordered.is_empty() {
+            1
+        } else {
+            ordered.len().div_ceil(page_size)
+        };
+        let current_page = self.metadata_page.min(total_pages.saturating_sub(1));
+        let visible = metadata_queue::visible_page_indices(&ordered, current_page, page_size);
+        if visible.is_empty() {
+            return None;
+        }
+        let mut bands = Vec::with_capacity(visible.len());
+        for position in 0..visible.len() {
+            let Some(row) = self.metadata_list_scroll.bounds_for_item(position) else {
+                break;
+            };
+            bands.push((
+                f32::from(row.top()) + offset_y,
+                f32::from(row.bottom()) + offset_y,
+            ));
+        }
+        let position = metadata_queue::row_at_y(&bands, mouse_y)?;
+        visible.get(position).copied()
+    }
+
+    /// Un tick del auto-scroll: si el cursor está en la franja superior o
+    /// inferior desplaza el scroll un paso y, con el offset resultante, extiende
+    /// la selección (o el reordenamiento) a la fila que queda bajo el cursor.
+    /// Así el arrastre funciona como en el explorador aunque el ratón esté
+    /// quieto.
+    fn metadata_autoscroll_tick(&mut self, cx: &mut Context<Self>) {
         if !self.metadata_drag_active {
             return;
         }
         let Some(mouse_y) = self.metadata_drag_mouse_y else {
             return;
         };
+        let Some(origin_y) = self.metadata_drag_origin_y else {
+            return;
+        };
+        if (mouse_y - origin_y).abs() < AUTOSCROLL_DRAG_THRESHOLD {
+            return;
+        }
         let viewport = self.metadata_list_scroll.bounds();
-        // Sin contenido scrolleable no hay nada que mover.
-        if self.metadata_list_scroll.max_offset().height <= px(0.0) {
-            return;
-        }
-        let edge = px(56.0);
-        let step = px(28.0);
-        let mouse_y_px = gpui::Pixels::from(mouse_y);
-        let near_top = mouse_y_px <= viewport.top() + edge;
-        let near_bottom = mouse_y_px >= viewport.bottom() - edge;
-        if !near_top && !near_bottom {
-            return;
-        }
         let offset = self.metadata_list_scroll.offset();
         let max = self.metadata_list_scroll.max_offset();
-        let mut new_y = offset.y;
-        if near_top {
-            new_y = (new_y + step).min(px(0.0));
-        } else {
-            new_y = (new_y - step).max(-max.height);
-        }
-        if new_y != offset.y {
+        let new_y = autoscroll_next_offset(
+            f32::from(offset.y),
+            f32::from(max.height),
+            f32::from(viewport.top()),
+            f32::from(viewport.bottom()),
+            mouse_y,
+            AUTOSCROLL_EDGE,
+            AUTOSCROLL_STEP,
+        );
+        let mut scrolled = false;
+        if let Some(new_y) = new_y {
             self.metadata_list_scroll
-                .set_offset(gpui::Point::new(offset.x, new_y));
+                .set_offset(gpui::Point::new(offset.x, gpui::Pixels::from(new_y)));
+            scrolled = true;
+        }
+        let effective_offset_y = new_y.unwrap_or_else(|| f32::from(offset.y));
+        if let Some(file_index) = self.metadata_row_under_cursor(mouse_y, effective_offset_y) {
+            self.metadata_drag_over(file_index, cx);
+        }
+        if scrolled {
             cx.notify();
         }
+    }
+
+    /// Bucle de auto-scroll continuo mientras dure el arrastre: aunque el
+    /// ratón quede quieto en el borde, cada tick desplaza el scroll un paso y
+    /// actualiza la selección. La generación invalida bucles anteriores si se
+    /// inicia otro arrastre.
+    fn metadata_start_autoscroll_loop(&mut self, cx: &mut Context<Self>) {
+        self.metadata_autoscroll_generation = self.metadata_autoscroll_generation.wrapping_add(1);
+        let generation = self.metadata_autoscroll_generation;
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(AUTOSCROLL_TICK_MS))
+                .await;
+            let keep_going = this.update(cx, |app, cx| {
+                if app.metadata_autoscroll_generation != generation || !app.metadata_drag_active {
+                    return false;
+                }
+                app.metadata_autoscroll_tick(cx);
+                true
+            });
+            if !matches!(keep_going, Ok(true)) {
+                break;
+            }
+        })
+        .detach();
+    }
+
+    /// Paso inmediato desde los `on_mouse_move` de las filas y del contenedor
+    /// scrolleable, complementario al bucle continuo.
+    fn metadata_autoscroll_from_cursor(&mut self, cx: &mut Context<Self>) {
+        self.metadata_autoscroll_tick(cx);
     }
 
     pub(crate) fn metadata_drag_over(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -320,6 +415,8 @@ impl SoniqApp {
                     self.metadata_display_order = Some(new_order);
                     self.metadata_reorder_from = Some(to);
                     self.metadata_reorder_over = Some(to);
+                    // En modo reordenar, mantener visible la fila arrastrada.
+                    self.metadata_auto_scroll_to_visible(index);
                     cx.notify();
                 }
             }
@@ -344,9 +441,6 @@ impl SoniqApp {
             );
         }
         self.metadata_drag_last = Some(index);
-        // Auto-scroll tipo explorador: si la fila arrastrada queda fuera de la
-        // ventana visible, se desplaza lo mínimo para mantenerla a la vista.
-        self.metadata_auto_scroll_to_visible(index);
         cx.notify();
     }
 
@@ -358,17 +452,20 @@ impl SoniqApp {
             self.metadata_drag_active = false;
             self.metadata_drag_last = None;
             self.metadata_drag_mouse_y = None;
+            self.metadata_drag_origin_y = None;
+            self.metadata_autoscroll_generation =
+                self.metadata_autoscroll_generation.wrapping_add(1);
             self.metadata_reorder_from = None;
             self.metadata_reorder_over = None;
             cx.notify();
         }
     }
 
-    /// Auto-scroll de la lista al arrastrar la selección: si la fila con
-    /// `file_index` está fuera de la ventana visible, se mueve el scroll lo
-    /// mínimo necesario (arriba/abajo) para dejarla a la vista. El handle
-    /// `metadata_list_scroll` trackea las filas hijas del contenedor (cada una
-    /// con su `id`), así que `bounds_for_item` recibe su posición en la página.
+    /// Auto-scroll de la lista al reordenar: si la fila con `file_index` está
+    /// fuera de la ventana visible, se mueve el scroll lo mínimo necesario
+    /// (arriba/abajo) para dejarla a la vista. El handle `metadata_list_scroll`
+    /// trackea las filas hijas del contenedor (cada una con su `id`), así que
+    /// `bounds_for_item` recibe su posición en la página.
     fn metadata_auto_scroll_to_visible(&mut self, file_index: usize) {
         let margin = px(8.0);
         let Some(position) = self.metadata_visible_row_position(file_index) else {
@@ -378,37 +475,39 @@ impl SoniqApp {
             return;
         };
         let viewport = self.metadata_list_scroll.bounds();
+        let offset = self.metadata_list_scroll.offset();
+        let max = self.metadata_list_scroll.max_offset();
         let top = viewport.top() + margin;
         let bottom = viewport.bottom() - margin;
-        if row.top() < top {
+        // `bounds_for_item` está en coordenadas de layout (sin scroll): sumar
+        // el offset actual lo lleva a coordenadas de pantalla.
+        let row_top = row.top() + offset.y;
+        let row_bottom = row.bottom() + offset.y;
+        if row_top < top {
+            let target_y = (offset.y + (top - row_top)).min(px(0.0));
             self.metadata_list_scroll
-                .set_offset(gpui::Point::new(viewport.origin.x, row.top() - top));
-        } else if row.bottom() > bottom {
-            self.metadata_list_scroll.set_offset(gpui::Point::new(
-                viewport.origin.x,
-                row.bottom() - bottom,
-            ));
+                .set_offset(gpui::Point::new(offset.x, target_y));
+        } else if row_bottom > bottom {
+            let target_y = (offset.y - (row_bottom - bottom)).max(-max.height);
+            self.metadata_list_scroll
+                .set_offset(gpui::Point::new(offset.x, target_y));
         }
     }
 
     /// Posición (índice dentro de la página) de la fila `file_index` en el
     /// orden visible actual; `None` si no está en la página.
     fn metadata_visible_row_position(&self, file_index: usize) -> Option<usize> {
-        let page_size = (self.metadata_page_size.max(1)) as usize;
-        let total_pages = if self.metadata_files.is_empty() {
+        let ordered = self.metadata_ordered_indices();
+        let page_size = self.metadata_page_size.max(1) as usize;
+        let total_pages = if ordered.is_empty() {
             1
         } else {
-            self.metadata_files.len().div_ceil(page_size)
+            ordered.len().div_ceil(page_size)
         };
         let current_page = self.metadata_page.min(total_pages.saturating_sub(1));
-        let start = current_page.saturating_mul(page_size);
-        let visible: Vec<usize> = self
-            .metadata_ordered_indices()
-            .into_iter()
-            .skip(start)
-            .take(page_size)
-            .collect();
-        visible.iter().position(|index| *index == file_index)
+        metadata_queue::visible_page_indices(&ordered, current_page, page_size)
+            .iter()
+            .position(|index| *index == file_index)
     }
 
     pub(crate) fn metadata_toggle_reorder(&mut self, cx: &mut Context<Self>) {
@@ -420,11 +519,6 @@ impl SoniqApp {
 
     pub(crate) fn metadata_toggle_expanded(&mut self, cx: &mut Context<Self>) {
         self.metadata_expanded = !self.metadata_expanded;
-        cx.notify();
-    }
-
-    pub(crate) fn metadata_set_page(&mut self, page: usize, cx: &mut Context<Self>) {
-        self.metadata_page = page;
         cx.notify();
     }
 
@@ -1214,13 +1308,6 @@ impl SoniqApp {
         cx.notify();
     }
 
-    pub(crate) fn metadata_set_lyrics_cleared(&mut self, cleared: bool, cx: &mut Context<Self>) {
-        if let Some(current) = self.metadata_queue.current_mut() {
-            current.lyrics_cleared = cleared;
-        }
-        cx.notify();
-    }
-
     pub(crate) fn metadata_stack_controls_from_candidates(
         &mut self,
         candidate_index: usize,
@@ -1248,14 +1335,6 @@ impl SoniqApp {
     /// conservan sus tags en disco; las faltantes dejan de procesarse.
     pub(crate) fn metadata_cancel_current(&mut self, cx: &mut Context<Self>) {
         self.metadata_back_to_files(cx);
-    }
-
-    pub(crate) fn metadata_defer_current(&mut self, cx: &mut Context<Self>) {
-        if self.metadata_queue.current().is_none() {
-            return;
-        }
-        self.metadata_queue.defer_current();
-        self.metadata_after_queue_advance(cx);
     }
 
     pub(crate) fn metadata_go_back(&mut self, cx: &mut Context<Self>) {
@@ -2391,8 +2470,12 @@ impl SoniqApp {
                     .hover(|style| style.border_color(theme::accent().opacity(0.35)))
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this: &mut Self, _: &MouseDownEvent, _window, cx| {
-                            this.metadata_begin_drag_select(file_index, cx);
+                        cx.listener(move |this: &mut Self, event: &MouseDownEvent, _window, cx| {
+                            this.metadata_begin_drag_select(
+                                file_index,
+                                Some(f32::from(event.position.y)),
+                                cx,
+                            );
                         }),
                     )
                     .on_mouse_move(cx.listener(
@@ -4200,10 +4283,6 @@ mod tests {
 
     #[test]
     fn limpiar_m3u_restaura_orden_por_defecto() {
-        let entries = soniq_m3u::parse_str(
-            "#EXTM3U\n#EXTINF:120,Primera\nmusic/a.mp3\n",
-            Path::new("C:/music"),
-        );
         let (sort_by, sort_dir, page, display_order, cleared, name) =
             m3u_clear_state(FileSortBy::M3u, SortDir::Asc);
         assert!(cleared.is_empty());
@@ -4216,5 +4295,53 @@ mod tests {
         let (sort_by, sort_dir, _, _, _, _) = m3u_clear_state(FileSortBy::Size, SortDir::Asc);
         assert_eq!(sort_by, FileSortBy::Size);
         assert_eq!(sort_dir, SortDir::Asc);
+    }
+
+    #[test]
+    fn autoscroll_next_offset_respeta_franjas_y_limites() {
+        // Sin contenido scrolleable no hay paso.
+        assert_eq!(
+            autoscroll_next_offset(0.0, 0.0, 100.0, 300.0, 110.0, 56.0, 12.0),
+            None
+        );
+        // Franja superior: el offset sube hacia 0 (en pasos de `step`).
+        assert_eq!(
+            autoscroll_next_offset(-100.0, 400.0, 100.0, 300.0, 120.0, 56.0, 12.0),
+            Some(-88.0)
+        );
+        // En el borde superior exacto se incluye la franja.
+        assert_eq!(
+            autoscroll_next_offset(-100.0, 400.0, 100.0, 300.0, 156.0, 56.0, 12.0),
+            Some(-88.0)
+        );
+        // Ya en el tope superior: no se mueve.
+        assert_eq!(
+            autoscroll_next_offset(0.0, 400.0, 100.0, 300.0, 110.0, 56.0, 12.0),
+            None
+        );
+        // Franja inferior: el offset baja (negativo) en pasos de `step`.
+        assert_eq!(
+            autoscroll_next_offset(-100.0, 400.0, 100.0, 300.0, 290.0, 56.0, 12.0),
+            Some(-112.0)
+        );
+        // En el borde inferior exacto se incluye la franja.
+        assert_eq!(
+            autoscroll_next_offset(-100.0, 400.0, 100.0, 300.0, 244.0, 56.0, 12.0),
+            Some(-112.0)
+        );
+        // Clamp al máximo scroll y no-op una vez alcanzado.
+        assert_eq!(
+            autoscroll_next_offset(-395.0, 400.0, 100.0, 300.0, 290.0, 56.0, 12.0),
+            Some(-400.0)
+        );
+        assert_eq!(
+            autoscroll_next_offset(-400.0, 400.0, 100.0, 300.0, 290.0, 56.0, 12.0),
+            None
+        );
+        // Zona central: sin desplazamiento.
+        assert_eq!(
+            autoscroll_next_offset(-100.0, 400.0, 100.0, 300.0, 200.0, 56.0, 12.0),
+            None
+        );
     }
 }
