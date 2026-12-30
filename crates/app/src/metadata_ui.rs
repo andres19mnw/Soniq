@@ -36,16 +36,17 @@ use crate::{download_ui::thumbnail, icons, theme};
 /// Intervalo fijo (ms) para estampar el orden `mtime` desde Metadata (paridad YTDL).
 const METADATA_ORDER_INTERVAL_MS: u64 = 2000;
 
-/// Auto-scroll continuo al arrastrar en la lista de archivos de Metadata.
-const AUTOSCROLL_TICK_MS: u64 = 30;
-const AUTOSCROLL_EDGE: f32 = 56.0;
-const AUTOSCROLL_STEP: f32 = 16.0;
+/// Auto-scroll continuo al arrastrar en las listas de archivos (Metadata e
+/// Inspect comparten el mecanismo).
+pub(crate) const AUTOSCROLL_TICK_MS: u64 = 30;
+pub(crate) const AUTOSCROLL_EDGE: f32 = 56.0;
+pub(crate) const AUTOSCROLL_STEP: f32 = 16.0;
 /// Movimiento mínimo desde el clic para considerarlo arrastre y auto-scrollear.
-const AUTOSCROLL_DRAG_THRESHOLD: f32 = 4.0;
+pub(crate) const AUTOSCROLL_DRAG_THRESHOLD: f32 = 4.0;
 
 /// Calcula el nuevo offset Y tras un paso de auto-scroll, o `None` si el
 /// cursor no está en la franja superior/inferior o ya no se puede mover.
-fn autoscroll_next_offset(
+pub(crate) fn autoscroll_next_offset(
     offset_y: f32,
     max_height: f32,
     viewport_top: f32,
@@ -4171,7 +4172,7 @@ fn file_cover_hint(queue: &crate::metadata_queue::MetadataQueue, path: &Path) ->
         .filter(|url| !url.trim().is_empty())
 }
 
-fn format_file_size(bytes: u64) -> String {
+pub(crate) fn format_file_size(bytes: u64) -> String {
     if bytes < 1024 {
         format!("{bytes} B")
     } else if bytes < 1024 * 1024 {
@@ -4182,7 +4183,7 @@ fn format_file_size(bytes: u64) -> String {
 }
 
 /// Fecha local `dd/mm/aaaa` a partir de `mtime_ms` (UTC).
-fn format_list_date(mtime_ms: i64) -> String {
+pub(crate) fn format_list_date(mtime_ms: i64) -> String {
     if mtime_ms <= 0 {
         return "—".to_string();
     }

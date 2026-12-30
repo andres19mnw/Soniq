@@ -361,6 +361,19 @@ pub struct SoniqApp {
     inspect_local: Option<LocalMetadata>,
     inspect_local_error: Option<String>,
     inspect_local_loading: bool,
+    // Inspect: lista a la Metadata (scroll, arrastre, auto-scroll, reordenar).
+    inspect_scan_path: String,
+    inspect_list_scroll: ScrollHandle,
+    inspect_expanded: bool,
+    inspect_display_order: Option<Vec<usize>>,
+    inspect_reorder_enabled: bool,
+    inspect_drag_active: bool,
+    inspect_drag_mouse_y: Option<f32>,
+    inspect_drag_origin_y: Option<f32>,
+    inspect_autoscroll_generation: u64,
+    inspect_reorder_from: Option<usize>,
+    inspect_reorder_over: Option<usize>,
+    inspect_m3u_name: Option<String>,
     download_settings: DownloadSettings,
     // --- Vista Ajustes (Etapa Y8) ---
     cookies_status: String,
@@ -912,6 +925,18 @@ impl SoniqApp {
             inspect_local: None,
             inspect_local_error: None,
             inspect_local_loading: false,
+            inspect_scan_path: String::new(),
+            inspect_list_scroll: ScrollHandle::new(),
+            inspect_expanded: false,
+            inspect_display_order: None,
+            inspect_reorder_enabled: false,
+            inspect_drag_active: false,
+            inspect_drag_mouse_y: None,
+            inspect_drag_origin_y: None,
+            inspect_autoscroll_generation: 0,
+            inspect_reorder_from: None,
+            inspect_reorder_over: None,
+            inspect_m3u_name: None,
             yt_dlp_version: None,
             yt_dlp_latest_version: None,
             yt_dlp_checking: false,
@@ -1951,15 +1976,29 @@ impl SoniqApp {
                 }
                 cx.notify();
             }
-            BackgroundMessage::InspectScanned { path: _, result } => {
+            BackgroundMessage::InspectScanned { path, result } => {
                 self.inspect_scan_loading = false;
                 match result {
                     Ok(files) => {
                         self.inspect_scan_error = None;
+                        self.inspect_scan_path = path;
                         self.inspect_files = files;
                         self.inspect_page = 0;
                         self.inspect_selected_index = None;
                         self.inspect_local = None;
+                        // Igual que Metadata: un escaneo nuevo reinicia selección,
+                        // orden manual y estado de arrastre.
+                        self.inspect_selected.clear();
+                        self.inspect_ordered_selection.clear();
+                        self.inspect_display_order = None;
+                        self.inspect_drag_active = false;
+                        self.inspect_drag_last = None;
+                        self.inspect_drag_mouse_y = None;
+                        self.inspect_drag_origin_y = None;
+                        self.inspect_autoscroll_generation =
+                            self.inspect_autoscroll_generation.wrapping_add(1);
+                        self.inspect_reorder_from = None;
+                        self.inspect_reorder_over = None;
                         cx.notify();
                     }
                     Err(error) => {
