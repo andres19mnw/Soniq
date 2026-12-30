@@ -723,6 +723,18 @@ impl MetadataQueue {
         }
     }
 
+    /// Primer índice posterior al actual con estado `Pending`, usado por el
+    /// prefetch estrictamente secuencial (concurrencia 1). Devuelve `None` si
+    /// la cola no está activa, ya terminó o no quedan pendientes posteriores.
+    pub fn next_prefetch_index(&self) -> Option<usize> {
+        if !self.is_active() || self.is_done() {
+            return None;
+        }
+        let start = self.current_index.checked_add(1)?;
+        (start..self.entries.len())
+            .find(|&index| self.entries[index].status == QueueEntryStatus::Pending)
+    }
+
     /// Índices de las siguientes `count` entradas pendientes para prefetch.
     /// Con `count = usize::MAX` se cubren todas las pendientes (el límite real
     /// lo pone el rate limiting por proveedor).
@@ -1228,6 +1240,77 @@ mod tests {
         let mut invalid = fields.clone();
         invalid.year = "abc".into();
         assert!(invalid.to_final_metadata(false).is_err());
+    }
+
+    #[test]
+    fn next_prefetch_index_ignora_estados_y_anteriores() {
+        let mut queue = MetadataQueue::new();
+        assert_eq!(queue.next_prefetch_index(), None);
+        queue.start(
+            (0..8)
+                .map(|i| entry(&format!("{i}.mp3"), 1, 1, 1))
+                .collect(),
+        );
+        queue.entries[0].status = QueueEntryStatus::Ready;
+        queue.entries[1].status = QueueEntryStatus::Analyzing;
+        queue.entries[2].status = QueueEntryStatus::Ready;
+        queue.entries[3].status = QueueEntryStatus::Completed;
+        queue.entries[4].status = QueueEntryStatus::Skipped;
+        queue.entries[5].status = QueueEntryStatus::Deferred;
+        queue.entries[6].status = QueueEntryStatus::Error;
+        queue.entries[7].status = QueueEntryStatus::Pending;
+        assert_eq!(queue.next_prefetch_index(), Some(7));
+
+        // Las entradas anteriores al índice actual no se proponen.
+        queue.entries[0].status = QueueEntryStatus::Pending;
+        queue.entries[1].status = QueueEntryStatus::Pending;
+        queue.current_index = 2;
+        queue.entries[7].status = QueueEntryStatus::Analyzing;
+        queue.entries[6].status = QueueEntryStatus::Pending;
+        assert_eq!(queue.next_prefetch_index(), Some(6));
+    }
+
+    #[test]
+    fn next_prefetch_index_encadena_y_respeta_limites() {
+        let mut queue = MetadataQueue::new();
+        queue.start(vec![
+            entry("a.mp3", 1, 1, 1),
+            entry("b.mp3", 1, 1, 1),
+            entry("c.mp3", 1, 1, 1),
+        ]);
+        assert_eq!(queue.next_prefetch_index(), Some(1));
+        queue.entries[1].status = QueueEntryStatus::Analyzing;
+        assert_eq!(queue.next_prefetch_index(), Some(2));
+        queue.entries[2].status = QueueEntryStatus::Analyzing;
+        assert_eq!(queue.next_prefetch_index(), None);
+
+        // Avanzar el índice actual no vuelve a proponer lo ya procesado.
+        let mut queue = MetadataQueue::new();
+        queue.start(vec![
+            entry("a.mp3", 1, 1, 1),
+            entry("b.mp3", 1, 1, 1),
+            entry("c.mp3", 1, 1, 1),
+        ]);
+        queue.entries[0].status = QueueEntryStatus::Completed;
+        queue.entries[1].status = QueueEntryStatus::Ready;
+        queue.entries[2].status = QueueEntryStatus::Pending;
+        queue.current_index = 1;
+        assert_eq!(queue.next_prefetch_index(), Some(2));
+        queue.go_back();
+        assert_eq!(queue.current_index, 0);
+        // `go_back` deja la entrada anterior (b) en Pending para reprocesarla;
+        // la entrada ya procesada (a) no se vuelve a proponer.
+        assert_eq!(queue.next_prefetch_index(), Some(1));
+
+        // Último índice actual o cola terminada: nada que prefetchear.
+        queue.entries[1].status = QueueEntryStatus::Ready;
+        queue.entries[2].status = QueueEntryStatus::Skipped;
+        assert_eq!(queue.next_prefetch_index(), None);
+        let mut done = MetadataQueue::new();
+        done.start(vec![entry("a.mp3", 1, 1, 1)]);
+        done.entries[0].status = QueueEntryStatus::Completed;
+        assert!(done.is_done());
+        assert_eq!(done.next_prefetch_index(), None);
     }
 
     #[test]
