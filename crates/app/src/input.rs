@@ -664,20 +664,24 @@ impl Render for TextInput {
         } else {
             theme::border()
         };
-        div()
+        let element = div()
             .flex()
             .flex_row()
             .items_center()
             .w_full()
-            .h(px(34.0))
+            .h(theme::sz(34.0))
             .px(px(10.0))
             .rounded(px(theme::CONTROL_RADIUS))
-            .bg(theme::bg())
+            .bg(if focused {
+                theme::color(0x14171B)
+            } else {
+                theme::bg()
+            })
             .border_1()
             .border_color(border_color)
             .text_color(theme::text())
-            .text_size(px(12.5))
-            .line_height(px(18.0))
+            .text_size(theme::ts(12.5))
+            .line_height(theme::lh(18.0))
             .key_context("SoniqTextInput")
             .track_focus(&self.focus_handle(cx))
             .cursor(CursorStyle::IBeam)
@@ -697,14 +701,24 @@ impl Render for TextInput {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
-            .hover(|style| style.border_color(theme::color(0x3A3F46)))
             .child(
                 div()
                     .flex_1()
                     .min_w(px(0.0))
                     .overflow_hidden()
                     .child(TextElement { input: cx.entity() }),
-            )
+            );
+        // Foco claro: borde de acento + halo suave; el hover no tapa el foco.
+        if focused {
+            element.shadow(vec![gpui::BoxShadow {
+                color: theme::accent().opacity(0.30),
+                offset: point(px(0.0), px(0.0)),
+                blur_radius: px(0.0),
+                spread_radius: px(2.0),
+            }])
+        } else {
+            element.hover(|style| style.border_color(theme::color(0x3A3F46)))
+        }
     }
 }
 
@@ -757,6 +771,9 @@ pub struct TextArea {
     last_lines: Vec<ShapedLine>,
     last_bounds: Option<Bounds<Pixels>>,
     is_selecting: bool,
+    /// Ocupa todo el alto disponible del contenedor (p. ej. el editor de
+    /// letras en Metadata) en vez de quedar acotado a `72..180 px`.
+    fill_height: bool,
 }
 
 impl TextArea {
@@ -775,7 +792,14 @@ impl TextArea {
             last_lines: Vec::new(),
             last_bounds: None,
             is_selecting: false,
+            fill_height: false,
         }
+    }
+
+    /// Hace que el área llene el alto restante de su contenedor flex.
+    pub fn with_fill_height(mut self) -> Self {
+        self.fill_height = true;
+        self
     }
 
     pub fn value(&self) -> String {
@@ -1404,20 +1428,36 @@ impl Render for TextArea {
         } else {
             theme::border()
         };
-        div()
+        let mut scroll = div()
+            .id("metadata-lyrics-scroll")
             .flex()
             .flex_col()
             .w_full()
-            .min_h(px(72.0))
+            .min_w(px(0.0))
+            .overflow_y_scroll()
+            .child(TextAreaElement { input: cx.entity() });
+        scroll = if self.fill_height {
+            scroll.flex_1().min_h(px(0.0))
+        } else {
+            scroll.max_h(px(180.0))
+        };
+        let mut element = div()
+            .flex()
+            .flex_col()
+            .w_full()
             .px(px(10.0))
             .py(px(7.0))
             .rounded(px(theme::CONTROL_RADIUS))
-            .bg(theme::bg())
+            .bg(if focused {
+                theme::color(0x14171B)
+            } else {
+                theme::bg()
+            })
             .border_1()
             .border_color(border_color)
             .text_color(theme::text())
-            .text_size(px(12.5))
-            .line_height(px(18.0))
+            .text_size(theme::ts(12.5))
+            .line_height(theme::lh(18.0))
             .key_context("SoniqTextInput")
             .track_focus(&self.focus_handle(cx))
             .cursor(CursorStyle::IBeam)
@@ -1440,18 +1480,22 @@ impl Render for TextArea {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
-            .hover(|style| style.border_color(theme::color(0x3A3F46)))
-            .child(
-                div()
-                    .id("metadata-lyrics-scroll")
-                    .flex()
-                    .flex_col()
-                    .w_full()
-                    .min_w(px(0.0))
-                    .max_h(px(180.0))
-                    .overflow_y_scroll()
-                    .child(TextAreaElement { input: cx.entity() }),
-            )
+            .child(scroll);
+        if self.fill_height {
+            element = element.flex_1().min_h(px(0.0));
+        } else {
+            element = element.min_h(px(72.0));
+        }
+        if focused {
+            element.shadow(vec![gpui::BoxShadow {
+                color: theme::accent().opacity(0.30),
+                offset: point(px(0.0), px(0.0)),
+                blur_radius: px(0.0),
+                spread_radius: px(2.0),
+            }])
+        } else {
+            element.hover(|style| style.border_color(theme::color(0x3A3F46)))
+        }
     }
 }
 

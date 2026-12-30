@@ -5,10 +5,10 @@
 //! largas se ejecutan en hilos de sistema, reportando su salida a `Logs`.
 //!
 //! Zonas:
-//! - sidebar fija de 200 px con `Playlists`, `Importar`, `Logs` y `Ajustes`;
+//! - sidebar colapsable (botón o `Ctrl+B`) con `Playlists`, `Importar`, `Logs` y `Ajustes`;
 //! - área central con las cuatro vistas;
 //! - inspector derecho colapsable con metadatos reales de playlist y pista;
-//! - barra de estado inferior de 26 px con la ruta de `soniq.db` y el estado.
+//! - pie del sidebar con la base de datos `soniq.db` y el estado global.
 
 pub mod download_ui;
 pub mod downloads;
@@ -60,7 +60,7 @@ use state::{
     View,
 };
 
-actions!(soniq_modal, [DismissPendingModal, DismissConfirmModal]);
+actions!(soniq_modal, [DismissPendingModal, DismissConfirmModal, ToggleSidebar]);
 
 /// Registra los atajos de teclado globales de la app.
 pub fn register_keybindings(cx: &mut App) {
@@ -68,6 +68,8 @@ pub fn register_keybindings(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("escape", DismissPendingModal, None),
         KeyBinding::new("escape", DismissConfirmModal, None),
+        KeyBinding::new("ctrl-b", ToggleSidebar, None),
+        KeyBinding::new("cmd-b", ToggleSidebar, None),
     ]);
 }
 
@@ -141,6 +143,7 @@ pub struct SoniqApp {
     selected_track_id: Option<String>,
     track_filter: TrackFilter,
     inspector_open: bool,
+    sidebar_open: bool,
     logs: Vec<LogEntry>,
     settings: AppSettingsDto,
     yt_dlp_input: Entity<TextInput>,
@@ -332,6 +335,10 @@ pub struct SoniqApp {
     metadata_order_applying: Option<&'static str>,
     metadata_prefetch_in_flight: HashSet<PathBuf>,
     metadata_query_sub: Option<gpui::Subscription>,
+    /// Observadores de los campos del editor de Metadata: mantienen en vivo
+    /// el contador de campos completados, los indicadores de modificado y la
+    /// vista previa de la portada al teclear.
+    metadata_form_subs: Vec<gpui::Subscription>,
     // --- Vista Inspect (Etapa Y7) ---
     inspect_folder_input: Entity<TextInput>,
     inspect_scan_loading: bool,
@@ -374,6 +381,11 @@ pub struct SoniqApp {
     inspect_reorder_from: Option<usize>,
     inspect_reorder_over: Option<usize>,
     inspect_m3u_name: Option<String>,
+    // Inspect: pantalla de revisión a pantalla completa (solo lectura), con el
+    // mismo flujo canción por canción que la cola de procesamiento de Metadata.
+    inspect_reviewing: bool,
+    inspect_review_order: Vec<usize>,
+    inspect_review_pos: usize,
     download_settings: DownloadSettings,
     // --- Vista Ajustes (Etapa Y8) ---
     cookies_status: String,
@@ -431,6 +443,9 @@ impl SoniqApp {
 
         match Database::open(&db_path) {
             Ok(db) => {
+                // Zoom de interfaz: se aplica antes del primer render para que
+                // la ventana abra ya con la tipografía elegida.
+                theme::set_ui_scale_percent(state::load_ui_scale(&db));
                 match load_app_settings(&db) {
                     Ok(loaded) => settings = loaded,
                     Err(error) => startup_log(
@@ -643,8 +658,10 @@ impl SoniqApp {
         let metadata_form_disc = cx.new(|cx| TextInput::new("Disc", String::new(), cx));
         let metadata_form_cover_url =
             cx.new(|cx| TextInput::new("https://example.com/cover.jpg", String::new(), cx));
-        let metadata_form_lyrics =
-            cx.new(|cx| input::TextArea::new("Letras sincronizadas (LRC)…", String::new(), cx));
+        let metadata_form_lyrics = cx.new(|cx| {
+            input::TextArea::new("Letras sincronizadas (LRC)…", String::new(), cx)
+                .with_fill_height()
+        });
         let metadata_spotify_input = cx.new(|cx| {
             TextInput::new("ID o URL de pista de Spotify", String::new(), cx)
         });
@@ -658,8 +675,10 @@ impl SoniqApp {
         });
         let inspect_m3u_input = cx.new(|cx| TextInput::new("ruta al archivo .m3u", String::new(), cx));
         let inspect_query_input = cx.new(|cx| TextInput::new("buscar por nombre", String::new(), cx));
+        // Inspect comparte el historial de carpetas con Metadata para acceder
+        // rápido a las mismas rutas.
         let inspect_recent_folders =
-            downloads::list_recent(&db_path, downloads::HISTORY_FOLDER_INSPECT)
+            downloads::list_recent(&db_path, downloads::HISTORY_FOLDER_METADATA)
                 .unwrap_or_default();
         // Entradas de preferencias de Ajustes (Etapa Y8).
         let settings_download_quality_input = cx.new(|cx| {
@@ -718,6 +737,16 @@ impl SoniqApp {
             }
         });
 
+        let weak_self = cx.weak_entity();
+        App::on_action(cx, move |_: &ToggleSidebar, cx: &mut App| {
+            if let Some(entity) = weak_self.upgrade() {
+                entity.update(cx, |app, cx| {
+                    app.sidebar_open = !app.sidebar_open;
+                    cx.notify();
+                });
+            }
+        });
+
         let mut app = Self {
             db_path,
             view: View::Playlists,
@@ -727,6 +756,7 @@ impl SoniqApp {
             selected_track_id: None,
             track_filter: TrackFilter::All,
             inspector_open: true,
+            sidebar_open: true,
             logs,
             settings,
             yt_dlp_input,
@@ -896,6 +926,7 @@ impl SoniqApp {
             metadata_order_applying: None,
             metadata_prefetch_in_flight: HashSet::new(),
             metadata_query_sub: None,
+            metadata_form_subs: Vec::new(),
             // --- Vista Inspect (Etapa Y7) ---
             inspect_folder_input,
             inspect_scan_loading: false,
@@ -937,6 +968,9 @@ impl SoniqApp {
             inspect_reorder_from: None,
             inspect_reorder_over: None,
             inspect_m3u_name: None,
+            inspect_reviewing: false,
+            inspect_review_order: Vec::new(),
+            inspect_review_pos: 0,
             yt_dlp_version: None,
             yt_dlp_latest_version: None,
             yt_dlp_checking: false,
@@ -962,6 +996,48 @@ impl SoniqApp {
             }
         });
         app.metadata_query_sub = Some(query_sub);
+
+        // Observa los campos del editor de Metadata para refrescar en vivo
+        // el estado de edición (contador, modificados y portada).
+        let form_subs = vec![
+            cx.observe(&app.metadata_form_title, |_this: &mut Self, _input, cx| {
+                cx.notify();
+            }),
+            cx.observe(&app.metadata_form_artist, |_this: &mut Self, _input, cx| {
+                cx.notify();
+            }),
+            cx.observe(&app.metadata_form_album, |_this: &mut Self, _input, cx| {
+                cx.notify();
+            }),
+            cx.observe(
+                &app.metadata_form_album_artist,
+                |_this: &mut Self, _input, cx| {
+                    cx.notify();
+                },
+            ),
+            cx.observe(&app.metadata_form_genre, |_this: &mut Self, _input, cx| {
+                cx.notify();
+            }),
+            cx.observe(&app.metadata_form_year, |_this: &mut Self, _input, cx| {
+                cx.notify();
+            }),
+            cx.observe(&app.metadata_form_track, |_this: &mut Self, _input, cx| {
+                cx.notify();
+            }),
+            cx.observe(&app.metadata_form_disc, |_this: &mut Self, _input, cx| {
+                cx.notify();
+            }),
+            cx.observe(
+                &app.metadata_form_cover_url,
+                |_this: &mut Self, _input, cx| {
+                    cx.notify();
+                },
+            ),
+            cx.observe(&app.metadata_form_lyrics, |_this: &mut Self, _input, cx| {
+                cx.notify();
+            }),
+        ];
+        app.metadata_form_subs = form_subs;
 
         // Observa cambios del buscador local de Inspect (filtra sin botón).
         let inspect_query_sub =
@@ -1910,20 +1986,28 @@ impl SoniqApp {
             BackgroundMessage::MetadataOrderApplied { result } => {
                 self.metadata_handle_order_applied(result, cx);
             }
-            BackgroundMessage::InspectRead { path: _, result } => {
-                self.inspect_local_loading = false;
-                match result {
-                    Ok(local) => {
-                        self.inspect_local = Some(local);
-                        self.inspect_local_error = None;
-                        self.inspect_scan_error = None;
+            BackgroundMessage::InspectRead { path, result } => {
+                // Ignorar lecturas tardías de otra canción (navegación rápida
+                // en la pantalla de revisión): solo aplican a la actual.
+                let current_path = self
+                    .inspect_selected_index
+                    .and_then(|index| self.inspect_files.get(index))
+                    .map(|file| file.path.clone());
+                if current_path.as_deref() == Some(path.as_path()) {
+                    self.inspect_local_loading = false;
+                    match result {
+                        Ok(local) => {
+                            self.inspect_local = Some(local);
+                            self.inspect_local_error = None;
+                            self.inspect_scan_error = None;
+                        }
+                        Err(error) => {
+                            self.inspect_local = None;
+                            self.inspect_local_error = Some(error);
+                        }
                     }
-                    Err(error) => {
-                        self.inspect_local = None;
-                        self.inspect_local_error = Some(error);
-                    }
+                    self.inspect_scan_loading = false;
                 }
-                self.inspect_scan_loading = false;
                 cx.notify();
             }
             BackgroundMessage::PendingModalLocalRead { video_id, result } => {
@@ -1999,6 +2083,10 @@ impl SoniqApp {
                             self.inspect_autoscroll_generation.wrapping_add(1);
                         self.inspect_reorder_from = None;
                         self.inspect_reorder_over = None;
+                        // Un escaneo nuevo cancela la revisión en curso.
+                        self.inspect_reviewing = false;
+                        self.inspect_review_order.clear();
+                        self.inspect_review_pos = 0;
                         cx.notify();
                     }
                     Err(error) => {
@@ -2545,6 +2633,24 @@ impl SoniqApp {
         cx.notify();
     }
 
+    /// Cambia el zoom de la tipografía de toda la app y lo persiste en
+    /// `soniq.db` para que se recupere al reiniciar.
+    fn set_ui_scale_option(&mut self, percent: u32, cx: &mut Context<Self>) {
+        let applied = theme::set_ui_scale_percent(percent);
+        match Database::open(&self.db_path) {
+            Ok(mut db) => {
+                if let Err(error) = state::save_ui_scale(&mut db, applied) {
+                    self.push_log(LogLevel::Warning, error);
+                }
+            }
+            Err(error) => self.push_log(
+                LogLevel::Warning,
+                format!("No se pudo guardar el zoom de interfaz: {error}"),
+            ),
+        }
+        cx.notify();
+    }
+
     fn bump_settings_retries(&mut self, delta: i64, cx: &mut Context<Self>) {
         let next = settings_persist::bump_playlist_retries(&mut self.playlist_settings, delta);
         let _ = self
@@ -2969,9 +3075,87 @@ impl SoniqApp {
     // Render
     // ---------------------------------------------------------------------
 
+    fn sidebar_toggle(&self, open: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+        icon_button(
+            if open {
+                "collapse-sidebar"
+            } else {
+                "expand-sidebar"
+            },
+            icons::SIDEBAR,
+            !open,
+            false,
+            cx.listener(move |this: &mut Self, _: &ClickEvent, _window, cx| {
+                this.sidebar_open = !this.sidebar_open;
+                cx.notify();
+            }),
+        )
+    }
+
+    fn db_status_row(&self) -> Div {
+        let busy = self.busy.is_some();
+        let state = self.status_text();
+        let state_color = if busy {
+            theme::accent()
+        } else {
+            theme::positive()
+        };
+        let db_name = self
+            .db_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("soniq.db")
+            .to_string();
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(5.0))
+            .px(px(8.0))
+            .child(svg_icon(icons::DATABASE, 12.0, theme::text_disabled()))
+            .child(
+                div()
+                    .text_size(theme::ts(9.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::text_disabled())
+                    .child("DB:"),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .font_family("Consolas")
+                    .text_size(theme::ts(9.5))
+                    .text_color(theme::text_secondary())
+                    .truncate()
+                    .child(db_name),
+            )
+            .child(
+                div()
+                    .size(px(6.0))
+                    .flex_shrink_0()
+                    .rounded(px(999.0))
+                    .bg(state_color),
+            )
+            .child(
+                div()
+                    .max_w(px(72.0))
+                    .flex_shrink_0()
+                    .text_size(theme::ts(9.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if busy {
+                        theme::accent()
+                    } else {
+                        theme::text_secondary()
+                    })
+                    .truncate()
+                    .child(state),
+            )
+    }
+
     fn render_sidebar(&mut self, cx: &mut Context<Self>) -> AnyElement {
         div()
-            .w(px(theme::SIDEBAR_WIDTH))
+            .w(px(theme::sidebar_width()))
             .h_full()
             .flex_shrink_0()
             .flex()
@@ -2986,30 +3170,45 @@ impl SoniqApp {
                     .flex_row()
                     .items_center()
                     .gap(px(10.0))
-                    .px(px(18.0))
+                    .px(px(16.0))
                     .pt(px(18.0))
                     .pb(px(18.0))
+                    .child(
+                        div()
+                            .size(px(34.0))
+                            .flex_shrink_0()
+                            .rounded(px(9.0))
+                            .bg(theme::accent())
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(svg_icon(icons::MUSIC, 18.0, theme::bg())),
+                    )
                     .child(
                         div()
                             .flex()
                             .flex_col()
                             .gap(px(1.0))
+                            .min_w(px(0.0))
                             .child(
                                 div()
-                                    .text_size(px(16.0))
-                                    .line_height(px(20.0))
+                                    .text_size(theme::ts(15.5))
+                                    .line_height(theme::lh(19.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme::text())
                                     .child("Soniq"),
                             )
                             .child(
                                 div()
-                                    .text_size(px(9.5))
-                                    .line_height(px(12.0))
+                                    .text_size(theme::ts(9.5))
+                                    .line_height(theme::lh(12.0))
                                     .text_color(theme::text_disabled())
-                                    .child("playlists locales"),
+                                    .whitespace_nowrap()
+                                    .child("Metadata Studio"),
                             ),
-                    ),
+                    )
+                    .child(div().flex_1())
+                    .child(self.sidebar_toggle(true, cx)),
             )
             // Navegación superior: solo 3 vistas.
             .child(
@@ -3018,53 +3217,10 @@ impl SoniqApp {
                     .flex_col()
                     .gap(px(2.0))
                     .px(px(10.0))
-                    .child(nav_item(
-                        View::Playlists,
-                        icons::PLAYLISTS,
-                        self.view == View::Playlists,
-                        cx,
-                    ))
-                    .child(nav_item(
-                        View::Search,
-                        icons::SEARCH,
-                        self.view == View::Search,
-                        cx,
-                    ))
-                    .child(nav_item(
-                        View::Downloads,
-                        icons::DOWNLOAD,
-                        self.view == View::Downloads,
-                        cx,
-                    ))
-                    .child(nav_item(
-                        View::Playlist,
-                        icons::PLAYLISTS,
-                        self.view == View::Playlist,
-                        cx,
-                    ))
-                    .child(nav_item(
-                        View::Metadata,
-                        icons::MUSIC,
-                        self.view == View::Metadata,
-                        cx,
-                    ))
-                    .child(nav_item(
-                        View::Inspect,
-                        icons::INSPECTOR,
-                        self.view == View::Inspect,
-                        cx,
-                    ))
-                    .child(nav_item(
-                        View::Import,
-                        icons::IMPORT,
-                        self.view == View::Import,
-                        cx,
-                    ))
-                    .child(nav_item(
-                        View::Logs,
-                        icons::LOGS,
-                        self.view == View::Logs,
-                        cx,
+                    .children(sidebar_nav_entries().into_iter().map(
+                        |(view, icon_data)| {
+                            nav_item(view, icon_data, self.view == view, cx)
+                        },
                     )),
             )
             .child(div().flex_1())
@@ -3082,7 +3238,55 @@ impl SoniqApp {
                         cx,
                     )),
             )
-            .child(div().h(px(10.0)))
+            // Pie fijo: base de datos y estado global, compactos.
+            .child(div().h(px(8.0)))
+            .child(
+                div()
+                    .mx(px(10.0))
+                    .pt(px(10.0))
+                    .pb(px(10.0))
+                    .border_t_1()
+                    .border_color(theme::border())
+                    .child(self.db_status_row()),
+            )
+            .into_any_element()
+    }
+
+    /// Barra compacta que sustituye a la sidebar cuando está oculta: mantiene
+    /// accesibles la navegación, el toggle y el estado de la base de datos.
+    fn render_collapsed_nav(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let mut nav = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .flex_wrap()
+            .gap(px(2.0))
+            .flex_1()
+            .min_w(px(0.0))
+            .px(px(4.0));
+        for (view, icon_data) in sidebar_nav_entries() {
+            nav = nav.child(compact_nav_item(view, icon_data, self.view == view, cx));
+        }
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .px(px(12.0))
+            .py(px(6.0))
+            .w_full()
+            .flex_shrink_0()
+            .bg(theme::surface())
+            .border_b_1()
+            .border_color(theme::border())
+            .child(self.sidebar_toggle(false, cx))
+            .child(nav)
+            .child(
+                div()
+                    .w(px(theme::sidebar_width()))
+                    .flex_shrink_0()
+                    .child(self.db_status_row()),
+            )
             .into_any_element()
     }
 
@@ -3106,16 +3310,16 @@ impl SoniqApp {
                     .min_w(px(0.0))
                     .child(
                         div()
-                            .text_size(px(21.0))
-                            .line_height(px(26.0))
+                            .text_size(theme::ts(21.0))
+                            .line_height(theme::lh(26.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme::text())
                             .child(title),
                     )
                     .child(
                         div()
-                            .text_size(px(11.5))
-                            .line_height(px(16.0))
+                            .text_size(theme::ts(11.5))
+                            .line_height(theme::lh(16.0))
                             .text_color(theme::text_secondary())
                             .child(subtitle),
                     ),
@@ -3262,15 +3466,15 @@ impl SoniqApp {
                             )
                             .child(
                                 div()
-                                    .text_size(px(15.0))
+                                    .text_size(theme::ts(15.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme::text())
                                     .child("Sin playlists"),
                             )
                             .child(
                                 div()
-                                    .text_size(px(12.0))
-                                    .line_height(px(18.0))
+                                    .text_size(theme::ts(12.0))
+                                    .line_height(theme::lh(18.0))
                                     .text_color(theme::text_secondary())
                                     .text_center()
                                     .child(
@@ -3469,7 +3673,7 @@ impl SoniqApp {
                 .justify_center()
                 .child(
                     div()
-                        .text_size(px(12.0))
+                        .text_size(theme::ts(12.0))
                         .text_color(theme::text_secondary())
                         .child("Selecciona una playlist para ver sus pistas."),
                 )
@@ -3503,8 +3707,8 @@ impl SoniqApp {
                     .min_w(px(0.0))
                     .child(
                         div()
-                            .text_size(px(15.0))
-                            .line_height(px(20.0))
+                            .text_size(theme::ts(15.0))
+                            .line_height(theme::lh(20.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme::text())
                             .truncate()
@@ -3513,8 +3717,8 @@ impl SoniqApp {
                     .child(
                         div()
                             .font_family("Consolas")
-                            .text_size(px(10.5))
-                            .line_height(px(14.0))
+                            .text_size(theme::ts(10.5))
+                            .line_height(theme::lh(14.0))
                             .text_color(theme::text_disabled())
                             .truncate()
                             .child(summary.record.m3u_path.clone()),
@@ -3648,7 +3852,7 @@ impl SoniqApp {
             .flex_shrink_0()
             .child(
                 div()
-                    .text_size(px(9.5))
+                    .text_size(theme::ts(9.5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme::text_disabled())
                     .mr(px(2.0))
@@ -3727,7 +3931,7 @@ impl SoniqApp {
                     .py(px(28.0))
                     .child(
                         div()
-                            .text_size(px(12.0))
+                            .text_size(theme::ts(12.0))
                             .text_color(theme::text_secondary())
                             .child(empty_text),
                     ),
@@ -3746,7 +3950,7 @@ impl SoniqApp {
                 .items_center()
                 .gap(px(6.0))
                 .cursor_pointer()
-                .text_size(px(11.0))
+                .text_size(theme::ts(11.0))
                 .text_color(theme::text_secondary())
                 .hover(|style| style.text_color(theme::text()))
                 .on_click(cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
@@ -3765,7 +3969,7 @@ impl SoniqApp {
                 .child("Pistas remotas (JSON)")
                 .child(
                     div()
-                        .text_size(px(10.0))
+                        .text_size(theme::ts(10.0))
                         .text_color(theme::text_disabled())
                         .child("· usado por Dry-run / Sync"),
                 ),
@@ -3783,8 +3987,8 @@ impl SoniqApp {
                     .border_color(theme::border())
                     .child(
                         div()
-                            .text_size(px(10.5))
-                            .line_height(px(15.0))
+                            .text_size(theme::ts(10.5))
+                            .line_height(theme::lh(15.0))
                             .text_color(theme::text_secondary())
                             .child(
                                 "Array JSON de objetos { video_id, title, artist, duration_ms, yt_position }. Vacío equivale a []; la salida y los errores van a Logs.",
@@ -3906,8 +4110,8 @@ impl SoniqApp {
                                         div()
                                             .flex_1()
                                             .min_w(px(0.0))
-                                            .text_size(px(10.5))
-                                            .line_height(px(15.0))
+                                            .text_size(theme::ts(10.5))
+                                            .line_height(theme::lh(15.0))
                                             .text_color(theme::text_disabled())
                                             .child(
                                                 "Los archivos locales y las entradas ya aprobadas se conservan; solo se reportan missing/failed.",
@@ -3971,14 +4175,14 @@ impl SoniqApp {
                     .child(svg_icon(icons::LOGS, 24.0, theme::text_disabled()))
                     .child(
                         div()
-                            .text_size(px(12.5))
+                            .text_size(theme::ts(12.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme::text_secondary())
                             .child("Sin registros todavía"),
                     )
                     .child(
                         div()
-                            .text_size(px(11.0))
+                            .text_size(theme::ts(11.0))
                             .text_color(theme::text_disabled())
                             .child("Las operaciones de playlists, importación y dependencias aparecerán aquí."),
                     ),
@@ -4007,7 +4211,7 @@ impl SoniqApp {
                     .flex_shrink_0()
                     .child(
                         div()
-                            .text_size(px(10.0))
+                            .text_size(theme::ts(10.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme::text_disabled())
                             .child("CONSOLA"),
@@ -4059,7 +4263,7 @@ impl SoniqApp {
                 ))
                 .child(
                     div()
-                        .text_size(px(11.0))
+                        .text_size(theme::ts(11.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(color)
                         .child(feedback.message.clone()),
@@ -4096,6 +4300,50 @@ impl SoniqApp {
         let metadata_auto_write_threshold_value = self.metadata_settings.auto_write_threshold;
         let metadata_prefetch_concurrency_value =
             self.metadata_settings.prefetch_concurrency as i64;
+
+        // ===== Tarjeta: Interfaz =====
+        // Cambia el zoom de la tipografía de toda la app (se guarda en la
+        // clave `app.ui_scale` y se aplica antes del primer render).
+        let current_ui_scale = theme::ui_scale_percent();
+        let mut ui_scale_chips = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0));
+        for percent in theme::UI_SCALE_PRESETS {
+            ui_scale_chips = ui_scale_chips.child(download_ui::option_chip(
+                format!("settings-ui-scale-{percent}"),
+                format!("{percent} %"),
+                percent == current_ui_scale,
+                cx.listener(move |this: &mut Self, _: &ClickEvent, _window, cx| {
+                    this.set_ui_scale_option(percent, cx);
+                }),
+            ));
+        }
+        let interface_card = div()
+            .min_w(px(0.0))
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            .p(px(20.0))
+            .rounded(px(theme::CONTAINER_RADIUS))
+            .bg(theme::surface())
+            .border_1()
+            .border_color(theme::border())
+            .child(section_label("INTERFAZ"))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(inspector_label("Zoom de texto"))
+                    .child(ui_scale_chips),
+            )
+            .child(hint(
+                "Escala la tipografía de toda la app. El cambio se aplica al instante y se recuerda al reiniciar.",
+            ));
 
         // ===== Tarjeta: Descargas =====
         let downloads_card = div()
@@ -4494,14 +4742,14 @@ impl SoniqApp {
                     .gap(px(3.0))
                     .child(
                         div()
-                            .text_size(px(12.5))
+                            .text_size(theme::ts(12.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme::text())
                             .child("Estado de cookies"),
                     )
                     .child(
                         div()
-                            .text_size(px(11.0))
+                            .text_size(theme::ts(11.0))
                             .text_color(theme::text_secondary())
                             .child(format!(
                                 "{} {}",
@@ -4571,14 +4819,14 @@ impl SoniqApp {
                     .gap(px(8.0))
                     .child(
                         div()
-                            .text_size(px(12.5))
+                            .text_size(theme::ts(12.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme::text())
                             .child("Versión instalada"),
                     )
                     .child(
                         div()
-                            .text_size(px(11.0))
+                            .text_size(theme::ts(11.0))
                             .font_family("Consolas")
                             .text_color(theme::text_secondary())
                             .child(
@@ -4618,7 +4866,7 @@ impl SoniqApp {
                             .child(svg_icon(icons::WARNING, 13.0, theme::warning()))
                             .child(
                                 div()
-                                    .text_size(px(10.5))
+                                    .text_size(theme::ts(10.5))
                                     .text_color(theme::warning())
                                     .child("Hay una actualización disponible"),
                             )
@@ -4632,7 +4880,7 @@ impl SoniqApp {
                             .child(svg_icon(icons::CHECK, 13.0, theme::positive()))
                             .child(
                                 div()
-                                    .text_size(px(10.5))
+                                    .text_size(theme::ts(10.5))
                                     .text_color(theme::positive())
                                     .child("Actualizado"),
                             )
@@ -4674,8 +4922,8 @@ impl SoniqApp {
                             .min_w(px(0.0))
                             .child(
                                 div()
-                                    .text_size(px(12.5))
-                                    .line_height(px(17.0))
+                                    .text_size(theme::ts(12.5))
+                                    .line_height(theme::lh(17.0))
                                     .text_color(theme::text())
                                     .child("Actualizar dependencias"),
                             )
@@ -4720,8 +4968,8 @@ impl SoniqApp {
                         div()
                             .flex_1()
                             .min_w(px(0.0))
-                            .text_size(px(11.0))
-                            .line_height(px(15.0))
+                            .text_size(theme::ts(11.0))
+                            .line_height(theme::lh(15.0))
                             .text_color(color)
                             .child(message.clone()),
                     ),
@@ -4768,6 +5016,7 @@ impl SoniqApp {
                                             .flex()
                                             .flex_col()
                                             .gap(px(16.0))
+                                            .child(interface_card)
                                             .child(downloads_card)
                                             .child(playlists_card)
                                             .child(metadata_card),
@@ -4851,8 +5100,8 @@ impl SoniqApp {
                     .child(section_label("PLAYLIST"))
                     .child(
                         div()
-                            .text_size(px(14.0))
-                            .line_height(px(19.0))
+                            .text_size(theme::ts(14.0))
+                            .line_height(theme::lh(19.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme::text())
                             .whitespace_normal()
@@ -4861,8 +5110,8 @@ impl SoniqApp {
                     .child(
                         div()
                             .font_family("Consolas")
-                            .text_size(px(10.5))
-                            .line_height(px(15.0))
+                            .text_size(theme::ts(10.5))
+                            .line_height(theme::lh(15.0))
                             .text_color(theme::text_secondary())
                             .whitespace_normal()
                             .child(summary.record.m3u_path.clone()),
@@ -5001,8 +5250,8 @@ impl SoniqApp {
                             let status_label = label_for_track_status(track.status);
                             el.child(
                                 div()
-                                    .text_size(px(13.5))
-                                    .line_height(px(18.0))
+                                    .text_size(theme::ts(13.5))
+                                    .line_height(theme::lh(18.0))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme::text())
                                     .whitespace_normal()
@@ -5023,7 +5272,7 @@ impl SoniqApp {
                                     .child(
                                         div()
                                             .font_family("Consolas")
-                                            .text_size(px(10.0))
+                                            .text_size(theme::ts(10.0))
                                             .text_color(theme::text_secondary())
                                             .child(track.video_id.clone()),
                                     ),
@@ -5063,7 +5312,7 @@ impl SoniqApp {
                                     .flex_shrink_0()
                                     .child(
                                         div()
-                                            .text_size(px(9.5))
+                                            .text_size(theme::ts(9.5))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(theme::text_disabled())
                                             .child("TÍTULO"),
@@ -5071,7 +5320,7 @@ impl SoniqApp {
                                     .child(self.inspector_edit_title.clone())
                                     .child(
                                         div()
-                                            .text_size(px(9.5))
+                                            .text_size(theme::ts(9.5))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(theme::text_disabled())
                                             .child("ARTISTA"),
@@ -5079,7 +5328,7 @@ impl SoniqApp {
                                     .child(self.inspector_edit_artist.clone())
                                     .child(
                                         div()
-                                            .text_size(px(9.5))
+                                            .text_size(theme::ts(9.5))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(theme::text_disabled())
                                             .child("ÁLBUM"),
@@ -5251,14 +5500,14 @@ impl SoniqApp {
                                     .border_color(theme::border())
                                     .child(
                                         div()
-                                            .text_size(px(11.5))
+                                            .text_size(theme::ts(11.5))
                                             .text_color(theme::text_secondary())
                                             .child("Ninguna pista seleccionada"),
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(10.5))
-                                            .line_height(px(15.0))
+                                            .text_size(theme::ts(10.5))
+                                            .line_height(theme::lh(15.0))
                                             .text_color(theme::text_disabled())
                                             .child(
                                                 "Selecciona una pista en la lista para ver su estado, proveedor, ruta local y último error.",
@@ -5281,15 +5530,15 @@ impl SoniqApp {
                         .border_color(theme::border())
                         .child(
                             div()
-                                .text_size(px(12.0))
+                                .text_size(theme::ts(12.0))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme::text_secondary())
                                 .child("Sin playlist seleccionada"),
                         )
                         .child(
                             div()
-                                .text_size(px(10.5))
-                                .line_height(px(15.0))
+                                .text_size(theme::ts(10.5))
+                                .line_height(theme::lh(15.0))
                                 .text_color(theme::text_disabled())
                                 .child(
                                     "Importa tu estado heredado o elige una playlist para inspeccionar su snapshot y sus pistas.",
@@ -5300,7 +5549,7 @@ impl SoniqApp {
         }
 
         div()
-            .w(px(theme::INSPECTOR_WIDTH))
+            .w(px(theme::inspector_width()))
             .h_full()
             .flex_shrink_0()
             .flex()
@@ -5328,7 +5577,7 @@ impl SoniqApp {
                             .child(svg_icon(icons::INSPECTOR, 15.0, theme::text_secondary()))
                             .child(
                                 div()
-                                    .text_size(px(13.0))
+                                    .text_size(theme::ts(13.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme::text())
                                     .child("Inspector"),
@@ -5409,8 +5658,8 @@ impl SoniqApp {
             .child(section_label("METADATOS DE PISTA"))
             .child(
                 div()
-                    .text_size(px(15.0))
-                    .line_height(px(20.0))
+                    .text_size(theme::ts(15.0))
+                    .line_height(theme::lh(20.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme::text())
                     .whitespace_nowrap()
@@ -5420,7 +5669,7 @@ impl SoniqApp {
             .child(
                 div()
                     .font_family("Consolas")
-                    .text_size(px(10.5))
+                    .text_size(theme::ts(10.5))
                     .text_color(theme::text_secondary())
                     .child(format!("YouTube · {video_id}")),
             );
@@ -5434,7 +5683,7 @@ impl SoniqApp {
             if let Some(score_line) = score_line {
                 meta_row = meta_row.child(
                     div()
-                        .text_size(px(10.5))
+                        .text_size(theme::ts(10.5))
                         .text_color(theme::text_secondary())
                         .child(score_line),
                 );
@@ -5442,7 +5691,7 @@ impl SoniqApp {
             if let Some(provider) = provider_line {
                 meta_row = meta_row.child(
                     div()
-                        .text_size(px(10.5))
+                        .text_size(theme::ts(10.5))
                         .text_color(theme::text_secondary())
                         .child(format!("Proveedor: {}", provider_label(&provider))),
                 );
@@ -5451,7 +5700,7 @@ impl SoniqApp {
                 meta_row = meta_row.child(
                     div()
                         .font_family("Consolas")
-                        .text_size(px(10.0))
+                        .text_size(theme::ts(10.0))
                         .text_color(theme::text_disabled())
                         .truncate()
                         .child(file),
@@ -5501,7 +5750,7 @@ impl SoniqApp {
                 .min_w(px(0.0))
                 .child(
                     div()
-                        .text_size(px(9.5))
+                        .text_size(theme::ts(9.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme::text_disabled())
                         .child(label.to_uppercase()),
@@ -5555,7 +5804,7 @@ impl SoniqApp {
                     .min_w(px(0.0))
                     .child(
                         div()
-                            .text_size(px(9.5))
+                            .text_size(theme::ts(9.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme::text_disabled())
                             .child("URL DE PORTADA"),
@@ -5596,7 +5845,7 @@ impl SoniqApp {
                     .min_w(px(0.0))
                     .child(
                         div()
-                            .text_size(px(9.5))
+                            .text_size(theme::ts(9.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme::text_disabled())
                             .child("LETRAS (LRC)"),
@@ -5627,7 +5876,7 @@ impl SoniqApp {
                     )
                     .child(
                         div()
-                            .text_size(px(9.5))
+                            .text_size(theme::ts(9.5))
                             .text_color(theme::text_disabled())
                             .whitespace_normal()
                             .child(format!(
@@ -5647,7 +5896,7 @@ impl SoniqApp {
                     .child(svg_icon(icons::MUSIC, 32.0, theme::text_disabled()))
                     .child(
                         div()
-                            .text_size(px(9.5))
+                            .text_size(theme::ts(9.5))
                             .text_color(theme::text_disabled())
                             .child("Sin portada embebida"),
                     )
@@ -5679,8 +5928,8 @@ impl SoniqApp {
                             .child(section_label("ACTUAL EN EL ARCHIVO"))
                             .child(
                                 div()
-                                    .text_size(px(11.0))
-                                    .line_height(px(15.0))
+                                    .text_size(theme::ts(11.0))
+                                    .line_height(theme::lh(15.0))
                                     .text_color(theme::text_secondary())
                                     .whitespace_normal()
                                     .child(lyrics_preview),
@@ -5722,7 +5971,7 @@ impl SoniqApp {
                     |el| {
                         el.child(
                             div()
-                                .text_size(px(10.5))
+                                .text_size(theme::ts(10.5))
                                 .text_color(theme::text_disabled())
                                 .child(
                                     "El re-escaneo usa el título y el artista escritos arriba.",
@@ -5747,7 +5996,7 @@ impl SoniqApp {
                     .child(svg_icon(icons::ALERT, 14.0, theme::error()))
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(theme::ts(11.5))
                             .text_color(theme::error())
                             .whitespace_normal()
                             .child(error),
@@ -5800,7 +6049,7 @@ impl SoniqApp {
                     .bg(theme::bg())
                     .border_1()
                     .border_color(theme::border())
-                    .text_size(px(11.5))
+                    .text_size(theme::ts(11.5))
                     .text_color(theme::text_secondary())
                     .whitespace_normal()
                     .child(
@@ -5812,8 +6061,8 @@ impl SoniqApp {
         } else if !scanned {
             body = body.child(
                 div()
-                    .text_size(px(11.5))
-                    .line_height(px(16.0))
+                    .text_size(theme::ts(11.5))
+                    .line_height(theme::lh(16.0))
                     .text_color(theme::text_secondary())
                     .whitespace_normal()
                     .child(
@@ -5894,7 +6143,7 @@ impl SoniqApp {
                     .child(badge(provider_badge, Tone::Neutral))
                     .child(
                         div()
-                            .text_size(px(11.0))
+                            .text_size(theme::ts(11.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(if is_best {
                                 theme::positive()
@@ -5956,8 +6205,8 @@ impl SoniqApp {
                     )
                     .child(
                         div()
-                            .text_size(px(11.5))
-                            .line_height(px(16.0))
+                            .text_size(theme::ts(11.5))
+                            .line_height(theme::lh(16.0))
                             .text_color(theme::text())
                             .whitespace_normal()
                             .child(details),
@@ -5965,8 +6214,8 @@ impl SoniqApp {
                     .when(!extra_details.is_empty(), |el| {
                         el.child(
                             div()
-                                .text_size(px(10.0))
-                                .line_height(px(14.0))
+                                .text_size(theme::ts(10.0))
+                                .line_height(theme::lh(14.0))
                                 .font_family("Consolas")
                                 .text_color(theme::text_secondary())
                                 .whitespace_normal()
@@ -5980,7 +6229,7 @@ impl SoniqApp {
         }
 
         if busy {
-            body = body.child(div().text_size(px(11.0)).text_color(theme::accent()).child(
+            body = body.child(div().text_size(theme::ts(11.0)).text_color(theme::accent()).child(
                 format!(
                     "{}…",
                     self.busy.map(|op| op.label()).unwrap_or("Trabajando")
@@ -6018,7 +6267,7 @@ impl SoniqApp {
             .child(div().flex_1())
             .child(
                 div()
-                    .text_size(px(10.5))
+                    .text_size(theme::ts(10.5))
                     .text_color(theme::text_disabled())
                     .child(if has_local {
                         "Guardar escribe los tags y renombra el archivo."
@@ -6162,7 +6411,7 @@ impl SoniqApp {
                     .child(svg_icon(icons::WARNING, 16.0, theme::error()))
                     .child(
                         div()
-                            .text_size(px(14.0))
+                            .text_size(theme::ts(14.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme::text())
                             .child(title),
@@ -6179,8 +6428,8 @@ impl SoniqApp {
                     .overflow_y_scroll()
                     .child(
                         div()
-                            .text_size(px(11.5))
-                            .line_height(px(17.0))
+                            .text_size(theme::ts(11.5))
+                            .line_height(theme::lh(17.0))
                             .text_color(theme::text_secondary())
                             .whitespace_normal()
                             .child(message),
@@ -6215,87 +6464,21 @@ impl SoniqApp {
         )
     }
 
-    fn render_status_bar(&self, _cx: &mut Context<Self>) -> AnyElement {
-        let busy = self.busy.is_some();
-        let state = self.status_text();
-        let state_color = if busy {
-            theme::accent()
-        } else {
-            theme::positive()
-        };
-
-        let mut state_group = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(6.0))
-            .flex_shrink_0()
-            .child(div().size(px(6.0)).rounded(px(999.0)).bg(state_color));
-        if busy {
-            state_group = state_group.child(svg_icon(icons::SYNC, 11.0, theme::accent()));
-        }
-        state_group = state_group.child(
-            div()
-                .text_size(px(10.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(if busy {
-                    theme::accent()
-                } else {
-                    theme::text_secondary()
-                })
-                .child(state),
-        );
-
-        div()
-            .h(px(theme::STATUS_BAR_HEIGHT))
-            .w_full()
-            .flex_shrink_0()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(px(12.0))
-            .px(px(12.0))
-            .bg(theme::surface())
-            .border_t_1()
-            .border_color(theme::border())
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .child(svg_icon(icons::DATABASE, 12.0, theme::text_disabled()))
-                    .child(
-                        div()
-                            .text_size(px(9.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::text_disabled())
-                            .child("DB"),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .font_family("Consolas")
-                            .text_size(px(10.0))
-                            .text_color(theme::text_secondary())
-                            .truncate()
-                            .child(self.db_path.display().to_string()),
-                    ),
-            )
-            .child(state_group)
-            .into_any_element()
-    }
 }
 
 impl Render for SoniqApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let view = self.render_view(cx);
-        let sidebar = self.render_sidebar(cx);
-        let status_bar = self.render_status_bar(cx);
+        let sidebar = if self.sidebar_open {
+            Some(self.render_sidebar(cx))
+        } else {
+            None
+        };
+        let collapsed_nav = if self.sidebar_open {
+            None
+        } else {
+            Some(self.render_collapsed_nav(cx))
+        };
         // El Inspector solo tiene sentido en "Playlist M3U": en el resto de
         // vistas se oculta por completo para que el área principal ocupe todo
         // el ancho.
@@ -6319,7 +6502,7 @@ impl Render for SoniqApp {
             .bg(theme::bg())
             .text_color(theme::text())
             .font_family("Segoe UI")
-            .text_size(px(12.5))
+            .text_size(theme::ts(12.5))
             .child(
                 div()
                     .flex()
@@ -6327,7 +6510,7 @@ impl Render for SoniqApp {
                     .flex_1()
                     .min_h(px(0.0))
                     .w_full()
-                    .child(sidebar)
+                    .when_some(sidebar, |el, sidebar| el.child(sidebar))
                     .child(
                         div()
                             .flex()
@@ -6336,11 +6519,11 @@ impl Render for SoniqApp {
                             .min_w(px(0.0))
                             .h_full()
                             .overflow_hidden()
+                            .when_some(collapsed_nav, |el, bar| el.child(bar))
                             .child(view),
                     )
                     .when_some(inspector, |el, inspector| el.child(inspector)),
             )
-            .child(status_bar)
             .when_some(pending_modal, |el, modal| el.child(modal))
             .when_some(confirm_modal, |el, modal| el.child(modal))
             .when_some(folder_browser, |el, modal| el.child(modal))
@@ -6480,7 +6663,7 @@ fn button(
         .items_center()
         .justify_center()
         .gap(px(6.0))
-        .h(px(32.0))
+        .h(theme::sz(32.0))
         .px(px(12.0))
         .rounded(px(theme::CONTROL_RADIUS))
         .border_1()
@@ -6490,7 +6673,7 @@ fn button(
             border_color
         })
         .bg(bg_color)
-        .text_size(px(12.0))
+        .text_size(theme::ts(12.0))
         .font_weight(FontWeight::MEDIUM)
         .text_color(if disabled { theme::text_disabled() } else { fg })
         .whitespace_nowrap()
@@ -6547,6 +6730,76 @@ fn icon_button(
     }
 }
 
+fn sidebar_nav_entries() -> [(View, &'static [u8]); 8] {
+    [
+        (View::Playlists, icons::PLAYLISTS),
+        (View::Search, icons::SEARCH),
+        (View::Downloads, icons::DOWNLOAD),
+        (View::Playlist, icons::PLAYLISTS),
+        (View::Metadata, icons::MUSIC),
+        (View::Inspect, icons::INSPECTOR),
+        (View::Import, icons::IMPORT),
+        (View::Logs, icons::LOGS),
+    ]
+}
+
+fn compact_nav_item(
+    view: View,
+    icon_data: &'static [u8],
+    active: bool,
+    cx: &mut Context<SoniqApp>,
+) -> Stateful<Div> {
+    let label = match view {
+        View::Playlist => "Playlist",
+        _ => view.label(),
+    };
+    let text_color = if active {
+        theme::text()
+    } else {
+        theme::text_secondary()
+    };
+    let icon_color = if active {
+        theme::accent()
+    } else {
+        theme::text_secondary()
+    };
+    let element = div()
+        .id(SharedString::from(format!("compact-nav-{}", view.key())))
+        .h(theme::sz(26.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(5.0))
+        .px(px(8.0))
+        .rounded(px(theme::CONTROL_RADIUS))
+        .bg(if active {
+            theme::accent_soft()
+        } else {
+            theme::bg().opacity(0.0)
+        })
+        .text_size(theme::ts(11.0))
+        .font_weight(if active {
+            FontWeight::MEDIUM
+        } else {
+            FontWeight::NORMAL
+        })
+        .text_color(text_color)
+        .cursor_pointer()
+        .active(|style| style.opacity(0.85))
+        .on_click(
+            cx.listener(move |this: &mut SoniqApp, _: &ClickEvent, _window, cx| {
+                this.navigate(view, cx);
+            }),
+        )
+        .child(svg_icon(icon_data, 13.0, icon_color))
+        .child(label);
+    if active {
+        element
+    } else {
+        element.hover(|style| style.bg(theme::elevated()).text_color(theme::text()))
+    }
+}
+
 fn nav_item(
     view: View,
     icon_data: &'static [u8],
@@ -6566,7 +6819,7 @@ fn nav_item(
     let element = div()
         .id(SharedString::from(format!("nav-{}", view.key())))
         .w_full()
-        .h(px(36.0))
+        .h(theme::sz(36.0))
         .flex()
         .flex_row()
         .items_center()
@@ -6578,7 +6831,7 @@ fn nav_item(
         } else {
             theme::bg().opacity(0.0)
         })
-        .text_size(px(12.5))
+        .text_size(theme::ts(12.5))
         .font_weight(if active {
             FontWeight::MEDIUM
         } else {
@@ -6613,14 +6866,14 @@ fn badge(label: impl Into<SharedString>, tone: Tone) -> Div {
         .flex_row()
         .items_center()
         .gap(px(5.0))
-        .h(px(22.0))
+        .h(theme::sz(22.0))
         .px(px(8.0))
         .rounded(px(999.0))
         .bg(color.opacity(0.12))
         .border_1()
         .border_color(color.opacity(0.22))
         .text_color(color)
-        .text_size(px(10.5))
+        .text_size(theme::ts(10.5))
         .font_weight(FontWeight::MEDIUM)
         .whitespace_nowrap()
         .flex_shrink_0()
@@ -6641,13 +6894,13 @@ fn stat_pill(label: &'static str, count: usize, tone: Tone) -> Div {
         .bg(color.opacity(0.09))
         .border_1()
         .border_color(color.opacity(0.18))
-        .text_size(px(10.0))
+        .text_size(theme::ts(10.0))
         .text_color(theme::text_secondary())
         .whitespace_nowrap()
         .child(label)
         .child(
             div()
-                .text_size(px(11.0))
+                .text_size(theme::ts(11.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(color)
                 .child(count.to_string()),
@@ -6741,8 +6994,8 @@ fn playlist_row(
                 .min_w(px(0.0))
                 .child(
                     div()
-                        .text_size(px(13.0))
-                        .line_height(px(17.0))
+                        .text_size(theme::ts(13.0))
+                        .line_height(theme::lh(17.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(title_color)
                         .truncate()
@@ -6751,8 +7004,8 @@ fn playlist_row(
                 .child(
                     div()
                         .font_family("Consolas")
-                        .text_size(px(10.0))
-                        .line_height(px(14.0))
+                        .text_size(theme::ts(10.0))
+                        .line_height(theme::lh(14.0))
                         .text_color(theme::text_secondary())
                         .truncate()
                         .child(summary.record.m3u_path.clone()),
@@ -6767,7 +7020,7 @@ fn playlist_row(
                 .flex_shrink_0()
                 .child(
                     div()
-                        .text_size(px(11.0))
+                        .text_size(theme::ts(11.0))
                         .text_color(theme::text_secondary())
                         .whitespace_nowrap()
                         .child(track_label),
@@ -6873,8 +7126,8 @@ fn track_row(track: &TrackRecord, selected: bool, cx: &mut Context<SoniqApp>) ->
                 .min_w(px(0.0))
                 .child(
                     div()
-                        .text_size(px(12.5))
-                        .line_height(px(16.0))
+                        .text_size(theme::ts(12.5))
+                        .line_height(theme::lh(16.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme::text())
                         .truncate()
@@ -6882,8 +7135,8 @@ fn track_row(track: &TrackRecord, selected: bool, cx: &mut Context<SoniqApp>) ->
                 )
                 .child(
                     div()
-                        .text_size(px(10.5))
-                        .line_height(px(14.0))
+                        .text_size(theme::ts(10.5))
+                        .line_height(theme::lh(14.0))
                         .text_color(theme::text_secondary())
                         .truncate()
                         .child(subtitle),
@@ -6892,7 +7145,7 @@ fn track_row(track: &TrackRecord, selected: bool, cx: &mut Context<SoniqApp>) ->
         .child(
             div()
                 .font_family("Consolas")
-                .text_size(px(9.5))
+                .text_size(theme::ts(9.5))
                 .text_color(theme::text_disabled())
                 .whitespace_nowrap()
                 .flex_shrink_0()
@@ -6927,7 +7180,7 @@ fn filter_chip(
         } else {
             theme::bg().opacity(0.0)
         })
-        .text_size(px(11.0))
+        .text_size(theme::ts(11.0))
         .font_weight(if active {
             FontWeight::MEDIUM
         } else {
@@ -6950,7 +7203,7 @@ fn filter_chip(
         .child(filter.label())
         .child(
             div()
-                .text_size(px(10.0))
+                .text_size(theme::ts(10.0))
                 .text_color(if active {
                     theme::accent()
                 } else {
@@ -6988,8 +7241,8 @@ fn log_row(entry: &LogEntry) -> Div {
             div()
                 .flex_shrink_0()
                 .font_family("Consolas")
-                .text_size(px(10.0))
-                .line_height(px(16.0))
+                .text_size(theme::ts(10.0))
+                .line_height(theme::lh(16.0))
                 .text_color(theme::text_disabled())
                 .child(entry.time.clone()),
         )
@@ -6997,8 +7250,8 @@ fn log_row(entry: &LogEntry) -> Div {
             div()
                 .w(px(46.0))
                 .flex_shrink_0()
-                .text_size(px(9.5))
-                .line_height(px(16.0))
+                .text_size(theme::ts(9.5))
+                .line_height(theme::lh(16.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(level_color)
                 .child(level_label),
@@ -7007,8 +7260,8 @@ fn log_row(entry: &LogEntry) -> Div {
             div()
                 .flex_1()
                 .min_w(px(0.0))
-                .text_size(px(11.5))
-                .line_height(px(16.0))
+                .text_size(theme::ts(11.5))
+                .line_height(theme::lh(16.0))
                 .text_color(message_color)
                 .whitespace_normal()
                 .child(entry.message.clone()),
@@ -7018,8 +7271,8 @@ fn log_row(entry: &LogEntry) -> Div {
 fn section_label(label: impl Into<String>) -> Div {
     let label = label.into();
     div()
-        .text_size(px(9.5))
-        .line_height(px(12.0))
+        .text_size(theme::ts(9.5))
+        .line_height(theme::lh(12.0))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(theme::text_disabled())
         .child(label)
@@ -7028,8 +7281,8 @@ fn section_label(label: impl Into<String>) -> Div {
 fn hint(text: impl Into<String>) -> Div {
     let text = text.into();
     div()
-        .text_size(px(10.5))
-        .line_height(px(15.0))
+        .text_size(theme::ts(10.5))
+        .line_height(theme::lh(15.0))
         .text_color(theme::text_disabled())
         .whitespace_normal()
         .child(text)
@@ -7052,7 +7305,7 @@ fn file_row(icon_data: &'static [u8], filename: &'static str, description: &'sta
                 .w(px(170.0))
                 .flex_shrink_0()
                 .font_family("Consolas")
-                .text_size(px(11.5))
+                .text_size(theme::ts(11.5))
                 .text_color(theme::text())
                 .child(filename),
         )
@@ -7060,7 +7313,7 @@ fn file_row(icon_data: &'static [u8], filename: &'static str, description: &'sta
             div()
                 .flex_1()
                 .min_w(px(0.0))
-                .text_size(px(11.5))
+                .text_size(theme::ts(11.5))
                 .text_color(theme::text_secondary())
                 .whitespace_normal()
                 .child(description),
@@ -7219,7 +7472,7 @@ fn stepper_row(
             div()
                 .w(px(56.0))
                 .text_center()
-                .text_size(px(12.5))
+                .text_size(theme::ts(12.5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme::text())
                 .child(value.to_string()),
@@ -7246,7 +7499,7 @@ fn settings_row(label: &'static str, input: &Entity<TextInput>) -> Div {
             div()
                 .w(px(140.0))
                 .flex_shrink_0()
-                .text_size(px(12.0))
+                .text_size(theme::ts(12.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme::text())
                 .child(label),
@@ -7257,7 +7510,7 @@ fn settings_row(label: &'static str, input: &Entity<TextInput>) -> Div {
 fn inspector_label(label: impl Into<String>) -> Div {
     let label = label.into();
     div()
-        .text_size(px(10.5))
+        .text_size(theme::ts(10.5))
         .font_weight(FontWeight::MEDIUM)
         .text_color(theme::text_secondary())
         .child(label)
@@ -7266,16 +7519,16 @@ fn inspector_label(label: impl Into<String>) -> Div {
 fn inspector_field(label: &'static str, value: &str, color: Hsla, mono: bool) -> Div {
     let mut value_element = div()
         .w_full()
-        .text_size(px(11.5))
-        .line_height(px(16.0))
+        .text_size(theme::ts(11.5))
+        .line_height(theme::lh(16.0))
         .text_color(color)
         .whitespace_normal()
         .child(value.to_string());
     if mono {
         value_element = value_element
             .font_family("Consolas")
-            .text_size(px(10.5))
-            .line_height(px(15.0));
+            .text_size(theme::ts(10.5))
+            .line_height(theme::lh(15.0));
     }
     div()
         .flex()
@@ -7284,8 +7537,8 @@ fn inspector_field(label: &'static str, value: &str, color: Hsla, mono: bool) ->
         .w_full()
         .child(
             div()
-                .text_size(px(9.5))
-                .line_height(px(12.0))
+                .text_size(theme::ts(9.5))
+                .line_height(theme::lh(12.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme::text_disabled())
                 .child(label.to_uppercase()),

@@ -7,9 +7,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use gpui::{
-    div, prelude::*, px, AnyElement, ClickEvent, Context, Div, FontWeight, InteractiveElement,
-    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement,
-    SharedString, Styled,
+    div, img, prelude::*, px, AnyElement, ClickEvent, Context, Div, FontWeight, InteractiveElement,
+    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
+    ParentElement, SharedString, Styled,
 };
 use soniq_core::MatchCandidate;
 use soniq_m3u::M3uEntry;
@@ -1277,6 +1277,18 @@ impl SoniqApp {
         cx.notify();
     }
 
+    pub(crate) fn metadata_copy_cover_url(&mut self, cx: &mut Context<Self>) {
+        let url = self.metadata_form_cover_url.read(cx).value().trim().to_string();
+        if !url.is_empty() {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(url));
+            self.push_log(
+                LogLevel::Info,
+                "URL de portada copiada al portapapeles".to_string(),
+            );
+        }
+        cx.notify();
+    }
+
     pub(crate) fn metadata_clear_cover_url(&mut self, cx: &mut Context<Self>) {
         set_input(&self.metadata_form_cover_url, String::new(), cx);
         self.metadata_clear_cover = true;
@@ -1349,12 +1361,6 @@ impl SoniqApp {
         self.metadata_write_loading = false;
         self.metadata_expanded_candidate = None;
         self.metadata_clear_form(cx);
-        cx.notify();
-    }
-
-    pub(crate) fn metadata_toggle_auto_write(&mut self, cx: &mut Context<Self>) {
-        self.metadata_settings.auto_write_enabled = !self.metadata_settings.auto_write_enabled;
-        self.metadata_run_current_effects(cx);
         cx.notify();
     }
 
@@ -1860,7 +1866,7 @@ impl SoniqApp {
                             .child(svg_icon(icons::ALERT, 14.0, theme::error()))
                             .child(
                                 div()
-                                    .text_size(px(11.5))
+                                    .text_size(theme::ts(11.5))
                                     .text_color(theme::error())
                                     .whitespace_normal()
                                     .child(error.clone()),
@@ -1882,7 +1888,7 @@ impl SoniqApp {
                             .child(svg_icon(icons::SYNC, 15.0, theme::accent()))
                             .child(
                                 div()
-                                    .text_size(px(12.0))
+                                    .text_size(theme::ts(12.0))
                                     .text_color(theme::text_secondary())
                                     .child("Escaneando carpeta…"),
                             ),
@@ -1902,7 +1908,7 @@ impl SoniqApp {
                             .child(svg_icon(icons::MUSIC, 28.0, theme::text_disabled()))
                             .child(
                                 div()
-                                    .text_size(px(13.5))
+                                    .text_size(theme::ts(13.5))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme::text())
                                     .child("Escanea una carpeta de audio"),
@@ -2009,7 +2015,7 @@ impl SoniqApp {
                         div()
                             .id(SharedString::from(format!("metadata-recent-folder-{index}")))
                             .cursor_pointer()
-                            .text_size(px(10.0))
+                            .text_size(theme::ts(10.0))
                             .text_color(theme::text_secondary())
                             .hover(|style| style.text_color(theme::text()))
                             .child(folder.clone())
@@ -2126,7 +2132,7 @@ impl SoniqApp {
                         div()
                             .flex_1()
                             .min_w(px(0.0))
-                            .text_size(px(11.0))
+                            .text_size(theme::ts(11.0))
                             .text_color(theme::text_secondary())
                             .truncate()
                             .child(m3u_summary),
@@ -2205,7 +2211,7 @@ impl SoniqApp {
                     ))
                     .child(
                         div()
-                            .text_size(px(11.0))
+                            .text_size(theme::ts(11.0))
                             .text_color(theme::text_secondary())
                             .truncate()
                             .child(format!(
@@ -2421,7 +2427,7 @@ impl SoniqApp {
             if some_selected {
                 selection_row = selection_row.child(
                     div()
-                        .text_size(px(10.5))
+                        .text_size(theme::ts(10.5))
                         .text_color(theme::text_secondary())
                         .child(format!("{selected_count} seleccionado(s)")),
                 );
@@ -2507,7 +2513,7 @@ impl SoniqApp {
                                 .justify_center()
                                 .rounded(px(10.0))
                                 .bg(theme::accent())
-                                .text_size(px(10.0))
+                                .text_size(theme::ts(10.0))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(theme::bg())
                                 .child(format!("#{position}")),
@@ -2540,7 +2546,7 @@ impl SoniqApp {
                         div()
                             .flex_1()
                             .min_w(px(0.0))
-                            .text_size(px(12.0))
+                            .text_size(theme::ts(12.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme::text())
                             .truncate()
@@ -2549,7 +2555,7 @@ impl SoniqApp {
                     .child(
                         div()
                             .flex_shrink_0()
-                            .text_size(px(10.5))
+                            .text_size(theme::ts(10.5))
                             .text_color(theme::text_secondary())
                             .whitespace_nowrap()
                             .child(format_file_size(file.size_bytes)),
@@ -2557,7 +2563,7 @@ impl SoniqApp {
                     .child(
                         div()
                             .flex_shrink_0()
-                            .text_size(px(10.5))
+                            .text_size(theme::ts(10.5))
                             .text_color(theme::text_secondary())
                             .whitespace_nowrap()
                             .child(format_list_date(file.mtime_ms)),
@@ -2615,7 +2621,7 @@ impl SoniqApp {
                     .gap(px(8.0))
                     .child(
                         div()
-                            .text_size(px(10.5))
+                            .text_size(theme::ts(10.5))
                             .text_color(theme::text_disabled())
                             .child(if ordered.is_empty() {
                                 format!("0 de {total}")
@@ -2642,7 +2648,7 @@ impl SoniqApp {
                                 ))
                                 .child(
                                     div()
-                                        .text_size(px(10.5))
+                                        .text_size(theme::ts(10.5))
                                         .text_color(theme::text_secondary())
                                         .child(format!("{} / {}", current_page + 1, total_pages)),
                                 )
@@ -2731,7 +2737,7 @@ impl SoniqApp {
         if order_applying.is_some() {
             actions = actions.child(
                 div()
-                    .text_size(px(10.5))
+                    .text_size(theme::ts(10.5))
                     .text_color(theme::text_secondary())
                     .child("Aplicando orden mtime…"),
             );
@@ -2775,7 +2781,7 @@ impl SoniqApp {
             .child(svg_icon(icons::CHECK, 32.0, theme::positive()))
             .child(
                 div()
-                    .text_size(px(14.0))
+                    .text_size(theme::ts(14.0))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme::text())
                     .child("Todo procesado"),
@@ -2810,11 +2816,6 @@ impl SoniqApp {
             .flex()
             .flex_col()
             .gap(px(12.0))
-            .p(px(16.0))
-            .rounded(px(theme::CONTAINER_RADIUS))
-            .bg(theme::surface())
-            .border_1()
-            .border_color(theme::border())
             .flex_1()
             .min_h(px(0.0));
 
@@ -2828,89 +2829,71 @@ impl SoniqApp {
         } else {
             0.0
         };
-        let header_row = div()
+        let editing = entry.selected_index.is_some();
+
+        // --- Cabecera de la canción (tarjeta propia) ---
+        let mut header = div()
+            .w_full()
             .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
+            .flex_col()
             .gap(px(10.0))
+            .p(px(14.0))
+            .rounded(px(theme::CONTAINER_RADIUS))
+            .bg(theme::surface())
+            .border_1()
+            .border_color(theme::border())
+            .flex_shrink_0();
+        // Cabecera limpia: contador + estado, nombre del archivo y acciones.
+        // La única línea visual es la barra de progreso real.
+
+
+        let song_title = div()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .flex_1()
+            .min_w(px(260.0))
             .child(
                 div()
                     .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .flex_1()
-                    .min_w(px(0.0))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
                     .child(
                         div()
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme::text())
-                                    .child(format!("Canción {} de {}", index + 1, total)),
-                            )
-                            .child(badge(entry.status.label(), status_tone(entry.status))),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.0))
+                            .h(px(24.0))
+                            .px(px(9.0))
+                            .rounded(px(999.0))
+                            .bg(theme::elevated())
+                            .border_1()
+                            .border_color(theme::border())
+                            .text_size(theme::ts(10.5))
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(theme::text_secondary())
-                            .truncate()
-                            .child(entry.file.name.clone()),
-                    ),
+                            .whitespace_nowrap()
+                            .child(format!("Canción {} de {}", index + 1, total)),
+                    )
+                    .child(badge(entry.status.label(), status_tone(entry.status))),
             )
-            .child(button(
-                "metadata-cancel-current",
-                "Cancelar",
-                Some(icons::CLOSE),
-                ButtonKind::Ghost,
-                false,
-                cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
-                    this.metadata_cancel_current(cx);
-                }),
-            ))
-            .child(button(
-                "metadata-back-to-files-top",
-                "Volver a archivos",
-                None,
-                ButtonKind::Ghost,
-                false,
-                cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
-                    this.metadata_back_to_files(cx);
-                }),
-            ));
-        let progress_bar = div()
-            .w_full()
-            .h(px(4.0))
-            .rounded(px(2.0))
-            .bg(theme::elevated())
             .child(
                 div()
-                    .h_full()
-                    .w(gpui::relative(progress / 100.0))
-                    .rounded(px(2.0))
-                    .bg(theme::accent()),
+                    .text_size(theme::ts(14.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::text())
+                    .truncate()
+                    .child(entry.file.name.clone()),
             );
-        card = card.child(header_row).child(progress_bar);
 
-        // Barra de auto-write (pausa + estado).
-        let mut auto_row = div()
-            .w_full()
+        let right_actions = div()
             .flex()
             .flex_row()
             .flex_wrap()
             .items_center()
             .gap(px(8.0))
-            .p(px(10.0))
-            .rounded(px(theme::CONTROL_RADIUS))
-            .bg(theme::elevated())
-            .border_1()
-            .border_color(theme::border())
+            .flex_shrink_0()
             .child(button(
                 "metadata-pause-auto-write",
                 if auto_write_paused {
@@ -2933,11 +2916,64 @@ impl SoniqApp {
                     this.metadata_pause_auto_write(cx);
                 }),
             ))
+            .child(button(
+                "metadata-cancel-current",
+                "Cancelar",
+                Some(icons::CLOSE),
+                ButtonKind::Ghost,
+                false,
+                cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                    this.metadata_cancel_current(cx);
+                }),
+            ))
+            .child(button(
+                "metadata-back-to-files-top",
+                "Volver a archivos",
+                None,
+                ButtonKind::Ghost,
+                false,
+                cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                    this.metadata_back_to_files(cx);
+                }),
+            ));
+
+        header = header.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_start()
+                .justify_between()
+                .gap(px(12.0))
+                .flex_wrap()
+                .child(song_title)
+                .child(right_actions),
+        );
+
+        let progress_bar = div()
+            .w_full()
+            .h(px(3.0))
+            .rounded(px(2.0))
+            .bg(theme::elevated())
+            .child(
+                div()
+                    .h_full()
+                    .w(gpui::relative(progress / 100.0))
+                    .rounded(px(2.0))
+                    .bg(theme::accent()),
+            );
+        header = header.child(progress_bar);
+
+        let mut info_row = div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
             .child(
                 div()
                     .flex_1()
-                    .min_w(px(180.0))
-                    .text_size(px(10.5))
+                    .min_w(px(0.0))
+                    .text_size(theme::ts(10.5))
                     .text_color(theme::text_secondary())
                     .whitespace_normal()
                     .child(if auto_write_paused {
@@ -2954,39 +2990,25 @@ impl SoniqApp {
                     }),
             );
         if auto_writing {
-            auto_row = auto_row.child(
+            info_row = info_row.child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap(px(6.0))
+                    .flex_shrink_0()
                     .child(svg_icon(icons::SYNC, 13.0, theme::accent()))
                     .child(
                         div()
-                            .text_size(px(11.0))
+                            .text_size(theme::ts(11.0))
                             .text_color(theme::accent())
                             .child("Escribiendo…"),
                     ),
             );
         }
-        // Toggle opcional de auto-write (además de Ajustes).
-        auto_row = auto_row.child(button(
-            "metadata-auto-write",
-            if auto_write_enabled {
-                "Auto-write: ON"
-            } else {
-                "Auto-write: OFF"
-            },
-            None,
-            ButtonKind::Ghost,
-            false,
-            cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
-                this.metadata_toggle_auto_write(cx);
-            }),
-        ));
-        card = card.child(auto_row);
+        header = header.child(info_row);
         if let Some(error) = auto_write_error {
-            card = card.child(
+            header = header.child(
                 div()
                     .flex()
                     .flex_row()
@@ -3000,87 +3022,37 @@ impl SoniqApp {
                     .child(svg_icon(icons::ALERT, 13.0, theme::warning()))
                     .child(
                         div()
-                            .text_size(px(11.0))
+                            .text_size(theme::ts(11.0))
                             .text_color(theme::warning())
                             .whitespace_normal()
                             .child(error),
                     ),
             );
         }
+        card = card.child(header);
 
-        let analyzing = entry.status == QueueEntryStatus::Analyzing && entry.matches.is_empty();
-        let no_matches = entry.matches.is_empty() && entry.selected_index.is_none();
-
-        // Contenido variable (analizando / sin candidatos / lista / formulario)
-        // en un scroller: el pie de botones queda fijo abajo de la tarjeta.
-        let mut body = div()
-            .id("metadata-processing-body")
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(px(10.0))
-            .flex_1()
-            .min_h(px(0.0))
-            .overflow_y_scroll();
-        if analyzing {
-            body = body.child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(8.0))
-                    .py(px(32.0))
-                    .child(svg_icon(icons::SYNC, 22.0, theme::accent()))
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .text_color(theme::text_secondary())
-                            .child("Buscando candidatos en Apple Music, Deezer y Spotify…"),
-                    ),
-            );
-        } else if no_matches {
-            body = body.child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(6.0))
-                    .py(px(24.0))
-                    .child(svg_icon(icons::MUSIC, 22.0, theme::text_disabled()))
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .text_color(theme::text_secondary())
-                            .child("No se encontraron candidatos"),
-                    )
-                    .when_some(entry.error.clone(), |el, error| {
-                        el.child(hint(error))
-                    }),
-            );
-            body = body.child(self.render_select_none_and_spotify(cx, true));
-        } else if entry.selected_index.is_none() {
-            body = body.child(self.render_metadata_candidates(&entry, cx));
-            body = body.child(self.render_select_none_and_spotify(cx, false));
-        } else {
-            body = body.child(self.render_metadata_form(&entry, cx));
+        // Aviso de letras a ancho completo y error de escritura en edición.
+        if editing {
+            if let Some(banner) = self.render_metadata_lyrics_banner(&entry, cx) {
+                card = card.child(banner);
+            }
             if let Some(error) = self.metadata_write_error.clone() {
-                body = body.child(
+                card = card.child(
                     div()
                         .flex()
                         .flex_row()
                         .items_center()
                         .gap(px(6.0))
-                        .p(px(8.0))
+                        .p(px(10.0))
                         .rounded(px(theme::CONTROL_RADIUS))
                         .bg(theme::error().opacity(0.10))
                         .border_1()
                         .border_color(theme::error().opacity(0.30))
+                        .flex_shrink_0()
                         .child(svg_icon(icons::ALERT, 13.0, theme::error()))
                         .child(
                             div()
-                                .text_size(px(11.0))
+                                .text_size(theme::ts(11.0))
                                 .text_color(theme::error())
                                 .whitespace_normal()
                                 .child(error),
@@ -3088,10 +3060,84 @@ impl SoniqApp {
                 );
             }
         }
-        card = card.child(body);
 
-        // Pie fijo de la tarjeta (siempre visible, sin scrollear).
-        let footer = self.render_processing_footer_buttons(&entry, cx, entry.selected_index.is_some());
+        let analyzing = entry.status == QueueEntryStatus::Analyzing && entry.matches.is_empty();
+        let no_matches = entry.matches.is_empty() && entry.selected_index.is_none();
+
+        if editing {
+            // Dos columnas que llenan el alto disponible: multimedia a la
+            // izquierda y editor a la derecha (con las letras scrolleando
+            // dentro de su panel).
+            card = card.child(self.render_metadata_form(&entry, cx));
+        } else {
+            // Lista de candidatos / estados de carga en una tarjeta propia.
+            let mut list_card = div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .p(px(14.0))
+                .flex_1()
+                .min_h(px(0.0))
+                .rounded(px(theme::CONTAINER_RADIUS))
+                .bg(theme::surface())
+                .border_1()
+                .border_color(theme::border());
+            let mut body = div()
+                .id("metadata-processing-body")
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .flex_1()
+                .min_h(px(0.0))
+                .overflow_y_scroll();
+            if analyzing {
+                body = body.child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(8.0))
+                        .py(px(32.0))
+                        .child(svg_icon(icons::SYNC, 22.0, theme::accent()))
+                        .child(
+                            div()
+                                .text_size(theme::ts(12.0))
+                                .text_color(theme::text_secondary())
+                                .child("Buscando candidatos en Apple Music, Deezer y Spotify…"),
+                        ),
+                );
+            } else if no_matches {
+                body = body.child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(6.0))
+                        .py(px(24.0))
+                        .child(svg_icon(icons::MUSIC, 22.0, theme::text_disabled()))
+                        .child(
+                            div()
+                                .text_size(theme::ts(12.0))
+                                .text_color(theme::text_secondary())
+                                .child("No se encontraron candidatos"),
+                        )
+                        .when_some(entry.error.clone(), |el, error| el.child(hint(error))),
+                );
+                body = body.child(self.render_select_none_and_spotify(cx, true));
+            } else {
+                body = body.child(self.render_metadata_candidates(&entry, cx));
+                body = body.child(self.render_select_none_and_spotify(cx, false));
+            }
+            list_card = list_card.child(body);
+            card = card.child(list_card);
+        }
+
+        // Barra de acciones flotante y centrada en la parte inferior.
+        let footer = self.render_processing_footer_buttons(&entry, cx, editing);
         card = card.child(footer);
         card
     }
@@ -3151,30 +3197,34 @@ impl SoniqApp {
 
     fn render_processing_footer_buttons(
         &mut self,
-        entry: &MetadataQueueEntry,
+        _entry: &MetadataQueueEntry,
         cx: &mut Context<Self>,
         editing_form: bool,
     ) -> Div {
         let can_go_back = self.metadata_queue.current_index > 0;
         let is_last = self.metadata_queue.current_index + 1 >= self.metadata_queue.len();
         let writing = self.metadata_write_loading;
-        let direct_writing = self.metadata_direct_writing.is_some();
-        let prepare_loading = self.metadata_prepare_loading;
-        let busy = writing || direct_writing;
-        let selected_candidate = entry.selected_candidate().is_some();
+        let busy = writing || self.metadata_direct_writing.is_some();
         let mut row = div()
             .w_full()
             .flex()
             .flex_row()
             .flex_wrap()
             .items_center()
-            .gap(px(8.0));
+            .justify_center()
+            .gap(px(8.0))
+            .p(px(8.0))
+            .rounded(px(theme::CONTAINER_RADIUS))
+            .bg(theme::elevated())
+            .border_1()
+            .border_color(theme::border())
+            .flex_shrink_0();
         if can_go_back {
             row = row.child(button(
                 "metadata-go-back",
                 "Anterior",
                 None,
-                ButtonKind::Secondary,
+                ButtonKind::Ghost,
                 busy,
                 cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
                     this.metadata_go_back(cx);
@@ -3182,50 +3232,6 @@ impl SoniqApp {
             ));
         }
         if editing_form {
-            row = row.child(button(
-                "metadata-rescan",
-                if prepare_loading {
-                    "Re-escaneando…"
-                } else {
-                    "Re-escanear"
-                },
-                Some(icons::SYNC),
-                ButtonKind::Secondary,
-                busy || prepare_loading,
-                cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
-                    this.metadata_rescan_current(cx);
-                }),
-            ));
-            if selected_candidate {
-                row = row.child(button(
-                    "metadata-lyrics",
-                    if self.metadata_lyrics_loading {
-                        "Buscando letras…"
-                    } else {
-                        "Re-consultar letras"
-                    },
-                    Some(icons::MUSIC),
-                    ButtonKind::Secondary,
-                    busy || self.metadata_lyrics_loading,
-                    cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
-                        this.metadata_refetch_lyrics(cx);
-                    }),
-                ));
-                row = row.child(button(
-                    "metadata-deezer",
-                    if self.metadata_deezer_loading {
-                        "Consultando Deezer…"
-                    } else {
-                        "Detalles Deezer"
-                    },
-                    Some(icons::DATABASE),
-                    ButtonKind::Secondary,
-                    busy || self.metadata_deezer_loading,
-                    cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
-                        this.metadata_enrich_deezer(cx);
-                    }),
-                ));
-            }
             row = row.child(button(
                 "metadata-write-and-next",
                 if writing {
@@ -3243,12 +3249,11 @@ impl SoniqApp {
                 }),
             ));
         }
-        row = row.child(div().flex_1());
         row = row.child(button(
             "metadata-skip",
             "Saltar",
             None,
-            ButtonKind::Secondary,
+            ButtonKind::Ghost,
             busy,
             cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
                 this.metadata_skip_current(cx);
@@ -3277,7 +3282,7 @@ impl SoniqApp {
                     .when(self.metadata_prepare_loading, |el| {
                         el.child(
                             div()
-                                .text_size(px(10.5))
+                                .text_size(theme::ts(10.5))
                                 .text_color(theme::accent())
                                 .child("Preparando edición…"),
                         )
@@ -3309,7 +3314,7 @@ impl SoniqApp {
                 .child(badge(provider, Tone::Neutral))
                 .child(
                     div()
-                        .text_size(px(11.0))
+                        .text_size(theme::ts(11.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(if is_best {
                             theme::positive()
@@ -3341,7 +3346,7 @@ impl SoniqApp {
             if candidate.duration_ms > 0 {
                 meta = meta.child(
                     div()
-                        .text_size(px(10.5))
+                        .text_size(theme::ts(10.5))
                         .text_color(theme::text_secondary())
                         .child(crate::format_minutes_seconds(candidate.duration_ms)),
                 );
@@ -3400,7 +3405,7 @@ impl SoniqApp {
                             div()
                                 .flex_1()
                                 .min_w(px(0.0))
-                                .text_size(px(11.5))
+                                .text_size(theme::ts(11.5))
                                 .text_color(theme::text())
                                 .whitespace_normal()
                                 .child(details_text),
@@ -3411,7 +3416,7 @@ impl SoniqApp {
                                 row.child(
                                     div()
                                         .flex_shrink_0()
-                                        .text_size(px(10.0))
+                                        .text_size(theme::ts(10.0))
                                         .text_color(theme::text_secondary())
                                         .child(format!("{resolution} px")),
                                 )
@@ -3459,7 +3464,7 @@ impl SoniqApp {
                                 .child(inspector_label(label))
                                 .child(
                                     div()
-                                        .text_size(px(10.5))
+                                        .text_size(theme::ts(10.5))
                                         .text_color(theme::text_secondary())
                                         .whitespace_normal()
                                         .child(value),
@@ -3500,37 +3505,17 @@ impl SoniqApp {
         card.child(div().flex().flex_col().gap(px(6.0)).children(rows))
     }
 
-    fn render_metadata_form(
+    /// Aviso de letras de la pista (cargando / encontradas / no encontradas),
+    /// a ancho completo sobre las columnas del editor.
+    fn render_metadata_lyrics_banner(
         &mut self,
         entry: &MetadataQueueEntry,
         cx: &mut Context<Self>,
-    ) -> Div {
-        let mut card = div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(px(12.0))
-            .p(px(14.0))
-            .rounded(px(theme::CONTAINER_RADIUS))
-            .bg(theme::elevated())
-            .border_1()
-            .border_color(theme::border())
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .child(section_label("EDITAR METADATOS"))
-                    .when(entry.manual_edit, |el| {
-                        el.child(badge("Edición manual", Tone::Neutral))
-                    }),
-            );
-
-        // Banner de letras (estado de auto-letras / pista actual).
+    ) -> Option<Div> {
         let lyrics_found = entry.lyrics_found();
-        let status_banner: Option<AnyElement> = match entry.auto_lyrics_status {
+        let busy = self.metadata_write_loading || self.metadata_direct_writing.is_some();
+        let refetch_disabled = busy || self.metadata_lyrics_loading;
+        match entry.auto_lyrics_status {
             AutoLyricsStatus::Loading => Some(
                 div()
                     .w_full()
@@ -3538,19 +3523,19 @@ impl SoniqApp {
                     .flex_row()
                     .items_center()
                     .gap(px(6.0))
-                    .p(px(8.0))
+                    .p(px(10.0))
                     .rounded(px(theme::CONTROL_RADIUS))
                     .bg(theme::elevated())
                     .border_1()
                     .border_color(theme::border())
-                    .child(svg_icon(icons::SYNC, 13.0, theme::accent()))
+                    .flex_shrink_0()
+                    .child(svg_icon(icons::SYNC, 14.0, theme::accent()))
                     .child(
                         div()
-                            .text_size(px(11.0))
+                            .text_size(theme::ts(11.0))
                             .text_color(theme::text_secondary())
                             .child("Buscando letras sincronizadas…"),
-                    )
-                    .into_any_element(),
+                    ),
             ),
             AutoLyricsStatus::Found => Some(
                 div()
@@ -3559,15 +3544,16 @@ impl SoniqApp {
                     .flex_row()
                     .items_center()
                     .gap(px(6.0))
-                    .p(px(8.0))
+                    .p(px(10.0))
                     .rounded(px(theme::CONTROL_RADIUS))
                     .bg(theme::positive().opacity(0.10))
                     .border_1()
                     .border_color(theme::positive().opacity(0.30))
-                    .child(svg_icon(icons::CHECK, 13.0, theme::positive()))
+                    .flex_shrink_0()
+                    .child(svg_icon(icons::CHECK, 14.0, theme::positive()))
                     .child(
                         div()
-                            .text_size(px(11.0))
+                            .text_size(theme::ts(11.0))
                             .text_color(theme::positive())
                             .child("Letras encontradas y cargadas"),
                     )
@@ -3577,60 +3563,200 @@ impl SoniqApp {
                             .clone()
                             .or_else(|| entry.lyrics_provider.clone()),
                         |el, provider| el.child(badge(provider, Tone::Success)),
-                    )
-                    .into_any_element(),
+                    ),
             ),
             AutoLyricsStatus::NotFound => Some(
                 div()
                     .w_full()
                     .flex()
                     .flex_row()
+                    .flex_wrap()
                     .items_center()
-                    .gap(px(6.0))
-                    .p(px(8.0))
+                    .gap(px(8.0))
+                    .p(px(10.0))
                     .rounded(px(theme::CONTROL_RADIUS))
                     .bg(theme::warning().opacity(0.10))
                     .border_1()
                     .border_color(theme::warning().opacity(0.30))
-                    .child(svg_icon(icons::ALERT, 13.0, theme::warning()))
+                    .flex_shrink_0()
+                    .child(svg_icon(icons::ALERT, 14.0, theme::warning()))
                     .child(
                         div()
-                            .text_size(px(11.0))
+                            .flex_1()
+                            .min_w(px(180.0))
+                            .text_size(theme::ts(11.0))
                             .text_color(theme::warning())
+                            .whitespace_normal()
                             .child(if lyrics_found {
                                 "Letras encontradas manualmente"
                             } else {
                                 "No se encontraron letras para esta pista"
                             }),
                     )
-                    .into_any_element(),
+                    .when(entry.selected_candidate().is_some(), |el| {
+                        el.child(button(
+                            "metadata-lyrics-banner",
+                            if self.metadata_lyrics_loading {
+                                "Buscando letras…"
+                            } else {
+                                "Re-consultar letras"
+                            },
+                            Some(icons::MUSIC),
+                            ButtonKind::Ghost,
+                            refetch_disabled,
+                            cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                                this.metadata_refetch_lyrics(cx);
+                            }),
+                        ))
+                    }),
             ),
             AutoLyricsStatus::Idle => None,
-        };
-        if let Some(banner) = status_banner {
-            card = card.child(banner);
         }
+    }
 
-        // Portada: URL + preview + alternativas de candidatos.
+    fn render_metadata_form(
+        &mut self,
+        entry: &MetadataQueueEntry,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let baseline = entry.fields.clone().unwrap_or_default();
+        let current = self.metadata_pull_form_fields(cx);
+        let trimmed = |value: &str| value.trim().to_string();
+        let field_modified = |now: &str, base: &str| now.trim() != base.trim();
+
+        let completed = [
+            &current.title,
+            &current.artist,
+            &current.album,
+            &current.album_artist,
+            &current.genre,
+            &current.year,
+            &current.track,
+            &current.disc,
+        ]
+        .into_iter()
+        .filter(|value| !trimmed(value).is_empty())
+        .count();
+
         let cover_value = self.metadata_form_cover_url.read(cx).value().trim().to_string();
         let clear_cover = self.metadata_clear_cover;
-        let mut cover_row = div()
+        let cover_modified = cover_value != baseline.cover_url.trim();
+        let lyrics_modified = current.lyrics != baseline.lyrics;
+
+        // -----------------------------------------------------------------
+        // Columna izquierda: Multimedia & Portadas
+        // -----------------------------------------------------------------
+        let mut cover_section = div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(10.0))
+            .flex_1()
+            .min_h(theme::sz(190.0));
+
+        if !cover_value.is_empty() && !clear_cover {
+            cover_section = cover_section.child(cover_preview(
+                Some(cover_value.as_str()),
+                200.0 * theme::ui_scale(),
+            ));
+        } else {
+            cover_section = cover_section.child(cover_preview(
+                None,
+                200.0 * theme::ui_scale(),
+            ));
+        }
+
+        let ext = entry
+            .file
+            .path
+            .extension()
+            .and_then(|value| value.to_str())
+            .map(|value| value.to_uppercase())
+            .unwrap_or_default();
+        let mut info_parts: Vec<String> = Vec::new();
+        if !cover_value.is_empty() && !clear_cover {
+            if let Some(resolution) = crate::download_ui::cover_resolution(&cover_value) {
+                info_parts.push(format!("{resolution} px"));
+            }
+        }
+        if !ext.is_empty() {
+            info_parts.push(ext);
+        }
+        let caption = if clear_cover {
+            "Portada: se quitará al escribir".to_string()
+        } else if cover_value.is_empty() {
+            "Sin portada".to_string()
+        } else if info_parts.is_empty() {
+            "Portada actual".to_string()
+        } else {
+            info_parts.join(" · ")
+        };
+        let caption_color = if clear_cover {
+            theme::warning()
+        } else {
+            theme::text_secondary()
+        };
+        cover_section = cover_section.child(
+            div()
+                .text_size(theme::ts(10.5))
+                .text_color(caption_color)
+                .child(caption),
+        );
+
+        let mut url_row = div()
             .w_full()
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(8.0))
-            .child(svg_icon(icons::FILE, 14.0, theme::text_disabled()))
+            .gap(px(6.0))
+            .child(svg_icon(
+                icons::LINK,
+                14.0,
+                if cover_modified {
+                    theme::accent()
+                } else {
+                    theme::text_disabled()
+                },
+            ))
             .child(
                 div()
                     .flex_1()
                     .min_w(px(0.0))
                     .child(self.metadata_form_cover_url.clone()),
-            );
+            )
+            .child(button(
+                "metadata-copy-cover-url",
+                "Copiar",
+                Some(icons::COPY),
+                ButtonKind::Ghost,
+                cover_value.is_empty(),
+                cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                    this.metadata_copy_cover_url(cx);
+                }),
+            ))
+            .child(button(
+                "metadata-toggle-clear-cover",
+                if clear_cover {
+                    "Portada: quitar ✓"
+                } else {
+                    "Quitar portada"
+                },
+                Some(icons::TRASH),
+                if clear_cover {
+                    ButtonKind::Tonal
+                } else {
+                    ButtonKind::Secondary
+                },
+                false,
+                cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                    this.metadata_toggle_clear_cover(cx);
+                }),
+            ));
         if !cover_value.is_empty() || clear_cover {
-            cover_row = cover_row.child(button(
+            url_row = url_row.child(button(
                 "metadata-clear-cover-url",
-                "Quitar URL",
+                "Limpiar URL",
                 Some(icons::CLOSE),
                 ButtonKind::Ghost,
                 false,
@@ -3639,62 +3765,22 @@ impl SoniqApp {
                 }),
             ));
         }
-        cover_row = cover_row.child(button(
-            "metadata-toggle-clear-cover",
-            if clear_cover {
-                "Portada: quitar al escribir ✓"
-            } else {
-                "Quitar portada al escribir"
-            },
-            None,
-            if clear_cover {
-                ButtonKind::Tonal
-            } else {
-                ButtonKind::Secondary
-            },
-            false,
-            cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
-                this.metadata_toggle_clear_cover(cx);
-            }),
-        ));
-        let mut cover_section = div()
+        let url_section = div()
             .w_full()
             .flex()
             .flex_col()
             .gap(px(6.0))
-            .child(inspector_label("Portada (URL)"))
-            .child(cover_row);
-        if !cover_value.is_empty() && !clear_cover {
-            cover_section = cover_section.child(
+            .child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(8.0))
-                    .child(thumbnail(Some(cover_value.as_str()), 72.0))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .text_size(px(10.5))
-                            .text_color(theme::text_secondary())
-                            .whitespace_normal()
-                            .child(cover_value.clone()),
-                    )
-                    .when_some(
-                        crate::download_ui::cover_resolution(&cover_value),
-                        |row, resolution| {
-                            row.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_size(px(10.0))
-                                    .text_color(theme::text_secondary())
-                                    .child(format!("{resolution} px")),
-                            )
-                        },
-                    ),
-            );
-        }
+                    .gap(px(6.0))
+                    .child(inspector_label("Portada (URL)"))
+                    .when(cover_modified, |el| el.child(edited_tag())),
+            )
+            .child(url_row);
+
         // Portadas alternativas (candidatos con portada distinta a la actual).
         let alternatives: Vec<(&MatchCandidate, String)> = entry
             .matches
@@ -3710,9 +3796,15 @@ impl SoniqApp {
             })
             .map(|candidate| (candidate, provider_label(candidate.source.as_str())))
             .collect();
+        let mut alternatives_section: Option<Div> = None;
         if !alternatives.is_empty() {
             let alt_total = alternatives.len();
-            let mut alt_row = div().flex().flex_row().flex_wrap().items_center().gap(px(6.0));
+            let mut alt_row = div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.0));
             for (index, (candidate, provider)) in alternatives.into_iter().enumerate() {
                 let Some(url) = candidate.cover_url.clone() else {
                     continue;
@@ -3723,10 +3815,11 @@ impl SoniqApp {
                     div()
                         .id(SharedString::from(format!("metadata-cover-alt-{index}")))
                         .flex()
-                        .flex_col()
+                        .flex_row()
                         .items_center()
-                        .gap(px(2.0))
-                        .p(px(4.0))
+                        .gap(px(8.0))
+                        .w(theme::sz(156.0))
+                        .p(px(6.0))
                         .rounded(px(theme::CONTROL_RADIUS))
                         .border_1()
                         .border_color(if active {
@@ -3737,23 +3830,33 @@ impl SoniqApp {
                         .bg(theme::bg())
                         .cursor_pointer()
                         .hover(|style| style.border_color(theme::accent().opacity(0.5)))
-                        .child(thumbnail(Some(url.as_str()), 48.0))
+                        .child(cover_preview(Some(url.as_str()), 44.0 * theme::ui_scale()))
                         .child(
                             div()
-                                .text_size(px(9.0))
-                                .text_color(theme::text_secondary())
-                                .child(provider),
-                        )
-                        .when_some(
-                            crate::download_ui::cover_resolution(&url),
-                            |column, resolution| {
-                                column.child(
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .child(
                                     div()
-                                        .text_size(px(8.5))
-                                        .text_color(theme::text_disabled())
-                                        .child(format!("{resolution} px")),
+                                        .text_size(theme::ts(10.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme::text())
+                                        .truncate()
+                                        .child(provider),
                                 )
-                            },
+                                .when_some(
+                                    crate::download_ui::cover_resolution(&url),
+                                    |column, resolution| {
+                                        column.child(
+                                            div()
+                                                .text_size(theme::ts(9.5))
+                                                .text_color(theme::text_secondary())
+                                                .child(format!("{resolution} px")),
+                                        )
+                                    },
+                                ),
                         )
                         .on_click(cx.listener(
                             move |this: &mut Self, _: &ClickEvent, _window, cx| {
@@ -3762,130 +3865,392 @@ impl SoniqApp {
                         )),
                 );
             }
-            cover_section = cover_section
-                .child(inspector_label(&format!(
-                    "Portadas alternativas ({alt_total})"
-                )))
-                .child(alt_row);
+            alternatives_section = Some(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(inspector_label(format!(
+                        "Portadas alternativas ({alt_total})"
+                    )))
+                    .child(alt_row),
+            );
         }
-        card = card.child(cover_section);
 
-        // Campos editables en dos columnas.
-        let field = |label: &'static str, input: gpui::Entity<crate::input::TextInput>| {
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(4.0))
-                .w(px(240.0))
-                .child(
-                    div()
-                        .text_size(px(9.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme::text_disabled())
-                        .child(label.to_uppercase()),
-                )
-                .child(input)
+        // Acciones de la tarjeta izquierda (re-escaneo, letras, Deezer y quit).
+        let busy = self.metadata_write_loading
+            || self.metadata_direct_writing.is_some()
+            || self.metadata_prepare_loading;
+        let file_lyrics = entry
+            .file_lyrics
+            .clone()
+            .filter(|text| !text.trim().is_empty());
+        let mut left_actions = div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0))
+            .child(button(
+                "metadata-rescan",
+                if self.metadata_prepare_loading {
+                    "Re-escaneando…"
+                } else {
+                    "Re-escanear"
+                },
+                Some(icons::SYNC),
+                ButtonKind::Secondary,
+                self.metadata_write_loading
+                    || self.metadata_direct_writing.is_some()
+                    || self.metadata_prepare_loading,
+                cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                    this.metadata_rescan_current(cx);
+                }),
+            ));
+        if entry.selected_candidate().is_some() {
+            left_actions = left_actions.child(button(
+                "metadata-lyrics",
+                if self.metadata_lyrics_loading {
+                    "Buscando letras…"
+                } else {
+                    "Re-consultar letras"
+                },
+                Some(icons::MUSIC),
+                ButtonKind::Secondary,
+                busy || self.metadata_lyrics_loading,
+                cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                    this.metadata_refetch_lyrics(cx);
+                }),
+            ));
+            left_actions = left_actions.child(button(
+                "metadata-deezer",
+                if self.metadata_deezer_loading {
+                    "Consultando Deezer…"
+                } else {
+                    "Detalles Deezer"
+                },
+                Some(icons::DATABASE),
+                ButtonKind::Secondary,
+                busy || self.metadata_deezer_loading,
+                cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                    this.metadata_enrich_deezer(cx);
+                }),
+            ));
+        }
+        if file_lyrics.is_some() {
+            left_actions = left_actions.child(button(
+                "metadata-remove-file-lyrics",
+                "Quitar letras",
+                Some(icons::TRASH),
+                ButtonKind::DangerGhost,
+                self.metadata_write_loading,
+                cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                    this.metadata_remove_file_lyrics(cx);
+                }),
+            ));
+        }
+
+        let mut left_scroll = div()
+            .id("metadata-multimedia-scroll")
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .flex_1()
+            .min_h(theme::sz(220.0))
+            .overflow_y_scroll();
+        left_scroll = left_scroll.child(cover_section).child(url_section);
+        if let Some(alts) = alternatives_section {
+            left_scroll = left_scroll.child(alts);
+        }
+        let left_card = div()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .p(px(14.0))
+            .rounded(px(theme::CONTAINER_RADIUS))
+            .bg(theme::surface())
+            .border_1()
+            .border_color(theme::border())
+            .w(gpui::relative(0.38))
+            .min_w(px(310.0))
+            .max_w(px(540.0))
+            .flex_shrink_0()
+            .min_h(theme::sz(300.0))
+            .child(metadata_card_title(
+                icons::MUSIC,
+                "Multimedia & Portadas",
+            ))
+            .child(left_scroll)
+            .child(divider())
+            .child(left_actions);
+
+        // -----------------------------------------------------------------
+        // Columna derecha: Editor de Metadatos
+        // -----------------------------------------------------------------
+        let title_value = self.metadata_form_title.read(cx).value();
+        let artist_value = self.metadata_form_artist.read(cx).value();
+        let album_value = self.metadata_form_album.read(cx).value();
+        let album_artist_value = self.metadata_form_album_artist.read(cx).value();
+        let genre_value = self.metadata_form_genre.read(cx).value();
+        let year_value = self.metadata_form_year.read(cx).value();
+        let track_value = self.metadata_form_track.read(cx).value();
+        let disc_value = self.metadata_form_disc.read(cx).value();
+
+        let field = |icon: &'static [u8],
+                     label: &'static str,
+                     input: gpui::Entity<crate::input::TextInput>,
+                     now: &str,
+                     base: &str| {
+            metadata_field(icon, label, input, field_modified(now, base))
         };
-        card = card
+
+        let completed_text = if completed == 8 {
+            "8 campos completados".to_string()
+        } else {
+            format!("{completed} de 8 campos completados")
+        };
+
+        let editor_header = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(10.0))
             .child(
                 div()
+                    .size(px(30.0))
+                    .flex_shrink_0()
                     .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .gap(px(10.0))
-                    .child(field("Título", self.metadata_form_title.clone()))
-                    .child(field("Artista", self.metadata_form_artist.clone()))
-                    .child(field("Álbum", self.metadata_form_album.clone()))
-                    .child(field("Álbum artista", self.metadata_form_album_artist.clone())),
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(theme::CONTROL_RADIUS))
+                    .bg(theme::elevated())
+                    .border_1()
+                    .border_color(theme::border())
+                    .child(svg_icon(icons::PENCIL, 14.0, theme::text_secondary())),
             )
             .child(
                 div()
                     .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .child(
+                        div()
+                            .text_size(theme::ts(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::text())
+                            .child("Editor de Metadatos"),
+                    )
+                    .child(
+                        div()
+                            .text_size(theme::ts(10.5))
+                            .text_color(theme::text_secondary())
+                            .child(format!("Editar metadatos · {completed_text}")),
+                    ),
+            )
+            .when(entry.manual_edit, |el| {
+                el.child(badge("Edición manual", Tone::Neutral))
+            });
+
+        let fields_section = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
                     .flex_row()
-                    .flex_wrap()
-                    .gap(px(10.0))
-                    .child(field("Género", self.metadata_form_genre.clone()))
-                    .child(field("Año", self.metadata_form_year.clone()))
-                    .child(field("Track", self.metadata_form_track.clone()))
-                    .child(field("Disc", self.metadata_form_disc.clone())),
+                    .gap(px(8.0))
+                    .child(field(
+                        icons::PENCIL,
+                        "Título",
+                        self.metadata_form_title.clone(),
+                        &title_value,
+                        &baseline.title,
+                    ))
+                    .child(field(
+                        icons::USER,
+                        "Artista",
+                        self.metadata_form_artist.clone(),
+                        &artist_value,
+                        &baseline.artist,
+                    )),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .gap(px(8.0))
+                    .child(field(
+                        icons::DISC,
+                        "Álbum",
+                        self.metadata_form_album.clone(),
+                        &album_value,
+                        &baseline.album,
+                    ))
+                    .child(field(
+                        icons::USER,
+                        "Álbum artista",
+                        self.metadata_form_album_artist.clone(),
+                        &album_artist_value,
+                        &baseline.album_artist,
+                    )),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .gap(px(8.0))
+                    .child(field(
+                        icons::TAG,
+                        "Género",
+                        self.metadata_form_genre.clone(),
+                        &genre_value,
+                        &baseline.genre,
+                    ))
+                    .child(field(
+                        icons::CALENDAR,
+                        "Año",
+                        self.metadata_form_year.clone(),
+                        &year_value,
+                        &baseline.year,
+                    ))
+                    .child(field(
+                        icons::HASH,
+                        "Track",
+                        self.metadata_form_track.clone(),
+                        &track_value,
+                        &baseline.track,
+                    ))
+                    .child(field(
+                        icons::DISC,
+                        "Disc",
+                        self.metadata_form_disc.clone(),
+                        &disc_value,
+                        &baseline.disc,
+                    )),
             );
 
-        // Letra existente en el archivo + quitar.
-        if let Some(file_lyrics) = entry
-            .file_lyrics
-            .as_deref()
-            .filter(|text| !text.trim().is_empty())
-        {
-            card = card.child(divider());
-            card = card.child(
+        let mut editor_card = div()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .p(px(14.0))
+            .rounded(px(theme::CONTAINER_RADIUS))
+            .bg(theme::surface())
+            .border_1()
+            .border_color(theme::border())
+            .flex_1()
+            .min_w(px(0.0))
+            .min_h(theme::sz(300.0))
+            .child(editor_header)
+            .child(fields_section);
+
+        // Letras existentes en el archivo (solo lectura, compacto).
+        if let Some(file_lyrics) = file_lyrics {
+            editor_card = editor_card.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(inspector_label("Letras existentes en el archivo"))
+                    .child(
+                        div()
+                            .w_full()
+                            .id("metadata-file-lyrics-preview")
+                            .max_h(px(70.0))
+                            .overflow_y_scroll()
+                            .p(px(8.0))
+                            .rounded(px(theme::CONTROL_RADIUS))
+                            .bg(theme::bg())
+                            .border_1()
+                            .border_color(theme::border())
+                            .text_size(theme::ts(10.0))
+                            .text_color(theme::text_secondary())
+                            .whitespace_normal()
+                            .child(file_lyrics),
+                    ),
+            );
+        }
+
+        let lyrics_header = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .child(inspector_label("Letras existentes en el archivo"))
-                    .child(button(
-                        "metadata-remove-file-lyrics",
-                        "Quitar",
-                        Some(icons::TRASH),
-                        ButtonKind::DangerGhost,
-                        self.metadata_write_loading,
-                        cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
-                            this.metadata_remove_file_lyrics(cx);
-                        }),
-                    )),
-            );
-            card = card.child(
-                div()
-                    .w_full()
-                    .max_h(px(110.0))
-                    .id("metadata-file-lyrics-preview")
-                    .overflow_y_scroll()
-                    .p(px(8.0))
-                    .rounded(px(theme::CONTROL_RADIUS))
-                    .bg(theme::bg())
-                    .border_1()
-                    .border_color(theme::border())
-                    .text_size(px(10.5))
-                    .text_color(theme::text_secondary())
-                    .whitespace_normal()
-                    .child(file_lyrics.to_string()),
-            );
-        }
+                    .gap(px(5.0))
+                    .child(svg_icon(
+                        icons::FILE,
+                        11.0,
+                        if lyrics_modified {
+                            theme::accent()
+                        } else {
+                            theme::text_disabled()
+                        },
+                    ))
+                    .child(
+                        div()
+                            .text_size(theme::ts(9.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if lyrics_modified {
+                                theme::accent()
+                            } else {
+                                theme::text_disabled()
+                            })
+                            .child(if entry.file_lyrics.is_some() {
+                                "REEMPLAZAR LETRAS (LRC)"
+                            } else {
+                                "LETRAS (LRC)"
+                            }),
+                    )
+                    .when(lyrics_modified, |el| el.child(edited_tag())),
+            )
+            .when(entry.lyrics_cleared, |el| {
+                el.child(badge("Se quitarán al escribir", Tone::Warning))
+            });
 
-        // Letras editables (multilínea).
-        card = card.child(
+        editor_card = editor_card.child(
             div()
                 .flex()
                 .flex_col()
-                .gap(px(4.0))
+                .gap(px(6.0))
+                .flex_1()
+                .min_h(px(0.0))
+                .child(lyrics_header)
                 .child(
                     div()
                         .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
-                        .child(
-                            div()
-                                .text_size(px(9.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme::text_disabled())
-                                .child(if entry.file_lyrics.is_some() {
-                                    "REEMPLAZAR LETRAS (LRC)"
-                                } else {
-                                    "LETRAS (LRC)"
-                                }),
-                        )
-                        .when(entry.lyrics_cleared, |el| {
-                            el.child(badge("Se quitarán al escribir", Tone::Warning))
-                        }),
-                )
-                .child(self.metadata_form_lyrics.clone()),
+                        .flex_col()
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .child(self.metadata_form_lyrics.clone()),
+                ),
         );
 
-        card
+        div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .gap(px(12.0))
+            .flex_1()
+            .min_h(px(0.0))
+            .child(left_card)
+            .child(editor_card)
     }
 }
 
@@ -3926,7 +4291,7 @@ impl SoniqApp {
                     .min_w(px(0.0))
                     .child(
                         div()
-                            .text_size(px(14.0))
+                            .text_size(theme::ts(14.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme::text())
                             .child("Elegir carpeta de audio"),
@@ -3934,7 +4299,7 @@ impl SoniqApp {
                     .child(
                         div()
                             .font_family("Consolas")
-                            .text_size(px(10.0))
+                            .text_size(theme::ts(10.0))
                             .text_color(theme::text_disabled())
                             .truncate()
                             .child(if path.is_empty() {
@@ -3981,7 +4346,7 @@ impl SoniqApp {
                     .bg(theme::error().opacity(0.10))
                     .border_1()
                     .border_color(theme::error().opacity(0.30))
-                    .text_size(px(11.5))
+                    .text_size(theme::ts(11.5))
                     .text_color(theme::error())
                     .whitespace_normal()
                     .child(error),
@@ -4014,7 +4379,7 @@ impl SoniqApp {
                         .border_1()
                         .border_color(theme::border())
                         .bg(theme::elevated())
-                        .text_size(px(12.0))
+                        .text_size(theme::ts(12.0))
                         .text_color(theme::text())
                         .cursor_pointer()
                         .hover(|style| style.border_color(theme::accent().opacity(0.45)))
@@ -4183,6 +4548,116 @@ pub(crate) fn format_file_size(bytes: u64) -> String {
 }
 
 /// Fecha local `dd/mm/aaaa` a partir de `mtime_ms` (UTC).
+
+/// Portada redondeada sin recorte: conserva la proporción original
+/// (`ObjectFit::Contain`) dentro de un marco con esquinas curvas.
+fn cover_preview(url: Option<&str>, size: f32) -> Div {
+    div()
+        .size(px(size))
+        .flex_shrink_0()
+        .rounded(px(10.0))
+        .overflow_hidden()
+        .bg(theme::elevated())
+        .border_1()
+        .border_color(theme::border())
+        .flex()
+        .items_center()
+        .justify_center()
+        .when_some(
+            url.map(str::trim).filter(|value| !value.is_empty()),
+            |frame, url| {
+                frame.child(
+                    img(SharedString::from(url.to_string()))
+                        .w_full()
+                        .h_full()
+                        .object_fit(ObjectFit::Contain),
+                )
+            },
+        )
+}
+
+fn metadata_card_title(icon: &'static [u8], title: &'static str) -> Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(7.0))
+        .child(svg_icon(icon, 14.0, theme::text_secondary()))
+        .child(
+            div()
+                .text_size(theme::ts(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme::text())
+                .child(title),
+        )
+}
+
+fn metadata_field(
+    icon: &'static [u8],
+    label: &'static str,
+    input: gpui::Entity<crate::input::TextInput>,
+    modified: bool,
+) -> Div {
+    let label_color = if modified {
+        theme::accent()
+    } else {
+        theme::text_disabled()
+    };
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(5.0))
+        .flex_1()
+        .min_w(px(0.0))
+        .child(
+            div()
+                .w_full()
+                .h(theme::sz(13.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.0))
+                        .min_w(px(0.0))
+                        .child(svg_icon(icon, 11.0, label_color))
+                        .child(
+                            div()
+                                .text_size(theme::ts(9.5))
+                                .line_height(theme::lh(12.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(label_color)
+                                .truncate()
+                                .child(label.to_uppercase()),
+                        ),
+                )
+                .when(modified, |el| el.child(edited_tag())),
+        )
+        .child(input)
+}
+
+fn edited_tag() -> Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(4.0))
+        .flex_shrink_0()
+        .child(div().size(px(5.0)).rounded(px(999.0)).bg(theme::accent()))
+        .child(
+            div()
+                .text_size(theme::ts(8.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme::accent())
+                .child("Editado"),
+        )
+}
+
 pub(crate) fn format_list_date(mtime_ms: i64) -> String {
     if mtime_ms <= 0 {
         return "—".to_string();

@@ -42,6 +42,8 @@ use soniq_sync::{compute_mtime_assignments, RemoteTrack, SyncEngine, DEFAULT_INT
 use soniq_tags::{write_tags, TagUpdate, WriteTagOptions};
 use tokio::runtime::Runtime;
 
+use crate::theme;
+
 /// Vistas de primer nivel de la sidebar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum View {
@@ -476,6 +478,27 @@ pub fn load_match_threshold(db: &Database) -> Result<i64, String> {
 pub fn save_match_threshold(db: &mut Database, value: i64) -> Result<(), String> {
     set_setting(db, KEY_MATCH_THRESHOLD, &value.clamp(0, 100).to_string())
         .map_err(|error| format!("no se pudo guardar el umbral de coincidencia: {error}"))
+}
+
+/// Clave de `app_settings` para el zoom de interfaz (porcentaje entero).
+pub const KEY_UI_SCALE: &str = "app.ui_scale";
+
+/// Lee el zoom de interfaz persistido (default [`theme::DEFAULT_UI_SCALE_PERCENT`]).
+pub fn load_ui_scale(db: &Database) -> u32 {
+    get_setting(db, KEY_UI_SCALE)
+        .ok()
+        .flatten()
+        .and_then(|value| value.trim().parse::<u32>().ok())
+        .map(theme::clamp_ui_scale_percent)
+        .unwrap_or(theme::DEFAULT_UI_SCALE_PERCENT)
+}
+
+/// Guarda el zoom de interfaz ya normalizado.
+pub fn save_ui_scale(db: &mut Database, percent: u32) -> Result<u32, String> {
+    let percent = theme::clamp_ui_scale_percent(percent);
+    set_setting(db, KEY_UI_SCALE, &percent.to_string())
+        .map_err(|error| format!("no se pudo guardar el zoom de interfaz: {error}"))?;
+    Ok(percent)
 }
 
 /// Guarda la URL de YouTube de una playlist en `app_settings`.
@@ -4451,6 +4474,25 @@ mod tests {
     // ------------------------------------------------------------------
     // Etapa Y9: dedupe contra descargas manuales/conocidas
     // ------------------------------------------------------------------
+
+    #[test]
+    fn ui_scale_setting_round_trips_and_sanitizes() {
+        let mut db = Database::open_in_memory().unwrap();
+        // Sin valor guardado se usa el zoom por defecto.
+        assert_eq!(load_ui_scale(&db), theme::DEFAULT_UI_SCALE_PERCENT);
+
+        // Ida y vuelta con un preset válido.
+        assert_eq!(save_ui_scale(&mut db, 120).unwrap(), 120);
+        assert_eq!(load_ui_scale(&db), 120);
+
+        // Un porcentaje fuera de rango se normaliza antes de guardarse.
+        save_ui_scale(&mut db, 5_000).unwrap();
+        assert_eq!(load_ui_scale(&db), theme::clamp_ui_scale_percent(5_000));
+
+        // Un valor corrupto en SQLite cae al default: el arranque no se rompe.
+        set_setting(&mut db, KEY_UI_SCALE, "no-numero").unwrap();
+        assert_eq!(load_ui_scale(&db), theme::DEFAULT_UI_SCALE_PERCENT);
+    }
 
     #[test]
     fn is_track_already_available_detects_downloaded_track() {

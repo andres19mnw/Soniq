@@ -344,7 +344,7 @@ impl SoniqApp {
                             div()
                                 .id(SharedString::from(format!("playlist-history-{index}")))
                                 .cursor_pointer()
-                                .text_size(px(10.5))
+                                .text_size(theme::ts(10.5))
                                 .text_color(theme::text_secondary())
                                 .hover(|style| style.text_color(theme::text()))
                                 .child(clip_url(&url))
@@ -411,7 +411,7 @@ impl SoniqApp {
                         div()
                             .flex_1()
                             .min_w(px(0.0))
-                            .text_size(px(11.5))
+                            .text_size(theme::ts(11.5))
                             .text_color(theme::error())
                             .whitespace_normal()
                             .child(error),
@@ -434,7 +434,7 @@ impl SoniqApp {
                     .child(svg_icon(icons::SYNC, 15.0, theme::accent()))
                     .child(
                         div()
-                            .text_size(px(12.0))
+                            .text_size(theme::ts(12.0))
                             .text_color(theme::text_secondary())
                             .child("Cargando playlist…"),
                     ),
@@ -472,8 +472,8 @@ impl SoniqApp {
                             .min_w(px(0.0))
                             .child(
                                 div()
-                                    .text_size(px(17.0))
-                                    .line_height(px(22.0))
+                                    .text_size(theme::ts(17.0))
+                                    .line_height(theme::lh(22.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme::text())
                                     .truncate()
@@ -485,7 +485,7 @@ impl SoniqApp {
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.5))
+                                    .text_size(theme::ts(11.5))
                                     .text_color(theme::text_secondary())
                                     .truncate()
                                     .child(uploader),
@@ -496,7 +496,7 @@ impl SoniqApp {
                                     .flex_row()
                                     .items_center()
                                     .gap(px(10.0))
-                                    .text_size(px(10.5))
+                                    .text_size(theme::ts(10.5))
                                     .text_color(theme::text_disabled())
                                     .child(format!("{total_tracks} pista(s)"))
                                     .child(duration),
@@ -524,7 +524,7 @@ impl SoniqApp {
                         .gap(px(2.0))
                         .child(
                             div()
-                                .text_size(px(12.5))
+                                .text_size(theme::ts(12.5))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme::text())
                                 .child(format!("{selected_count} pista(s) seleccionada(s)")),
@@ -657,7 +657,7 @@ impl SoniqApp {
                         .child(svg_icon(icons::MUSIC, 24.0, theme::text_disabled()))
                         .child(
                             div()
-                                .text_size(px(12.5))
+                                .text_size(theme::ts(12.5))
                                 .text_color(theme::text_secondary())
                                 .child("La playlist no tiene pistas"),
                         ),
@@ -687,7 +687,7 @@ impl SoniqApp {
                         .pt(px(4.0))
                         .child(
                             div()
-                                .text_size(px(10.5))
+                                .text_size(theme::ts(10.5))
                                 .text_color(theme::text_disabled())
                                 .child(format!(
                                     "Mostrando {showing_from}–{showing_to} de {}",
@@ -731,7 +731,7 @@ impl SoniqApp {
                                 ))
                                 .child(
                                     div()
-                                        .text_size(px(10.5))
+                                        .text_size(theme::ts(10.5))
                                         .text_color(theme::text_secondary())
                                         .child(format!("{} / {}", current_page + 1, total_pages)),
                                 )
@@ -766,7 +766,7 @@ impl SoniqApp {
                     .child(svg_icon(icons::PLAYLISTS, 28.0, theme::text_disabled()))
                     .child(
                         div()
-                            .text_size(px(13.5))
+                            .text_size(theme::ts(13.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme::text())
                             .child("Inspecciona una playlist de YouTube"),
@@ -903,7 +903,7 @@ fn render_playlist_track_row(
             div()
                 .w(px(34.0))
                 .flex_shrink_0()
-                .text_size(px(10.0))
+                .text_size(theme::ts(10.0))
                 .text_color(theme::text_disabled())
                 .whitespace_nowrap()
                 .child(format!("{position}.")),
@@ -918,7 +918,7 @@ fn render_playlist_track_row(
                 .min_w(px(0.0))
                 .child(
                     div()
-                        .text_size(px(12.0))
+                        .text_size(theme::ts(12.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme::text())
                         .truncate()
@@ -926,7 +926,7 @@ fn render_playlist_track_row(
                 )
                 .child(
                     div()
-                        .text_size(px(10.0))
+                        .text_size(theme::ts(10.0))
                         .text_color(theme::text_secondary())
                         .truncate()
                         .child(artist),
@@ -934,7 +934,7 @@ fn render_playlist_track_row(
         )
         .child(
             div()
-                .text_size(px(10.5))
+                .text_size(theme::ts(10.5))
                 .text_color(theme::text_secondary())
                 .whitespace_nowrap()
                 .child(duration),

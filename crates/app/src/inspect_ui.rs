@@ -20,7 +20,7 @@ use crate::metadata_ui::{
 };
 use crate::state::{self, BackgroundMessage, LogLevel};
 use crate::{
-    button, divider, format_minutes_seconds, hint, icon_button, section_label, svg_icon,
+    badge, button, format_minutes_seconds, hint, icon_button, section_label, svg_icon,
     ButtonKind, SoniqApp,
 };
 use crate::{download_ui, icons, theme};
@@ -119,14 +119,15 @@ impl SoniqApp {
     }
 
     fn remember_inspect_folder(&mut self, path: &str) {
+        // Comparte historial con Metadata para acceder rápido a las mismas rutas.
         let _ = downloads::add_recent(
             &self.db_path,
-            downloads::HISTORY_FOLDER_INSPECT,
+            downloads::HISTORY_FOLDER_METADATA,
             path,
             downloads::HISTORY_LIMIT_FOLDER,
         );
         self.inspect_recent_folders =
-            downloads::list_recent(&self.db_path, downloads::HISTORY_FOLDER_INSPECT)
+            downloads::list_recent(&self.db_path, downloads::HISTORY_FOLDER_METADATA)
                 .unwrap_or_default();
     }
 
@@ -137,9 +138,9 @@ impl SoniqApp {
     }
 
     pub(crate) fn remove_inspect_recent_folder(&mut self, path: &str, cx: &mut Context<Self>) {
-        let _ = downloads::remove_recent(&self.db_path, downloads::HISTORY_FOLDER_INSPECT, path);
+        let _ = downloads::remove_recent(&self.db_path, downloads::HISTORY_FOLDER_METADATA, path);
         self.inspect_recent_folders =
-            downloads::list_recent(&self.db_path, downloads::HISTORY_FOLDER_INSPECT)
+            downloads::list_recent(&self.db_path, downloads::HISTORY_FOLDER_METADATA)
                 .unwrap_or_default();
         cx.notify();
     }
@@ -167,74 +168,83 @@ impl SoniqApp {
         cx.notify();
     }
 
-    /// Selecciona un archivo limpiando el estado de lectura anterior y
-    /// lanzando la lectura en segundo plano.
-    fn inspect_select_file_keep_state(&mut self, index: usize, cx: &mut Context<Self>) {
-        self.inspect_selected_index = Some(index);
-        self.inspect_local = None;
-        self.inspect_local_error = None;
-        self.inspect_local_loading = true;
-        let path = self.inspect_files[index].path.clone();
-        state::spawn_inspect_read_local(path, self.tx.clone());
+    /// Inicia la pantalla de revisión a pantalla completa con las canciones
+    /// seleccionadas (misma precedencia que la cola de Metadata: selección
+    /// ordenada > selección > todos). Solo lectura: no toca disco ni `mtime`.
+    pub(crate) fn inspect_start_review(&mut self, cx: &mut Context<Self>) {
+        let indices = metadata_queue::queue_start_indices(
+            None,
+            &self.inspect_selected,
+            &self.inspect_ordered_selection,
+            self.inspect_files.len(),
+        );
+        if indices.is_empty() {
+            return;
+        }
+        self.inspect_review_order = indices;
+        self.inspect_review_pos = 0;
+        self.inspect_reviewing = true;
+        self.inspect_load_review_current();
         cx.notify();
     }
 
-    /// Avanza al siguiente archivo de la lista (Skip: solo memoria, no toca
-    /// archivo ni `mtime`).
-    pub(crate) fn inspect_skip_file(&mut self, cx: &mut Context<Self>) {
-        let ordered = self.inspect_ordered_indices();
-        let Some(current) = self.inspect_selected_index else {
-            return;
-        };
-        let position = ordered.iter().position(|index| *index == current);
-        let next = match position {
-            Some(pos) => ordered.get(pos + 1).copied(),
-            None => ordered.first().copied(),
-        };
-        match next {
-            Some(index) => self.inspect_select_file_keep_state(index, cx),
-            None => {
-                self.push_log(
-                    LogLevel::Info,
-                    "No hay más archivos que inspeccionar.".to_string(),
-                );
-                cx.notify();
-            }
-        }
+    /// Índice de archivo de la posición actual de la revisión.
+    fn inspect_review_current_index(&self) -> Option<usize> {
+        self.inspect_review_order
+            .get(self.inspect_review_pos)
+            .copied()
+            .filter(|index| *index < self.inspect_files.len())
     }
 
-    /// Vuelve al archivo anterior de la lista (solo memoria).
-    pub(crate) fn inspect_prev_file(&mut self, cx: &mut Context<Self>) {
-        let ordered = self.inspect_ordered_indices();
-        let Some(current) = self.inspect_selected_index else {
-            return;
-        };
-        let position = ordered.iter().position(|index| *index == current);
-        let prev = match position {
-            Some(pos) => pos.checked_sub(1).and_then(|p| ordered.get(p).copied()),
-            None => None,
-        };
-        match prev {
-            Some(index) => self.inspect_select_file_keep_state(index, cx),
-            None => {
-                self.push_log(
-                    LogLevel::Info,
-                    "No hay un archivo anterior.".to_string(),
-                );
-                cx.notify();
-            }
-        }
-    }
-
-    /// Reintenta la lectura local del archivo seleccionado tras un error.
-    pub(crate) fn inspect_retry_local_read(&mut self, cx: &mut Context<Self>) {
-        let Some(index) = self.inspect_selected_index else {
-            return;
-        };
+    /// Carga en segundo plano los tags y la portada de la canción actual de la
+    /// revisión, limpiando el estado de lectura anterior.
+    fn inspect_load_review_current(&mut self) {
+        self.inspect_local = None;
         self.inspect_local_error = None;
+        let Some(file_index) = self.inspect_review_current_index() else {
+            self.inspect_selected_index = None;
+            self.inspect_local_loading = false;
+            return;
+        };
+        self.inspect_selected_index = Some(file_index);
         self.inspect_local_loading = true;
-        let path = self.inspect_files[index].path.clone();
+        let path = self.inspect_files[file_index].path.clone();
         state::spawn_inspect_read_local(path, self.tx.clone());
+    }
+
+    /// Vuelve a la canción anterior del recorrido de revisión.
+    pub(crate) fn inspect_review_prev(&mut self, cx: &mut Context<Self>) {
+        if self.inspect_review_pos > 0 {
+            self.inspect_review_pos -= 1;
+            self.inspect_load_review_current();
+        }
+        cx.notify();
+    }
+
+    /// Avanza a la siguiente canción del recorrido de revisión.
+    pub(crate) fn inspect_review_next(&mut self, cx: &mut Context<Self>) {
+        if self.inspect_review_pos + 1 < self.inspect_review_order.len() {
+            self.inspect_review_pos += 1;
+            self.inspect_load_review_current();
+        }
+        cx.notify();
+    }
+
+    /// «Volver a archivos»: sale de la revisión conservando la selección y el
+    /// orden, igual que «Atrás» en la cola de Metadata.
+    pub(crate) fn inspect_review_back(&mut self, cx: &mut Context<Self>) {
+        self.inspect_reviewing = false;
+        self.inspect_selected_index = None;
+        self.inspect_local = None;
+        self.inspect_local_error = None;
+        self.inspect_local_loading = false;
+        cx.notify();
+    }
+
+    /// Reintenta la lectura local de la canción actual de la revisión tras un
+    /// error.
+    pub(crate) fn inspect_retry_local_read(&mut self, cx: &mut Context<Self>) {
+        self.inspect_load_review_current();
         cx.notify();
     }
 
@@ -264,8 +274,7 @@ impl SoniqApp {
 
     /// Arrastre de selección igual que Metadata: al pulsar una fila se alterna
     /// su selección (conservando el orden `#1, #2, …`) y se inicia el arrastre
-    /// con auto-scroll continuo. Además la fila queda seleccionada para
-    /// inspeccionar sus etiquetas al instante.
+    /// con auto-scroll continuo.
     pub(crate) fn inspect_begin_drag_select(
         &mut self,
         index: usize,
@@ -287,8 +296,6 @@ impl SoniqApp {
         self.inspect_drag_last = Some(index);
         self.inspect_drag_mouse_y = mouse_y;
         self.inspect_drag_origin_y = mouse_y;
-        // Inspect siempre selecciona el archivo para inspeccionarlo también.
-        self.inspect_select_file_keep_state(index, cx);
         self.inspect_start_autoscroll_loop(cx);
         cx.notify();
     }
@@ -698,12 +705,82 @@ impl SoniqApp {
     // -----------------------------------------------------------------------
 
     pub(crate) fn render_inspect(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let header = self.view_header(
-            "Inspect",
-            "Escanea una carpeta e inspecciona las etiquetas y la portada de cada canción. Solo lectura: sin red, sin escrituras."
-                .to_string(),
-            cx,
-        );
+        // Seguridad en render: si la revisión quedó sin orden válido (p. ej.
+        // por un escaneo nuevo), se vuelve a la lista de archivos.
+        if self.inspect_reviewing
+            && (self.inspect_review_order.is_empty()
+                || self.inspect_review_pos >= self.inspect_review_order.len())
+        {
+            self.inspect_reviewing = false;
+        }
+
+        // En revisión, la cabecera es la propia pantalla «Inspect Metadata»:
+        // título único (sin doble encabezado), chip ámbar «Solo lectura»,
+        // contador «Canción X de Y» y badge verde «Listo» (decorativo).
+        let header = if self.inspect_reviewing {
+            let total = self.inspect_review_order.len();
+            let pos = self.inspect_review_pos.min(total.saturating_sub(1));
+            div()
+                .flex()
+                .flex_row()
+                .items_start()
+                .justify_between()
+                .gap(px(16.0))
+                .px(px(24.0))
+                .pt(px(20.0))
+                .pb(px(14.0))
+                .flex_shrink_0()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .child(
+                            div()
+                                .text_size(theme::ts(23.0))
+                                .line_height(theme::lh(28.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::text())
+                                .child("Inspect Metadata"),
+                        )
+                        .child(
+                            div()
+                                .text_size(theme::ts(11.5))
+                                .line_height(theme::lh(16.0))
+                                .text_color(theme::text_secondary())
+                                .child("Revisa y edita los metadatos de tu archivo."),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .flex_shrink_0()
+                        .child(inspect_readonly_chip())
+                        .child(
+                            div()
+                                .text_size(theme::ts(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::text())
+                                .whitespace_nowrap()
+                                .child(format!("Canción {} de {}", pos + 1, total)),
+                        )
+                        .child(badge("Listo", crate::state::Tone::Success)),
+                )
+                .into_any_element()
+        } else {
+            self.view_header(
+                "Inspect",
+                "Escanea una carpeta e inspecciona las etiquetas y la portada de cada canción. Solo lectura: sin red, sin escrituras."
+                    .to_string(),
+                cx,
+            )
+            .into_any_element()
+        };
 
         // Sección superior scrolleable: tarjeta de carpeta, errores de
         // escaneo y estado vacío. La tarjeta de ARCHIVOS va fuera (hijo
@@ -723,8 +800,9 @@ impl SoniqApp {
         // "Expandir lista" oculta la tarjeta de carpeta (M3U, recientes,
         // escaneo) para que la lista ocupe toda la pantalla. Solo cuando HAY
         // archivos: sin archivos la tarjeta debe verse siempre, o el usuario
-        // queda sin forma de volver a escanear.
-        if !self.inspect_expanded || self.inspect_files.is_empty() {
+        // queda sin forma de volver a escanear. En revisión se oculta igual
+        // que en el paso de procesamiento de Metadata.
+        if (!self.inspect_reviewing && !self.inspect_expanded) || self.inspect_files.is_empty() {
             top = top.child(self.render_inspect_folder_card(cx));
         }
         if let Some(error) = &self.inspect_scan_error {
@@ -742,7 +820,7 @@ impl SoniqApp {
                     .child(svg_icon(icons::ALERT, 14.0, theme::error()))
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(theme::ts(11.5))
                             .text_color(theme::error())
                             .whitespace_normal()
                             .child(error.clone()),
@@ -764,7 +842,7 @@ impl SoniqApp {
                     .child(svg_icon(icons::SYNC, 15.0, theme::accent()))
                     .child(
                         div()
-                            .text_size(px(12.0))
+                            .text_size(theme::ts(12.0))
                             .text_color(theme::text_secondary())
                             .child("Escaneando carpeta…"),
                     ),
@@ -784,7 +862,7 @@ impl SoniqApp {
                     .child(svg_icon(icons::MUSIC, 28.0, theme::text_disabled()))
                     .child(
                         div()
-                            .text_size(px(13.5))
+                            .text_size(theme::ts(13.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme::text())
                             .child("Escanea una carpeta de audio"),
@@ -795,10 +873,19 @@ impl SoniqApp {
             );
         }
 
-        // La sección superior se expande solo cuando no hay tarjeta de lista
+        // La sección superior se expande solo cuando no hay tarjeta inferior
         // (si la hay, la tarjeta ocupa el espacio restante con su pie fijo).
+        // La tarjeta inferior es la lista de archivos o la revisión a pantalla
+        // completa, igual que el paso de procesamiento de Metadata.
         let has_files = !self.inspect_files.is_empty();
-        let top = if has_files {
+        let bottom_card: Option<Div> = if self.inspect_reviewing && has_files {
+            Some(self.render_inspect_review(cx))
+        } else if has_files {
+            Some(self.render_inspect_list(cx))
+        } else {
+            None
+        };
+        let top = if bottom_card.is_some() {
             top.flex_shrink_0().max_h(px(300.0))
         } else {
             top.flex_1()
@@ -812,40 +899,20 @@ impl SoniqApp {
             .w_full()
             .child(header)
             .child(top);
-        if has_files {
-            // Tarjeta de ARCHIVOS (idéntica a Metadata: lista scrolleable con
-            // pie fijo) + columna de detalle para inspeccionar rápido la
-            // canción seleccionada.
+        if let Some(card) = bottom_card {
+            // El envoltorio de la tarjeta debe ser una columna flex acotada
+            // (`flex_1` + `min_h(0)`) para que la tarjeta interior, también
+            // `flex_1`, ocupe el espacio restante y su pie quede fijo abajo.
             root = root.child(
                 div()
                     .flex()
-                    .flex_row()
-                    .gap(px(12.0))
+                    .flex_col()
                     .flex_1()
                     .min_h(px(0.0))
                     .w_full()
                     .px(px(24.0))
                     .pb(px(24.0))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .min_h(px(0.0))
-                            .child(self.render_inspect_list(cx)),
-                    )
-                    .child(
-                        div()
-                            .id("inspect-detail-scroll")
-                            .w(px(340.0))
-                            .flex_shrink_0()
-                            .flex()
-                            .flex_col()
-                            .min_h(px(0.0))
-                            .overflow_y_scroll()
-                            .child(self.render_inspect_detail(cx)),
-                    ),
+                    .child(card),
             );
         }
         root.into_any_element()
@@ -900,7 +967,7 @@ impl SoniqApp {
                         div()
                             .id(SharedString::from(format!("inspect-recent-folder-{index}")))
                             .cursor_pointer()
-                            .text_size(px(10.0))
+                            .text_size(theme::ts(10.0))
                             .text_color(theme::text_secondary())
                             .hover(|style| style.text_color(theme::text()))
                             .child(folder.clone())
@@ -1017,7 +1084,7 @@ impl SoniqApp {
                         div()
                             .flex_1()
                             .min_w(px(0.0))
-                            .text_size(px(11.0))
+                            .text_size(theme::ts(11.0))
                             .text_color(theme::text_secondary())
                             .truncate()
                             .child(m3u_summary),
@@ -1113,7 +1180,7 @@ impl SoniqApp {
                     .gap(px(8.0))
                     .child(
                         div()
-                            .text_size(px(11.0))
+                            .text_size(theme::ts(11.0))
                             .text_color(theme::text_secondary())
                             .truncate()
                             .child(format!(
@@ -1329,7 +1396,7 @@ impl SoniqApp {
             if some_selected {
                 selection_row = selection_row.child(
                     div()
-                        .text_size(px(10.5))
+                        .text_size(theme::ts(10.5))
                         .text_color(theme::text_secondary())
                         .child(format!("{selected_count} seleccionado(s)")),
                 );
@@ -1417,7 +1484,7 @@ impl SoniqApp {
                                 .justify_center()
                                 .rounded(px(10.0))
                                 .bg(theme::accent())
-                                .text_size(px(10.0))
+                                .text_size(theme::ts(10.0))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(theme::bg())
                                 .child(format!("#{position}")),
@@ -1447,7 +1514,7 @@ impl SoniqApp {
                         div()
                             .flex_1()
                             .min_w(px(0.0))
-                            .text_size(px(12.0))
+                            .text_size(theme::ts(12.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme::text())
                             .truncate()
@@ -1456,7 +1523,7 @@ impl SoniqApp {
                     .child(
                         div()
                             .flex_shrink_0()
-                            .text_size(px(10.5))
+                            .text_size(theme::ts(10.5))
                             .text_color(theme::text_secondary())
                             .whitespace_nowrap()
                             .child(format_file_size(file.size_bytes)),
@@ -1464,7 +1531,7 @@ impl SoniqApp {
                     .child(
                         div()
                             .flex_shrink_0()
-                            .text_size(px(10.5))
+                            .text_size(theme::ts(10.5))
                             .text_color(theme::text_secondary())
                             .whitespace_nowrap()
                             .child(format_list_date(file.mtime_ms)),
@@ -1521,7 +1588,7 @@ impl SoniqApp {
                     .gap(px(8.0))
                     .child(
                         div()
-                            .text_size(px(10.5))
+                            .text_size(theme::ts(10.5))
                             .text_color(theme::text_disabled())
                             .child(if ordered.is_empty() {
                                 format!("0 de {total}")
@@ -1548,7 +1615,7 @@ impl SoniqApp {
                                 ))
                                 .child(
                                     div()
-                                        .text_size(px(10.5))
+                                        .text_size(theme::ts(10.5))
                                         .text_color(theme::text_secondary())
                                         .child(format!("{} / {}", current_page + 1, total_pages)),
                                 )
@@ -1582,8 +1649,9 @@ impl SoniqApp {
                     ),
             );
 
-        // Barra de acciones: aplicar orden (selección / M3U) solo en memoria.
-        // A diferencia de Metadata no hay botón de procesar: Inspect no escribe.
+        // Barra de acciones: inspección a pantalla completa (equivalente al
+        // «Procesar» de Metadata, pero solo lectura) + aplicar orden solo en
+        // memoria (Inspect no escribe).
         let mut actions = div()
             .w_full()
             .flex()
@@ -1591,6 +1659,20 @@ impl SoniqApp {
             .flex_wrap()
             .items_center()
             .gap(px(8.0))
+            .child(button(
+                "inspect-start-review",
+                if some_selected {
+                    format!("Inspeccionar {selected_count} canción(es)")
+                } else {
+                    "Selecciona canciones para inspeccionar".to_string()
+                },
+                Some(icons::INSPECTOR),
+                ButtonKind::Primary,
+                !some_selected,
+                cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                    this.inspect_start_review(cx);
+                }),
+            ))
             .child(button(
                 "inspect-apply-order",
                 format!("Aplicar orden ({ordered_selection_count})"),
@@ -1615,7 +1697,7 @@ impl SoniqApp {
         }
         actions = actions.child(
             div()
-                .text_size(px(10.5))
+                .text_size(theme::ts(10.5))
                 .text_color(theme::text_disabled())
                 .child("Solo lectura: el orden y la selección quedan en memoria; no se escribe en disco."),
         );
@@ -1641,91 +1723,431 @@ impl SoniqApp {
         card.into()
     }
 
-    fn render_inspect_detail(&mut self, cx: &mut Context<Self>) -> Div {
+    /// Pantalla de revisión de una canción: tarjeta de archivo con barra de
+    /// progreso, grilla de tres tarjetas (portada, metadatos, letras) y pie
+    /// fijo de solo lectura con navegación. La cabecera la provee `render_inspect`.
+    fn render_inspect_review(&mut self, cx: &mut Context<Self>) -> Div {
+        let total = self.inspect_review_order.len();
+        let pos = self.inspect_review_pos.min(total.saturating_sub(1));
+        let file = self
+            .inspect_review_current_index()
+            .and_then(|index| self.inspect_files.get(index).cloned());
+
         let mut card = div()
             .w_full()
             .flex()
             .flex_col()
+            .gap(px(14.0))
+            .flex_1()
+            .min_h(px(0.0));
+
+        let Some(file) = file else {
+            return card.child(hint("No hay canciones que inspeccionar."));
+        };
+
+        // Tarjeta de archivo: nombre del archivo y barra de progreso del avance
+        // de la revisión (mismo mecanismo que antes, en tarjeta propia).
+        let progress = if total > 0 {
+            ((pos + 1) as f32 / total as f32 * 100.0).clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        let file_card = div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_center()
             .gap(px(10.0))
             .p(px(14.0))
             .rounded(px(theme::CONTAINER_RADIUS))
-            .bg(theme::elevated())
+            .bg(theme::surface())
             .border_1()
             .border_color(theme::border())
-            .child(section_label("ETIQUETAS (SOLO LECTURA)"));
+            .flex_shrink_0()
+            .child(svg_icon(icons::MUSIC, 15.0, theme::accent()))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .child(
+                        div()
+                            .text_size(theme::ts(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::text())
+                            .truncate()
+                            .child(file.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(4.0))
+                            .rounded(px(2.0))
+                            .bg(theme::elevated())
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(gpui::relative(progress / 100.0))
+                                    .rounded(px(2.0))
+                                    .bg(theme::accent()),
+                            ),
+                    ),
+            );
+        card = card.child(file_card);
 
-        let selected = self.inspect_selected_index;
-        let file = selected.and_then(|i| self.inspect_files.get(i).cloned());
+        // Cuerpo: columna scrolleable con la grilla de tres tarjetas, o estado
+        // de error/carga mientras se lee el archivo.
+        let local = self.inspect_local.clone();
 
-        // Barra de navegación del detalle: Anterior / Skip / reintentar.
-        let nav_row = div()
-            .flex()
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .gap(px(8.0))
-            .child(button(
-                "inspect-prev-file",
-                "Anterior",
-                None,
-                ButtonKind::Ghost,
-                selected.is_none(),
-                cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
-                    this.inspect_prev_file(cx);
-                }),
-            ))
-            .child(button(
-                "inspect-skip-file",
-                "Skip",
-                None,
-                ButtonKind::Secondary,
-                selected.is_none(),
-                cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
-                    this.inspect_skip_file(cx);
-                }),
-            ))
-            .child(div().flex_1())
-            .when_some(self.inspect_local_error.clone(), |el, error| {
-                el.child(button(
-                    "inspect-retry-read",
-                    format!("Reintentar ({error})"),
-                    Some(icons::SYNC),
-                    ButtonKind::Secondary,
-                    self.inspect_local_loading,
-                    cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
-                        this.inspect_retry_local_read(cx);
-                    }),
-                ))
-            });
-        card = card.child(nav_row);
+        let body = match &local {
+            Some(local) => {
+                let tags = &local.tags;
+                // La grilla ocupa todo el alto disponible: las tres tarjetas
+                // se estiran a la misma altura y reparten su contenido, en vez
+                // de quedar compactas arriba con un hueco muerto debajo.
+                let grid = div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(12.0))
+                    .w_full()
+                    .flex_1()
+                    .min_h(theme::sz(420.0));
 
-        let local = match &self.inspect_local {
-            Some(local) => local,
-            None => {
-                if let Some(error) = &self.inspect_local_error {
-                    card = card.child(
+                // Tarjeta 1: portada embebida + dimensiones/tamaño. Ocupa más
+                // ancho que la tarjeta de letras para dar protagonismo a la
+                // portada; metadatos se queda con el resto.
+                let mut cover_card = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .w(gpui::relative(0.32))
+                    .min_w(px(240.0))
+                    .max_w(px(560.0))
+                    .flex_shrink_0()
+                    .p(px(14.0))
+                    .rounded(px(theme::CONTAINER_RADIUS))
+                    .bg(theme::surface())
+                    .border_1()
+                    .border_color(theme::border())
+                    .child(inspect_card_title(icons::MUSIC, "Embedded cover"));
+                match &local.cover {
+                    Some(cover) => {
+                        let format =
+                            ImageFormat::from_mime_type(&cover.mime).unwrap_or(ImageFormat::Png);
+                        let image = Image::from_bytes(format, cover.data.clone());
+                        cover_card = cover_card
+                            .child(
+                                // Marco con esquinas curvas y `ObjectFit::Contain`:
+                                // la portada sale completa, sin recorte, y nunca
+                                // se desborda de la tarjeta.
+                                div()
+                                    .w_full()
+                                    .h(theme::sz(320.0))
+                                    .max_h(theme::sz(320.0))
+                                    .flex_shrink_0()
+                                    .rounded(px(10.0))
+                                    .bg(theme::elevated())
+                                    .border_1()
+                                    .border_color(theme::border())
+                                    .overflow_hidden()
+                                    .child(
+                                        img(ImageSource::Image(std::sync::Arc::new(image)))
+                                            .w_full()
+                                            .h_full()
+                                            .object_fit(ObjectFit::Contain),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_size(theme::ts(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme::text())
+                                            .child(format!("{} × {} px", cover.width, cover.height)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(theme::ts(10.0))
+                                            .text_color(theme::text_secondary())
+                                            .child(format!(
+                                                "{} · {}",
+                                                cover
+                                                    .format
+                                                    .as_deref()
+                                                    .unwrap_or("?")
+                                                    .to_uppercase(),
+                                                format_file_size(cover.size_bytes as u64)
+                                            )),
+                                    ),
+                            );
+                    }
+                    None => {
+                        cover_card = cover_card
+                            .child(
+                                div()
+                                    .w_full()
+                                    .h(theme::sz(320.0))
+                                    .max_h(theme::sz(320.0))
+                                    .flex_shrink_0()
+                                    .rounded(px(10.0))
+                                    .bg(theme::bg())
+                                    .border_1()
+                                    .border_color(theme::border())
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(svg_icon(icons::MUSIC, 32.0, theme::text_disabled())),
+                            )
+                            .child(
+                                div()
+                                    .text_size(theme::ts(10.5))
+                                    .text_color(theme::text_disabled())
+                                    .child("Sin portada embebida"),
+                            );
+                    }
+                }
+
+                // Pie de la tarjeta de portada: ficha técnica del archivo. Sirve
+                // para que la columna izquierda aproveche el alto completo en
+                // ventanas grandes en vez de dejar un hueco muerto.
+                let folder_label = file
+                    .path
+                    .parent()
+                    .map(|parent| parent.display().to_string())
+                    .unwrap_or_else(|| "–".to_string());
+                cover_card = cover_card
+                    .child(div().flex_1().min_h(px(0.0)))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .pt(px(10.0))
+                            .border_t_1()
+                            .border_color(theme::border())
+                            .child(inspect_detail_row("ARCHIVO", &file.name))
+                            .child(inspect_detail_row("CARPETA", &folder_label))
+                            .child(inspect_detail_row(
+                                "TAMAÑO",
+                                &format_file_size(file.size_bytes),
+                            ))
+                            .child(inspect_detail_row(
+                                "MODIFICADO",
+                                &format_list_date(file.mtime_ms),
+                            )),
+                    );
+
+                // Tarjeta 2: metadatos del archivo, en cajas de campo (título y
+                // artista a ancho completo; el resto, pares de dos columnas).
+                let mut metadata_card = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .p(px(14.0))
+                    .rounded(px(theme::CONTAINER_RADIUS))
+                    .bg(theme::surface())
+                    .border_1()
+                    .border_color(theme::border())
+                    .child(inspect_card_title(icons::FILE, "Metadatos del archivo"))
+                    .child(inspect_field_box(
+                        icons::MUSIC,
+                        "TÍTULO",
+                        &inspect_field_value(&tags.title),
+                    ))
+                    .child(inspect_field_box(
+                        icons::MUSIC,
+                        "ARTISTA",
+                        &inspect_field_value(&tags.artist),
+                    ))
+                    .child(
                         div()
                             .flex()
                             .flex_row()
-                            .items_center()
-                            .gap(px(6.0))
-                            .p(px(10.0))
-                            .rounded(px(theme::CONTROL_RADIUS))
-                            .bg(theme::error().opacity(0.10))
-                            .border_1()
-                            .border_color(theme::error().opacity(0.30))
-                            .child(svg_icon(icons::ALERT, 14.0, theme::error()))
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(theme::error())
-                                    .whitespace_normal()
-                                    .child(format!("No se pudo leer el archivo: {error}")),
-                            ),
+                            .gap(px(8.0))
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .child(inspect_field_box(
+                                icons::MUSIC,
+                                "ÁLBUM",
+                                &inspect_field_value(&tags.album),
+                            ))
+                            .child(inspect_field_box(
+                                icons::MUSIC,
+                                "ÁLBUM ARTISTA",
+                                &inspect_field_value(&tags.album_artist),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(8.0))
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .child(inspect_field_box(
+                                icons::MUSIC,
+                                "GÉNERO",
+                                &inspect_field_value(&tags.genre),
+                            ))
+                            .child(inspect_field_box(
+                                icons::MUSIC,
+                                "AÑO",
+                                &inspect_field_value(
+                                    &tags.year.map(|v| v.to_string()).unwrap_or_default(),
+                                ),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(8.0))
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .child(inspect_field_box(
+                                icons::MUSIC,
+                                "TRACK",
+                                &inspect_field_value(
+                                    &tags.track_number.map(|v| v.to_string()).unwrap_or_default(),
+                                ),
+                            ))
+                            .child(inspect_field_box(
+                                icons::MUSIC,
+                                "DISC",
+                                &inspect_field_value(
+                                    &tags.disc_number.map(|v| v.to_string()).unwrap_or_default(),
+                                ),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(8.0))
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .child(inspect_field_box(
+                                icons::MUSIC,
+                                "DURACIÓN",
+                                &duration_of(local.duration_ms),
+                            ))
+                            .child(inspect_field_box(
+                                icons::MUSIC,
+                                "ISRC",
+                                &inspect_field_value(&tags.isrc),
+                            )),
                     );
-                    return card;
+                if !tags.composer.is_empty() {
+                    metadata_card = metadata_card.child(inspect_field_box(
+                        icons::MUSIC,
+                        "COMPOSITOR",
+                        &inspect_field_value(&tags.composer),
+                    ));
                 }
-                card = card.child(
+
+                // Tarjeta 3: letras del archivo en bloque monoespaciado.
+                let lyrics_content = if tags.lyrics.is_empty() {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(6.0))
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .py(px(24.0))
+                        .child(svg_icon(icons::MUSIC, 22.0, theme::text_disabled()))
+                        .child(
+                            div()
+                                .text_size(theme::ts(10.5))
+                                .text_color(theme::text_disabled())
+                                .child("Sin letras"),
+                        )
+                } else {
+                    div()
+                        .text_size(theme::ts(10.5))
+                        .line_height(theme::lh(17.0))
+                        .font_family("Consolas")
+                        .text_color(theme::text())
+                        .whitespace_normal()
+                        .child(tags.lyrics.clone())
+                };
+                let lyrics_card = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .w(gpui::relative(0.22))
+                    .min_w(px(190.0))
+                    .flex_shrink_0()
+                    .p(px(14.0))
+                    .rounded(px(theme::CONTAINER_RADIUS))
+                    .bg(theme::surface())
+                    .border_1()
+                    .border_color(theme::border())
+                    .child(inspect_card_title(icons::FILE, "Letras LRC"))
+                    .child(
+                        // El bloque crece con la tarjeta: el texto LRC scrollea
+                        // dentro en vez de desbordar la tarjeta.
+                        div()
+                            .id("inspect-review-lyrics")
+                            .w_full()
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .p(px(12.0))
+                            .rounded(px(theme::CONTROL_RADIUS))
+                            .bg(theme::bg())
+                            .border_1()
+                            .border_color(theme::border())
+                            .overflow_y_scroll()
+                            .child(lyrics_content),
+                    );
+
+                grid.child(cover_card).child(metadata_card).child(lyrics_card)
+                    .into_any_element()
+            }
+            None => {
+                if let Some(error) = &self.inspect_local_error {
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .p(px(10.0))
+                        .rounded(px(theme::CONTROL_RADIUS))
+                        .bg(theme::error().opacity(0.10))
+                        .border_1()
+                        .border_color(theme::error().opacity(0.30))
+                        .child(svg_icon(icons::ALERT, 14.0, theme::error()))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .text_size(theme::ts(11.5))
+                                .text_color(theme::error())
+                                .whitespace_normal()
+                                .child(format!("No se pudo leer el archivo: {error}")),
+                        )
+                        .child(button(
+                            "inspect-retry-read",
+                            "Reintentar",
+                            Some(icons::SYNC),
+                            ButtonKind::Secondary,
+                            self.inspect_local_loading,
+                            cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                                this.inspect_retry_local_read(cx);
+                            }),
+                        ))
+                        .into_any_element()
+                } else {
                     div()
                         .flex()
                         .flex_col()
@@ -1733,233 +2155,91 @@ impl SoniqApp {
                         .gap(px(8.0))
                         .p(px(24.0))
                         .rounded(px(theme::CONTAINER_RADIUS))
-                        .bg(theme::bg())
+                        .bg(theme::surface())
                         .border_1()
                         .border_color(theme::border())
                         .child(svg_icon(icons::INSPECTOR, 24.0, theme::text_disabled()))
                         .child(
                             div()
-                                .text_size(px(12.0))
+                                .text_size(theme::ts(12.0))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme::text_secondary())
-                                .child(if self.inspect_local_loading {
-                                    "Leyendo etiquetas…".to_string()
-                                } else if let Some(f) = &file {
-                                    format!(
-                                        "Selecciona '{}' para inspeccionar sus tags.",
-                                        f.name
-                                    )
-                                } else {
-                                    "Selecciona un archivo de la lista para inspeccionar sus tags."
-                                        .to_string()
-                                }),
-                        ),
-                );
-                return card;
+                                .child("Leyendo etiquetas…"),
+                        )
+                        .into_any_element()
+                }
             }
         };
+        let body = div()
+            .id("inspect-review-body")
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .flex_1()
+            .min_h(px(0.0))
+            .overflow_y_scroll()
+            .child(body);
+        card = card.child(body);
 
-        // Portada embebida.
-        let cover_block = if let Some(cover) = &local.cover {
-            let format = ImageFormat::from_mime_type(&cover.mime).unwrap_or(ImageFormat::Png);
-            let image = Image::from_bytes(format, cover.data.clone());
-            div()
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap(px(6.0))
-                .child(
-                    img(ImageSource::Image(std::sync::Arc::new(image)))
-                        .size(px(88.0))
-                        .rounded(px(4.0))
-                        .object_fit(ObjectFit::Cover)
-                        .border_1()
-                        .border_color(theme::border()),
-                )
-                .child(
-                    div()
-                        .text_size(px(9.5))
-                        .text_color(theme::text_disabled())
-                        .whitespace_normal()
-                        .child(format!(
-                            "{} · {} · {}x{} · {} bytes",
-                            cover.mime,
-                            cover.format.as_deref().unwrap_or("?"),
-                            cover.width,
-                            cover.height,
-                            cover.size_bytes
-                        )),
-                )
-        } else {
-            div()
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap(px(6.0))
-                .child(svg_icon(icons::MUSIC, 32.0, theme::text_disabled()))
-                .child(
-                    div()
-                        .text_size(px(9.5))
-                        .text_color(theme::text_disabled())
-                        .child("Sin portada embebida"),
-                )
-        };
-
-        card = card.child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(10.0))
-                .child(
-                    div()
-                        .size(px(96.0))
-                        .rounded(px(6.0))
-                        .border_1()
-                        .border_color(theme::border())
-                        .bg(theme::bg())
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(cover_block),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .child(
-                            div()
-                                .text_size(px(11.5))
-                                .text_color(theme::text_secondary())
-                                .child(if local.cover.is_some() {
-                                    "Portada embebida"
-                                } else {
-                                    "Sin portada embebida"
-                                }),
-                        ),
-                ),
-        );
-
-        card = card.child(
-            div()
-                .flex()
-                .flex_row()
-                .flex_wrap()
-                .gap(px(10.0))
-                .child(field_row("Título", &local.tags.title))
-                .child(field_row("Artista", &local.tags.artist))
-                .child(field_row("Álbum", &local.tags.album))
-        );
-        card = card.child(
-            div()
-                .flex()
-                .flex_row()
-                .flex_wrap()
-                .gap(px(10.0))
-                .child(field_row("Álbum artista", &local.tags.album_artist))
-                .child(field_row("Género", &local.tags.genre))
-                .child(field_row(
-                    "Año",
-                    &local.tags.year.map(|v| v.to_string()).unwrap_or_default(),
-                ))
-                .child(field_row(
-                    "Track",
-                    &local.tags.track_number.map(|v| v.to_string()).unwrap_or_default(),
-                ))
-                .child(field_row(
-                    "Disc",
-                    &local.tags.disc_number.map(|v| v.to_string()).unwrap_or_default(),
-                ))
-        );
-        card = card.child(
-            div()
-                .flex()
-                .flex_row()
-                .flex_wrap()
-                .gap(px(10.0))
-                .child(field_row("ISRC", &local.tags.isrc))
-                .child(field_row("Compositor", &local.tags.composer))
-        );
-
-        // Duración y letras.
-        let duration = if local.duration_ms > 0 {
-            format_minutes_seconds(local.duration_ms)
-        } else {
-            "–".to_string()
-        };
-        card = card.child(
-            div()
-                .flex()
-                .flex_row()
-                .flex_wrap()
-                .gap(px(10.0))
-                .child(field_row("Duración", &duration))
-                .child(field_row(
-                    "Letras",
-                    &if local.tags.lyrics.is_empty() {
-                        "Sin letras".to_string()
-                    } else {
-                        format!("{} caracteres", local.tags.lyrics.len())
-                    },
-                )),
-        );
-
-        // Letras (si las hay).
-        if !local.tags.lyrics.is_empty() {
-            card = card.child(divider());
-            card = card.child(section_label("LETRAS"));
-            card = card.child(
+        // Pie fijo: nota de solo lectura + navigation prev/next, y un ghost
+        // para volver a la lista de archivos.
+        let footer = div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(10.0))
+            .p(px(10.0))
+            .rounded(px(theme::CONTAINER_RADIUS))
+            .bg(theme::surface())
+            .border_1()
+            .border_color(theme::border())
+            .flex_shrink_0()
+            .child(svg_icon(icons::INFO, 15.0, theme::text_secondary()))
+            .child(
                 div()
-                    .text_size(px(10.5))
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .text_size(theme::ts(10.5))
                     .text_color(theme::text_secondary())
                     .whitespace_normal()
-                    .child(local.tags.lyrics.clone()),
-            );
-        }
-
-        // Ruta y estado.
-        card = card.child(divider());
-        card = card.child(section_label("ARCHIVO"));
-        card = card.child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(4.0))
-                .child(field_row("Ruta", &path_display(&local.path)))
-                .child(field_row(
-                    "Tamaño",
-                    &format!(
-                        "{} bytes",
-                        local.path.metadata().map(|m| m.len()).unwrap_or(0)
+                    .child(
+                        "Vista de solo lectura. «Siguiente» avanza a la siguiente canción sin escribir en disco ni cambiar su fecha de modificación.",
                     ),
-                )),
-        );
-
-        // Nota de solo lectura.
-        card = card.child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .p(px(10.0))
-                .rounded(px(theme::CONTROL_RADIUS))
-                .bg(theme::accent_soft())
-                .border_1()
-                .border_color(theme::border())
-                .child(svg_icon(icons::INFO, 14.0, theme::text_secondary()))
-                .child(
-                    div()
-                        .text_size(px(10.5))
-                        .text_color(theme::text_secondary())
-                        .whitespace_normal()
-                        .child(
-                            "Solo lectura: no se modifica el archivo ni su mtime, y no se contactan proveedores.",
-                        ),
+            )
+            .child(
+                button(
+                    "inspect-review-back",
+                    "Volver a archivos",
+                    None,
+                    ButtonKind::Ghost,
+                    false,
+                    cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                        this.inspect_review_back(cx);
+                    }),
                 ),
-        );
-
+            )
+            .child(button(
+                "inspect-review-prev",
+                "Anterior",
+                None,
+                ButtonKind::Secondary,
+                pos == 0,
+                cx.listener(|this: &mut SoniqApp, _: &ClickEvent, _window, cx| {
+                    this.inspect_review_prev(cx);
+                }),
+            ))
+            .child(button(
+                "inspect-review-next",
+                "Siguiente",
+                None,
+                ButtonKind::Primary,
+                pos + 1 >= total,
+                cx.listener(|this: &mut SoniqApp, _: &ClickEvent, _window, cx| {
+                    this.inspect_review_next(cx);
+                }),
+            ));
+        card = card.child(footer);
         card
     }
 }
@@ -1971,36 +2251,133 @@ fn inspect_row_thumbnail(file: &AudioFileEntry) -> AnyElement {
     download_ui::thumbnail(None::<&str>, 32.0)
 }
 
-/// Fila de campo de solo lectura.
-fn field_row(label: &str, value: &str) -> Div {
+/// Chip ámbar «Solo lectura» de la cabecera de revisión (referencia de diseño:
+/// pill con icono de candado y fondo tintado, sin efectos neón).
+fn inspect_readonly_chip() -> Div {
     div()
         .flex()
-        .flex_col()
-        .gap(px(2.0))
+        .flex_row()
+        .items_center()
+        .gap(px(5.0))
+        .h(px(24.0))
+        .px(px(9.0))
+        .rounded(px(999.0))
+        .bg(theme::warning().opacity(0.12))
+        .border_1()
+        .border_color(theme::warning().opacity(0.25))
+        .text_size(theme::ts(10.5))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(theme::warning())
+        .whitespace_nowrap()
+        .flex_shrink_0()
+        .child(svg_icon(icons::WARNING, 12.0, theme::warning()))
+        .child("Solo lectura")
+}
+
+/// Título de tarjeta de la revisión: icono pequeño + texto de 12 px medio.
+fn inspect_card_title(icon: &'static [u8], title: &'static str) -> Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(7.0))
+        .child(svg_icon(icon, 14.0, theme::text_secondary()))
         .child(
             div()
-                .text_size(px(9.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme::text_disabled())
-                .child(label.to_uppercase()),
-        )
-        .child(
-            div()
-                .text_size(px(11.0))
+                .text_size(theme::ts(12.0))
+                .font_weight(FontWeight::MEDIUM)
                 .text_color(theme::text())
-                .whitespace_normal()
-                .truncate()
-                .child(if value.is_empty() {
-                    "–".to_string()
-                } else {
-                    value.to_string()
-                }),
+                .child(title),
         )
 }
 
-/// Texto de pantalla para una ruta.
-fn path_display(path: &Path) -> String {
-    path.to_string_lossy().into_owned()
+/// Caja de campo de solo lectura: etiqueta mayúscula con icono y valor, sobre
+/// superficie elevada con borde de 1 px (radio `CONTROL_RADIUS`).
+fn inspect_field_box(icon: &'static [u8], label: &'static str, value: &str) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .flex_1()
+        .min_w(px(0.0))
+        .p(px(10.0))
+        .rounded(px(theme::CONTROL_RADIUS))
+        .bg(theme::elevated())
+        .border_1()
+        .border_color(theme::border())
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(5.0))
+                .child(svg_icon(icon, 11.0, theme::text_disabled()))
+                .child(
+                    div()
+                        .text_size(theme::ts(9.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::text_disabled())
+                        .child(label),
+                ),
+        )
+        .child(
+            // El valor fluye a varias líneas (`whitespace_normal`); NO usar
+            // `.truncate()` aquí: en GPUI 0.2.2 `truncate()` redefine el
+            // `white_space` a `nowrap` + elipsis y colapsa el texto a "…"
+            // cuando el ancho disponible se estrecha (T6 del plan general).
+            div()
+                .text_size(theme::ts(11.0))
+                .line_height(theme::lh(16.0))
+                .text_color(theme::text())
+                .whitespace_normal()
+                .child(value.to_string()),
+        )
+}
+
+/// Fila compacta de la ficha del archivo: etiqueta corta + valor truncado.
+fn inspect_detail_row(label: &'static str, value: &str) -> Div {
+    div()
+        .w_full()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .child(
+            div()
+                .w(px(76.0))
+                .flex_shrink_0()
+                .text_size(theme::ts(9.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme::text_disabled())
+                .child(label),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .text_size(theme::ts(10.0))
+                .text_color(theme::text_secondary())
+                .truncate()
+                .child(value.to_string()),
+        )
+}
+
+/// Valor de un campo de metadatos; `–` si está vacío (mismo fallback que antes).
+fn inspect_field_value(value: &str) -> String {
+    if value.is_empty() {
+        "–".to_string()
+    } else {
+        value.to_string()
+    }
+}
+
+/// Duración en `m:ss`; `0` significa no disponible.
+fn duration_of(duration_ms: i64) -> String {
+    if duration_ms > 0 {
+        format_minutes_seconds(duration_ms)
+    } else {
+        "–".to_string()
+    }
 }
 
 /// Convierte una ruta en un `String`Owned para el mensaje.
@@ -2045,7 +2422,7 @@ impl SoniqApp {
                     .min_w(px(0.0))
                     .child(
                         div()
-                            .text_size(px(14.0))
+                            .text_size(theme::ts(14.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme::text())
                             .child("Elegir carpeta de audio"),
@@ -2053,7 +2430,7 @@ impl SoniqApp {
                     .child(
                         div()
                             .font_family("Consolas")
-                            .text_size(px(10.0))
+                            .text_size(theme::ts(10.0))
                             .text_color(theme::text_disabled())
                             .truncate()
                             .child(if path.is_empty() {
@@ -2100,7 +2477,7 @@ impl SoniqApp {
                     .bg(theme::error().opacity(0.10))
                     .border_1()
                     .border_color(theme::error().opacity(0.30))
-                    .text_size(px(11.5))
+                    .text_size(theme::ts(11.5))
                     .text_color(theme::error())
                     .whitespace_normal()
                     .child(error),
@@ -2133,7 +2510,7 @@ impl SoniqApp {
                         .border_1()
                         .border_color(theme::border())
                         .bg(theme::elevated())
-                        .text_size(px(12.0))
+                        .text_size(theme::ts(12.0))
                         .text_color(theme::text())
                         .cursor_pointer()
                         .hover(|style| style.border_color(theme::accent().opacity(0.45)))

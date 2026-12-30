@@ -522,7 +522,7 @@ impl SoniqApp {
                             div()
                                 .id(SharedString::from(format!("search-history-{index}")))
                                 .cursor_pointer()
-                                .text_size(px(10.5))
+                                .text_size(theme::ts(10.5))
                                 .text_color(theme::text_secondary())
                                 .hover(|style| style.text_color(theme::text()))
                                 .child(query)
@@ -593,7 +593,7 @@ impl SoniqApp {
                         div()
                             .flex_1()
                             .min_w(px(0.0))
-                            .text_size(px(11.5))
+                            .text_size(theme::ts(11.5))
                             .text_color(theme::error())
                             .whitespace_normal()
                             .child(error),
@@ -616,7 +616,7 @@ impl SoniqApp {
                     .child(svg_icon(icons::SYNC, 15.0, theme::accent()))
                     .child(
                         div()
-                            .text_size(px(12.0))
+                            .text_size(theme::ts(12.0))
                             .text_color(theme::text_secondary())
                             .child("Buscando en YouTubeâ€¦"),
                     ),
@@ -637,7 +637,7 @@ impl SoniqApp {
                         .child(svg_icon(icons::SEARCH, 26.0, theme::text_disabled()))
                         .child(
                             div()
-                                .text_size(px(13.0))
+                                .text_size(theme::ts(13.0))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme::text())
                                 .child("Sin resultados"),
@@ -691,8 +691,8 @@ impl SoniqApp {
                                     .min_w(px(0.0))
                                     .child(
                                         div()
-                                            .text_size(px(12.5))
-                                            .line_height(px(16.0))
+                                            .text_size(theme::ts(12.5))
+                                            .line_height(theme::lh(16.0))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(theme::text())
                                             .truncate()
@@ -700,8 +700,8 @@ impl SoniqApp {
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(10.5))
-                                            .line_height(px(14.0))
+                                            .text_size(theme::ts(10.5))
+                                            .line_height(theme::lh(14.0))
                                             .text_color(theme::text_secondary())
                                             .truncate()
                                             .child(artist),
@@ -709,7 +709,7 @@ impl SoniqApp {
                             )
                             .child(
                                 div()
-                                    .text_size(px(10.5))
+                                    .text_size(theme::ts(10.5))
                                     .text_color(theme::text_secondary())
                                     .whitespace_nowrap()
                                     .child(duration),
@@ -748,7 +748,7 @@ impl SoniqApp {
                     .child(svg_icon(icons::SEARCH, 28.0, theme::text_disabled()))
                     .child(
                         div()
-                            .text_size(px(13.5))
+                            .text_size(theme::ts(13.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme::text())
                             .child("Busca mÃºsica en YouTube"),
@@ -873,7 +873,7 @@ impl SoniqApp {
                         div()
                             .id(SharedString::from(format!("recent-folder-{index}")))
                             .cursor_pointer()
-                            .text_size(px(10.0))
+                            .text_size(theme::ts(10.0))
                             .text_color(theme::text_secondary())
                             .hover(|style| style.text_color(theme::text()))
                             .child(folder.clone())
@@ -913,7 +913,7 @@ impl SoniqApp {
                     .gap(px(2.0))
                     .child(
                         div()
-                            .text_size(px(12.5))
+                            .text_size(theme::ts(12.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme::text())
                             .truncate()
@@ -922,7 +922,7 @@ impl SoniqApp {
                     .child(
                         div()
                             .font_family("Consolas")
-                            .text_size(px(10.0))
+                            .text_size(theme::ts(10.0))
                             .text_color(theme::text_disabled())
                             .truncate()
                             .child(target_url),
@@ -1134,7 +1134,7 @@ impl SoniqApp {
                     .child(svg_icon(icons::DOWNLOAD, 24.0, theme::text_disabled()))
                     .child(
                         div()
-                            .text_size(px(12.5))
+                            .text_size(theme::ts(12.5))
                             .text_color(theme::text_secondary())
                             .child("No hay descargas completadas"),
                     ),
@@ -1211,7 +1211,7 @@ impl SoniqApp {
                     .min_w(px(0.0))
                     .child(
                         div()
-                            .text_size(px(14.0))
+                            .text_size(theme::ts(14.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme::text())
                             .child("Elegir carpeta"),
@@ -1219,7 +1219,7 @@ impl SoniqApp {
                     .child(
                         div()
                             .font_family("Consolas")
-                            .text_size(px(10.0))
+                            .text_size(theme::ts(10.0))
                             .text_color(theme::text_disabled())
                             .truncate()
                             .child(if path.is_empty() {
@@ -1258,7 +1258,7 @@ impl SoniqApp {
                     .bg(theme::error().opacity(0.10))
                     .border_1()
                     .border_color(theme::error().opacity(0.30))
-                    .text_size(px(11.5))
+                    .text_size(theme::ts(11.5))
                     .text_color(theme::error())
                     .whitespace_normal()
                     .child(error),
@@ -1291,7 +1291,7 @@ impl SoniqApp {
                         .border_1()
                         .border_color(theme::border())
                         .bg(theme::elevated())
-                        .text_size(px(12.0))
+                        .text_size(theme::ts(12.0))
                         .text_color(theme::text())
                         .cursor_pointer()
                         .hover(|style| style.border_color(theme::accent().opacity(0.45)))
@@ -1441,7 +1441,7 @@ pub(crate) fn option_chip(
         .flex_row()
         .items_center()
         .gap(px(5.0))
-        .h(px(26.0))
+        .h(theme::sz(26.0))
         .px(px(10.0))
         .rounded(px(theme::CONTROL_RADIUS))
         .border_1()
@@ -1455,7 +1455,7 @@ pub(crate) fn option_chip(
         } else {
             theme::elevated()
         })
-        .text_size(px(11.0))
+        .text_size(theme::ts(11.0))
         .font_weight(if selected {
             FontWeight::MEDIUM
         } else {
@@ -1645,7 +1645,7 @@ fn render_job_card(snapshot: &DownloadJobSnapshot, cx: &mut Context<SoniqApp>) -
                         .min_w(px(0.0))
                         .child(
                             div()
-                                .text_size(px(13.0))
+                                .text_size(theme::ts(13.0))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme::text())
                                 .truncate()
@@ -1653,7 +1653,7 @@ fn render_job_card(snapshot: &DownloadJobSnapshot, cx: &mut Context<SoniqApp>) -
                         )
                         .child(
                             div()
-                                .text_size(px(10.5))
+                                .text_size(theme::ts(10.5))
                                 .text_color(theme::text_secondary())
                                 .truncate()
                                 .child(message),
@@ -1669,7 +1669,7 @@ fn render_job_card(snapshot: &DownloadJobSnapshot, cx: &mut Context<SoniqApp>) -
         .flex_row()
         .items_center()
         .gap(px(10.0))
-        .text_size(px(10.5))
+        .text_size(theme::ts(10.5))
         .text_color(theme::text_secondary());
     if is_playlist {
         info_row = info_row.child(format!(
@@ -1703,14 +1703,14 @@ fn render_job_card(snapshot: &DownloadJobSnapshot, cx: &mut Context<SoniqApp>) -
                     .min_w(px(0.0))
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(theme::ts(11.5))
                             .text_color(theme::text())
                             .truncate()
                             .child(track.title.clone()),
                     )
                     .child(
                         div()
-                            .text_size(px(10.0))
+                            .text_size(theme::ts(10.0))
                             .text_color(theme::text_secondary())
                             .truncate()
                             .child(
@@ -1731,7 +1731,7 @@ fn render_job_card(snapshot: &DownloadJobSnapshot, cx: &mut Context<SoniqApp>) -
                     .child(progress_bar(song_percent, 4.0))
                     .child(
                         div()
-                            .text_size(px(9.5))
+                            .text_size(theme::ts(9.5))
                             .text_color(theme::text_disabled())
                             .child(format!("{song_percent:.0}%")),
                     ),
@@ -1743,7 +1743,7 @@ fn render_job_card(snapshot: &DownloadJobSnapshot, cx: &mut Context<SoniqApp>) -
     if let Some(error) = snapshot.error.clone() {
         card = card.child(
             div()
-                .text_size(px(10.5))
+                .text_size(theme::ts(10.5))
                 .text_color(theme::error())
                 .whitespace_normal()
                 .child(error),
@@ -1805,7 +1805,7 @@ fn render_history_row(
                 .min_w(px(0.0))
                 .child(
                     div()
-                        .text_size(px(12.0))
+                        .text_size(theme::ts(12.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme::text())
                         .truncate()
@@ -1813,7 +1813,7 @@ fn render_history_row(
                 )
                 .child(
                     div()
-                        .text_size(px(10.0))
+                        .text_size(theme::ts(10.0))
                         .text_color(theme::text_secondary())
                         .truncate()
                         .child(artist),
@@ -1821,7 +1821,7 @@ fn render_history_row(
                 .when(failed, |el| {
                     el.child(
                         div()
-                            .text_size(px(10.0))
+                            .text_size(theme::ts(10.0))
                             .text_color(theme::error())
                             .whitespace_normal()
                             .child(
@@ -1844,7 +1844,7 @@ fn render_history_row(
                         el.child(
                             div()
                                 .font_family("Consolas")
-                                .text_size(px(9.5))
+                                .text_size(theme::ts(9.5))
                                 .text_color(theme::text_disabled())
                                 .truncate()
                                 .child(path),
@@ -1862,14 +1862,14 @@ fn render_history_row(
                 .when(!duration.is_empty(), |el| {
                     el.child(
                         div()
-                            .text_size(px(10.0))
+                            .text_size(theme::ts(10.0))
                             .text_color(theme::text_secondary())
                             .child(duration),
                     )
                 })
                 .child(
                     div()
-                        .text_size(px(9.5))
+                        .text_size(theme::ts(9.5))
                         .text_color(theme::text_disabled())
                         .child(date),
                 ),
