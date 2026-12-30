@@ -19,6 +19,7 @@ pub mod metadata_queue;
 pub mod metadata_ui;
 mod net;
 pub mod playlist_ui;
+mod settings_persist;
 pub mod state;
 mod theme;
 
@@ -47,9 +48,8 @@ use soniq_downloader::{DownloadJobManager, DownloadJobSnapshot, PlaylistInfo, Se
 use soniq_m3u::M3uEntry;
 use soniq_storage::{
     load_app_settings, load_download_settings, load_metadata_settings, load_playlist_settings,
-    save_app_settings, save_download_settings, save_metadata_settings, save_playlist_settings,
-    set_setting, AppSettingsDto, Database, DownloadHistoryEntry, DownloadSettings,
-    MetadataSettings, PlaylistSettings, TrackRecord, KEY_COOKIES_CONFIGURED_AT, KEY_COOKIES_TXT,
+    AppSettingsDto, Database, DownloadHistoryEntry, DownloadSettings, MetadataSettings,
+    PlaylistSettings, TrackRecord, KEY_COOKIES_CONFIGURED_AT, KEY_COOKIES_TXT,
 };
 
 use state::{
@@ -2469,7 +2469,7 @@ impl SoniqApp {
     // --- Setters de Ajustes (chips de selección y steppers) ---
 
     fn set_download_quality_option(&mut self, quality: String, cx: &mut Context<Self>) {
-        self.download_settings.quality = quality.clone();
+        settings_persist::set_download_quality(&mut self.download_settings, &quality);
         let _ = self
             .settings_download_quality_input
             .update(cx, |input, cx| input.set_value(quality, cx));
@@ -2477,7 +2477,7 @@ impl SoniqApp {
     }
 
     fn set_download_container_option(&mut self, container: String, cx: &mut Context<Self>) {
-        self.download_settings.container = container.clone();
+        settings_persist::set_download_container(&mut self.download_settings, &container);
         let _ = self
             .settings_download_container_input
             .update(cx, |input, cx| input.set_value(container, cx));
@@ -2485,7 +2485,7 @@ impl SoniqApp {
     }
 
     fn set_playlist_quality_option(&mut self, quality: String, cx: &mut Context<Self>) {
-        self.playlist_settings.quality = quality.clone();
+        settings_persist::set_playlist_quality(&mut self.playlist_settings, &quality);
         let _ = self
             .settings_playlist_quality_input
             .update(cx, |input, cx| input.set_value(quality, cx));
@@ -2493,7 +2493,7 @@ impl SoniqApp {
     }
 
     fn set_playlist_container_option(&mut self, container: String, cx: &mut Context<Self>) {
-        self.playlist_settings.container = container.clone();
+        settings_persist::set_playlist_container(&mut self.playlist_settings, &container);
         let _ = self
             .settings_playlist_container_input
             .update(cx, |input, cx| input.set_value(container, cx));
@@ -2501,8 +2501,7 @@ impl SoniqApp {
     }
 
     fn bump_settings_retries(&mut self, delta: i64, cx: &mut Context<Self>) {
-        let next = (self.playlist_settings.retries as i64 + delta).clamp(0, 5);
-        self.playlist_settings.retries = next as u32;
+        let next = settings_persist::bump_playlist_retries(&mut self.playlist_settings, delta);
         let _ = self
             .settings_playlist_retries_input
             .update(cx, |input, cx| input.set_value(next.to_string(), cx));
@@ -2510,8 +2509,7 @@ impl SoniqApp {
     }
 
     fn bump_settings_auto_write_threshold(&mut self, delta: i64, cx: &mut Context<Self>) {
-        let next = (self.metadata_settings.auto_write_threshold + delta).clamp(0, 100);
-        self.metadata_settings.auto_write_threshold = next;
+        let next = settings_persist::bump_auto_write_threshold(&mut self.metadata_settings, delta);
         let _ = self
             .settings_metadata_auto_write_threshold_input
             .update(cx, |input, cx| input.set_value(next.to_string(), cx));
@@ -2519,10 +2517,13 @@ impl SoniqApp {
     }
 
     fn set_metadata_page_size_option(&mut self, size: u32, cx: &mut Context<Self>) {
-        self.metadata_page_size = size;
-        self.metadata_settings.files_per_page = size;
-        self.metadata_page = 0;
-        self.metadata_display_order = None;
+        settings_persist::set_metadata_page_size(
+            &mut self.metadata_settings,
+            &mut self.metadata_page_size,
+            &mut self.metadata_page,
+            &mut self.metadata_display_order,
+            size,
+        );
         let _ = self
             .metadata_page_size_input
             .update(cx, |input, cx| input.set_value(size.to_string(), cx));
@@ -2530,9 +2531,12 @@ impl SoniqApp {
     }
 
     fn set_playlist_page_size_option(&mut self, size: u32, cx: &mut Context<Self>) {
-        self.playlist_page_size = size;
-        self.playlist_settings.tracks_per_page = size;
-        self.playlist_page = 0;
+        settings_persist::set_playlist_page_size(
+            &mut self.playlist_settings,
+            &mut self.playlist_page_size,
+            &mut self.playlist_page,
+            size,
+        );
         let _ = self
             .playlist_page_size_input
             .update(cx, |input, cx| input.set_value(size.to_string(), cx));
@@ -2540,143 +2544,105 @@ impl SoniqApp {
     }
 
     fn save_settings(&mut self, cx: &mut Context<Self>) {
-        let dto = AppSettingsDto {
+        let draft = settings_persist::SettingsDraft {
             yt_dlp: self.yt_dlp_input.read(cx).value().trim().to_string(),
             ffmpeg: self.ffmpeg_input.read(cx).value().trim().to_string(),
             cookies_txt: self.cookies_input.read(cx).value().trim().to_string(),
             spotify_venv: self.spotify_input.read(cx).value().trim().to_string(),
-        };
-        let result = (|| -> Result<(DownloadSettings, PlaylistSettings, MetadataSettings), String> {
-            let mut db = Database::open(&self.db_path)
-                .map_err(|error| format!("no se pudo abrir la base de datos: {error}"))?;
-            save_app_settings(&mut db, &dto)
-                .map_err(|error| format!("no se pudieron guardar los ajustes: {error}"))?;
-            let threshold: i64 = self
+            match_threshold: self
                 .match_threshold_input
                 .read(cx)
                 .value()
                 .trim()
-                .parse()
-                .unwrap_or(state::DEFAULT_MATCH_THRESHOLD)
-                .clamp(0, 100);
-            state::save_match_threshold(&mut db, threshold)?;
-            self.match_threshold = threshold;
-
-            // --- Preferencias de descargas (Etapa Y8) ---
-            let downloads = DownloadSettings {
-                quality: self
-                    .settings_download_quality_input
-                    .read(cx)
-                    .value()
-                    .trim()
-                    .to_string(),
-                container: self
-                    .settings_download_container_input
-                    .read(cx)
-                    .value()
-                    .trim()
-                    .to_string(),
-                embed_thumbnail: self.settings_download_embed_thumbnail,
-                embed_metadata: self.settings_download_embed_metadata,
-            };
-            save_download_settings(&mut db, &downloads)
-                .map_err(|error| format!("no se pudieron guardar los ajustes de descarga: {error}"))?;
-
-            // --- Preferencias de playlists (Etapa Y8) ---
-            let retries: u32 = self
+                .to_string(),
+            download_quality: self
+                .settings_download_quality_input
+                .read(cx)
+                .value()
+                .trim()
+                .to_string(),
+            download_container: self
+                .settings_download_container_input
+                .read(cx)
+                .value()
+                .trim()
+                .to_string(),
+            download_embed_thumbnail: self.settings_download_embed_thumbnail,
+            download_embed_metadata: self.settings_download_embed_metadata,
+            playlist_quality: self
+                .settings_playlist_quality_input
+                .read(cx)
+                .value()
+                .trim()
+                .to_string(),
+            playlist_container: self
+                .settings_playlist_container_input
+                .read(cx)
+                .value()
+                .trim()
+                .to_string(),
+            playlist_embed_thumbnail: self.settings_playlist_embed_thumbnail,
+            playlist_embed_metadata: self.settings_playlist_embed_metadata,
+            playlist_skip_existing: self.settings_playlist_skip_existing,
+            playlist_retries: self
                 .settings_playlist_retries_input
                 .read(cx)
                 .value()
                 .trim()
-                .parse()
-                .unwrap_or(2)
-                .clamp(0, 5);
-            let tracks_per_page: u32 = self
+                .to_string(),
+            playlist_tracks_per_page: self
                 .playlist_page_size_input
                 .read(cx)
                 .value()
                 .trim()
-                .parse()
-                .unwrap_or(100)
-                .clamp(10, 1000);
-            let playlists = PlaylistSettings {
-                quality: self
-                    .settings_playlist_quality_input
-                    .read(cx)
-                    .value()
-                    .trim()
-                    .to_string(),
-                container: self
-                    .settings_playlist_container_input
-                    .read(cx)
-                    .value()
-                    .trim()
-                    .to_string(),
-                embed_thumbnail: self.settings_playlist_embed_thumbnail,
-                embed_metadata: self.settings_playlist_embed_metadata,
-                skip_existing: self.settings_playlist_skip_existing,
-                retries,
-                tracks_per_page,
-            };
-            save_playlist_settings(&mut db, &playlists)
-                .map_err(|error| format!("no se pudieron guardar los ajustes de playlist: {error}"))?;
-
-            // --- Preferencias de Metadata (Etapa Y8) ---
-            // El prefetch ya no usa delay ni count (lo limitante es el rate
-            // limiting por proveedor); se conservan los campos del struct por
-            // compatibilidad con la base de datos.
-            let files_per_page: u32 = self
+                .to_string(),
+            metadata_prefetch_delay_ms: self.metadata_settings.prefetch_delay_ms,
+            metadata_prefetch_count: self.metadata_settings.prefetch_count,
+            metadata_prefetch_lyrics: self.settings_metadata_prefetch_lyrics,
+            metadata_auto_write_enabled: self.settings_metadata_auto_write_enabled,
+            metadata_auto_write_threshold: self
+                .settings_metadata_auto_write_threshold_input
+                .read(cx)
+                .value()
+                .trim()
+                .to_string(),
+            metadata_files_per_page: self
                 .metadata_page_size_input
                 .read(cx)
                 .value()
                 .trim()
-                .parse()
-                .unwrap_or(100)
-                .clamp(25, 1000);
-            let metadata = MetadataSettings {
-                prefetch_delay_ms: 0,
-                prefetch_count: u32::MAX,
-                prefetch_lyrics: self.settings_metadata_prefetch_lyrics,
-                auto_write_enabled: self.settings_metadata_auto_write_enabled,
-                auto_write_threshold: self
-                    .settings_metadata_auto_write_threshold_input
-                    .read(cx)
-                    .value()
-                    .trim()
-                    .parse()
-                    .unwrap_or(80)
-                    .clamp(0, 100),
-                files_per_page,
-            };
-            save_metadata_settings(&mut db, &metadata)
-                .map_err(|error| format!("no se pudieron guardar los ajustes de metadata: {error}"))?;
-
-            Ok((downloads, playlists, metadata))
+                .to_string(),
+        };
+        let result = (|| -> Result<settings_persist::SavedSettings, String> {
+            let mut db = Database::open(&self.db_path)
+                .map_err(|error| format!("no se pudo abrir la base de datos: {error}"))?;
+            settings_persist::persist_settings(&mut db, &draft)
         })();
         match result {
-            Ok((downloads, playlists, metadata)) => {
-                let playlist_page_size = playlists.tracks_per_page;
-                let playlist_quality = playlists.quality.clone();
-                let playlist_container = playlists.container.clone();
-                let playlist_embed_thumbnail = playlists.embed_thumbnail;
-                let playlist_embed_metadata = playlists.embed_metadata;
-                let download_quality = downloads.quality.clone();
-                let download_container = downloads.container.clone();
-                let download_embed_thumbnail = downloads.embed_thumbnail;
-                let download_embed_metadata = downloads.embed_metadata;
-                self.settings = dto;
-                self.download_settings = downloads;
-                self.playlist_settings = playlists;
-                self.metadata_settings = metadata;
+            Ok(saved) => {
+                let playlist_page_size = saved.playlist.tracks_per_page;
+                let playlist_opt_quality = saved.playlist.quality.clone();
+                let playlist_opt_container = saved.playlist.container.clone();
+                let playlist_opt_embed_thumbnail = saved.playlist.embed_thumbnail;
+                let playlist_opt_embed_metadata = saved.playlist.embed_metadata;
+                let download_opt_quality = saved.download.quality.clone();
+                let download_opt_container = saved.download.container.clone();
+                let download_opt_embed_thumbnail = saved.download.embed_thumbnail;
+                let download_opt_embed_metadata = saved.download.embed_metadata;
+                self.settings = saved.app;
+                self.match_threshold = saved.match_threshold;
+                self.download_settings = saved.download;
+                self.playlist_settings = saved.playlist;
+                self.metadata_settings = saved.metadata;
                 self.playlist_page_size = playlist_page_size;
-                self.playlist_opt_quality = playlist_quality;
-                self.playlist_opt_container = playlist_container;
-                self.playlist_opt_embed_thumbnail = playlist_embed_thumbnail;
-                self.playlist_opt_embed_metadata = playlist_embed_metadata;
-                self.download_opt_quality = download_quality;
-                self.download_opt_container = download_container;
-                self.download_opt_embed_thumbnail = download_embed_thumbnail;
-                self.download_opt_embed_metadata = download_embed_metadata;
+                self.playlist_opt_quality = playlist_opt_quality;
+                self.playlist_opt_container = playlist_opt_container;
+                self.playlist_opt_embed_thumbnail = playlist_opt_embed_thumbnail;
+                self.playlist_opt_embed_metadata = playlist_opt_embed_metadata;
+                self.download_opt_quality = download_opt_quality;
+                self.download_opt_container = download_opt_container;
+                self.download_opt_embed_thumbnail = download_opt_embed_thumbnail;
+                self.download_opt_embed_metadata = download_opt_embed_metadata;
                 self.playlist_page_size_input.update(cx, |input, cx| {
                     input.set_value(playlist_page_size.to_string(), cx);
                 });
@@ -2794,18 +2760,7 @@ impl SoniqApp {
         let result = (|| -> Result<(), String> {
             let mut db = Database::open(&self.db_path)
                 .map_err(|error| format!("no se pudo abrir la base de datos: {error}"))?;
-            save_app_settings(&mut db, &self.settings)
-                .map_err(|error| format!("no se pudieron guardar las rutas: {error}"))?;
-            state::save_match_threshold(&mut db, default_threshold)
-                .map_err(|error| format!("no se pudo guardar el umbral: {error}"))?;
-            save_download_settings(&mut db, &self.download_settings)
-                .map_err(|error| format!("no se pudieron guardar las descargas: {error}"))?;
-            save_playlist_settings(&mut db, &self.playlist_settings)
-                .map_err(|error| format!("no se pudieron guardar las playlists: {error}"))?;
-            save_metadata_settings(&mut db, &self.metadata_settings)
-                .map_err(|error| format!("no se pudo guardar metadata: {error}"))?;
-            set_setting(&mut db, KEY_COOKIES_CONFIGURED_AT, "")
-                .map_err(|error| format!("no se pudo limpiar la fecha de cookies: {error}"))?;
+            settings_persist::reset_settings(&mut db)?;
             Ok(())
         })();
         match result {
