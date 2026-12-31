@@ -7,9 +7,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use gpui::{
-    div, img, prelude::*, px, AnyElement, ClickEvent, Context, Div, FontWeight, InteractiveElement,
-    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
-    ParentElement, SharedString, Styled,
+    div, img, prelude::*, px, AnyElement, ClickEvent, Context, Div, FontWeight, Image, ImageFormat,
+    ImageSource, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ObjectFit, ParentElement, SharedString, Styled,
 };
 use soniq_core::MatchCandidate;
 use soniq_m3u::M3uEntry;
@@ -1726,6 +1726,9 @@ impl SoniqApp {
                     } else {
                         entry.file_lyrics = lyrics;
                     }
+                    // La portada embebida se muestra en el panel multimedia
+                    // mientras el formulario no tenga una URL explícita.
+                    entry.file_cover = local.cover.clone();
                 }
                 Err(_) => {
                     if entry.manual_edit && entry.fields.is_none() {
@@ -3642,6 +3645,13 @@ impl SoniqApp {
         let clear_cover = self.metadata_clear_cover;
         let cover_modified = cover_value != baseline.cover_url.trim();
         let lyrics_modified = current.lyrics != baseline.lyrics;
+        // En edición manual el archivo puede traer portada embebida; se muestra
+        // mientras no haya una URL explícita en el formulario.
+        let file_cover = if cover_value.is_empty() && !clear_cover {
+            entry.file_cover.as_ref()
+        } else {
+            None
+        };
 
         // -----------------------------------------------------------------
         // Columna izquierda: Multimedia & Portadas
@@ -3660,6 +3670,8 @@ impl SoniqApp {
                 Some(cover_value.as_str()),
                 200.0 * theme::ui_scale(),
             ));
+        } else if let Some(cover) = file_cover {
+            cover_section = cover_section.child(embedded_cover_preview(cover, 200.0));
         } else {
             cover_section = cover_section.child(cover_preview(
                 None,
@@ -3680,13 +3692,23 @@ impl SoniqApp {
                 info_parts.push(format!("{resolution} px"));
             }
         }
+        let embedded = file_cover.map(|cover| {
+            format!("{} × {} px", cover.width, cover.height)
+        });
+        if let Some(dimension) = embedded {
+            info_parts.push(dimension);
+        }
         if !ext.is_empty() {
             info_parts.push(ext);
         }
         let caption = if clear_cover {
             "Portada: se quitará al escribir".to_string()
         } else if cover_value.is_empty() {
-            "Sin portada".to_string()
+            if file_cover.is_some() {
+                "Portada embebida del archivo".to_string()
+            } else {
+                "Sin portada".to_string()
+            }
         } else if info_parts.is_empty() {
             "Portada actual".to_string()
         } else {
@@ -4573,6 +4595,32 @@ fn cover_preview(url: Option<&str>, size: f32) -> Div {
                         .object_fit(ObjectFit::Contain),
                 )
             },
+        )
+}
+
+/// Portada embebida de un archivo (bytes + data URL), sin recorte y con
+/// esquinas curvas, igual que [`cover_preview`]. Se decodifica el mime como
+/// imagen real (misma ruta que Inspect y el modal de revisión), porque GPUI
+/// no renderiza data URLs.
+fn embedded_cover_preview(cover: &soniq_metadata::EmbeddedCover, size: f32) -> Div {
+    let format = ImageFormat::from_mime_type(&cover.mime).unwrap_or(ImageFormat::Png);
+    let image = Image::from_bytes(format, cover.data.clone());
+    div()
+        .size(px(size))
+        .flex_shrink_0()
+        .rounded(px(10.0))
+        .overflow_hidden()
+        .bg(theme::elevated())
+        .border_1()
+        .border_color(theme::border())
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            img(ImageSource::Image(std::sync::Arc::new(image)))
+                .w_full()
+                .h_full()
+                .object_fit(ObjectFit::Contain),
         )
 }
 

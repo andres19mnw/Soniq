@@ -275,6 +275,9 @@ pub struct MetadataQueueEntry {
     pub lyrics: Option<String>,
     pub lyrics_provider: Option<String>,
     pub file_lyrics: Option<String>,
+    /// Portada embebida del archivo (en edición manual se muestra en el panel
+    /// multimedia mientras no haya un `cover_url` explícito).
+    pub file_cover: Option<soniq_metadata::EmbeddedCover>,
     pub error: Option<String>,
     pub manual_edit: bool,
     pub auto_lyrics_status: AutoLyricsStatus,
@@ -296,6 +299,7 @@ impl MetadataQueueEntry {
             lyrics: None,
             lyrics_provider: None,
             file_lyrics: None,
+            file_cover: None,
             error: None,
             manual_edit: false,
             auto_lyrics_status: AutoLyricsStatus::Idle,
@@ -657,6 +661,7 @@ impl MetadataQueue {
                 current.lyrics = None;
                 current.lyrics_provider = None;
                 current.file_lyrics = None;
+                current.file_cover = None;
                 current.auto_lyrics_status = AutoLyricsStatus::Idle;
                 current.prepared_lyrics = None;
                 current.prepared_lyrics_provider = None;

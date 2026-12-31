@@ -1832,86 +1832,89 @@ impl SoniqApp {
                     .border_1()
                     .border_color(theme::border())
                     .child(inspect_card_title(icons::MUSIC, "Embedded cover"));
-                match &local.cover {
-                    Some(cover) => {
-                        let format =
-                            ImageFormat::from_mime_type(&cover.mime).unwrap_or(ImageFormat::Png);
-                        let image = Image::from_bytes(format, cover.data.clone());
-                        cover_card = cover_card
-                            .child(
-                                // Marco con esquinas curvas y `ObjectFit::Contain`:
-                                // la portada sale completa, sin recorte, y nunca
-                                // se desborda de la tarjeta.
-                                div()
-                                    .w_full()
-                                    .h(theme::sz(320.0))
-                                    .max_h(theme::sz(320.0))
-                                    .flex_shrink_0()
-                                    .rounded(px(10.0))
-                                    .bg(theme::elevated())
-                                    .border_1()
-                                    .border_color(theme::border())
-                                    .overflow_hidden()
-                                    .child(
+                let embedded_label = local.cover.as_ref().map(|cover| {
+                    let dimension = format!("{} × {} px", cover.width, cover.height);
+                    let details = format!(
+                        "{} · {}",
+                        cover
+                            .format
+                            .as_deref()
+                            .unwrap_or("?")
+                            .to_uppercase(),
+                        format_file_size(cover.size_bytes as u64)
+                    );
+                    (dimension, details)
+                });
+                let has_cover = local.cover.is_some();
+                cover_card = cover_card
+                    .child(
+                        // Marco con esquinas curvas y `ObjectFit::Contain`: la
+                        // portada sale completa, sin recorte, y nunca se
+                        // desborda de la tarjeta.
+                        div()
+                            .w_full()
+                            .h(theme::sz(320.0))
+                            .max_h(theme::sz(320.0))
+                            .flex_shrink_0()
+                            .rounded(px(10.0))
+                            .bg(theme::elevated())
+                            .border_1()
+                            .border_color(theme::border())
+                            .overflow_hidden()
+                            .when_some(
+                                local.cover.as_ref(),
+                                |frame, cover| {
+                                    let format = ImageFormat::from_mime_type(&cover.mime)
+                                        .unwrap_or(ImageFormat::Png);
+                                    let image =
+                                        Image::from_bytes(format, cover.data.clone());
+                                    frame.child(
                                         img(ImageSource::Image(std::sync::Arc::new(image)))
                                             .w_full()
                                             .h_full()
                                             .object_fit(ObjectFit::Contain),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.0))
-                                    .child(
-                                        div()
-                                            .text_size(theme::ts(11.5))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(theme::text())
-                                            .child(format!("{} × {} px", cover.width, cover.height)),
                                     )
-                                    .child(
-                                        div()
-                                            .text_size(theme::ts(10.0))
-                                            .text_color(theme::text_secondary())
-                                            .child(format!(
-                                                "{} · {}",
-                                                cover
-                                                    .format
-                                                    .as_deref()
-                                                    .unwrap_or("?")
-                                                    .to_uppercase(),
-                                                format_file_size(cover.size_bytes as u64)
-                                            )),
-                                    ),
-                            );
-                    }
-                    None => {
-                        cover_card = cover_card
-                            .child(
-                                div()
-                                    .w_full()
-                                    .h(theme::sz(320.0))
-                                    .max_h(theme::sz(320.0))
-                                    .flex_shrink_0()
-                                    .rounded(px(10.0))
-                                    .bg(theme::bg())
-                                    .border_1()
-                                    .border_color(theme::border())
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(svg_icon(icons::MUSIC, 32.0, theme::text_disabled())),
+                                },
                             )
-                            .child(
-                                div()
-                                    .text_size(theme::ts(10.5))
-                                    .text_color(theme::text_disabled())
-                                    .child("Sin portada embebida"),
-                            );
-                    }
-                }
+                            .when(!has_cover, |frame| {
+                                frame
+                                    .bg(theme::bg())
+                                    .child(svg_icon(icons::MUSIC, 32.0, theme::text_disabled()))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .when_some(
+                                embedded_label,
+                                |column, (dimension, details)| {
+                                    column
+                                        .child(
+                                            div()
+                                                .text_size(theme::ts(11.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme::text())
+                                                .child(dimension),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(theme::ts(10.0))
+                                                .text_color(theme::text_secondary())
+                                                .child(details),
+                                        )
+                                },
+                            )
+                            .when(!has_cover, |column| {
+                                column.child(
+                                    div()
+                                        .text_size(theme::ts(10.5))
+                                        .text_color(theme::text_disabled())
+                                        .child("Sin portada embebida"),
+                                )
+                            }),
+                    );
 
                 // Pie de la tarjeta de portada: ficha técnica del archivo. Sirve
                 // para que la columna izquierda aproveche el alto completo en
