@@ -30,7 +30,6 @@ Por defecto usa `soniq.db` en el directorio de ejecución; la variable `SONIQ_DB
 | [`STAGES_RUST.md`](STAGES_RUST.md) | Plan por etapas y criterios de aceptación (etapas 0–8). |
 | [`STAGES_YTDL_PARITY_RUST.md`](STAGES_YTDL_PARITY_RUST.md) | Plan por etapas de paridad con YouTube Downloader (Y1–Y9). |
 | [`RUST_MIGRATION_CONTEXT.md`](RUST_MIGRATION_CONTEXT.md) | Contexto de paridad heredado (solo consulta). |
-| [`HALLAZGOS_REVISION.md`](HALLAZGOS_REVISION.md) | Hallazgos menores detectados en la revisión etapa por etapa. |
 
 ## Corpus de paridad (Etapa 0)
 
