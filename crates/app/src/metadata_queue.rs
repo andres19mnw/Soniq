@@ -481,6 +481,37 @@ pub enum AutoLyricsAction {
     },
 }
 
+/// Avance de la búsqueda de candidatos en proveedores para la cola actual.
+///
+/// `completed` cuenta canciones cuyo análisis ya terminó (con o sin
+/// candidatos); `in_flight` son las que están consultando proveedores ahora.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProviderSearchProgress {
+    pub completed: usize,
+    pub total: usize,
+    pub in_flight: usize,
+}
+
+impl ProviderSearchProgress {
+    /// Porcentaje completado en el rango `0..=100`.
+    pub fn percent(&self) -> f32 {
+        if self.total == 0 {
+            0.0
+        } else {
+            (self.completed as f32 / self.total as f32 * 100.0).clamp(0.0, 100.0)
+        }
+    }
+
+    /// Texto en vivo mostrado en `Logs`.
+    pub fn label(&self) -> String {
+        let noun = if self.total == 1 { "canción" } else { "canciones" };
+        format!(
+            "Buscando en proveedores: {} de {} {}",
+            self.completed, self.total, noun
+        )
+    }
+}
+
 /// Cola de procesamiento de archivos.
 #[derive(Debug, Clone, Default)]
 pub struct MetadataQueue {
@@ -721,6 +752,35 @@ impl MetadataQueue {
             Some(candidate_index) => AutoWriteDecision::Write { candidate_index },
             None => AutoWriteDecision::Defer,
         }
+    }
+
+    /// Avance de la búsqueda en proveedores de la cola, para mostrarlo en vivo
+    /// en `Logs`. Devuelve `None` si no hay cola activa o ya se analizaron
+    /// todas las canciones (no queda nada `Pending`/`Analyzing`).
+    pub fn provider_search_progress(&self) -> Option<ProviderSearchProgress> {
+        if !self.is_active() || self.is_done() {
+            return None;
+        }
+        let total = self.entries.len();
+        let in_flight = self
+            .entries
+            .iter()
+            .filter(|entry| entry.status == QueueEntryStatus::Analyzing)
+            .count();
+        let pending = self
+            .entries
+            .iter()
+            .filter(|entry| entry.status == QueueEntryStatus::Pending)
+            .count();
+        if in_flight == 0 && pending == 0 {
+            return None;
+        }
+        let completed = total.saturating_sub(in_flight + pending);
+        Some(ProviderSearchProgress {
+            completed,
+            total,
+            in_flight,
+        })
     }
 
     /// Primer índice posterior al actual con estado `Pending`, usado por el
@@ -1290,6 +1350,61 @@ mod tests {
         done.entries[0].status = QueueEntryStatus::Completed;
         assert!(done.is_done());
         assert_eq!(done.next_prefetch_index(), None);
+    }
+
+    #[test]
+    fn progreso_busqueda_proveedores_cuenta_pendientes_y_en_vuelo() {
+        let mut queue = MetadataQueue::new();
+        assert_eq!(queue.provider_search_progress(), None);
+
+        queue.start(
+            (0..5)
+                .map(|i| entry(&format!("{i}.mp3"), 1, 1, 1))
+                .collect(),
+        );
+        // Recién iniciada: todo pendiente.
+        assert_eq!(
+            queue.provider_search_progress(),
+            Some(ProviderSearchProgress {
+                completed: 0,
+                total: 5,
+                in_flight: 0,
+            })
+        );
+        queue.entries[0].status = QueueEntryStatus::Analyzing;
+        queue.entries[1].status = QueueEntryStatus::Analyzing;
+        assert_eq!(
+            queue.provider_search_progress().unwrap().label(),
+            "Buscando en proveedores: 0 de 5 canciones"
+        );
+
+        // Terminan 2 (una con error de análisis), quedan 2 en vuelo y 1 pendiente.
+        queue.entries[0].status = QueueEntryStatus::Ready;
+        queue.entries[2].status = QueueEntryStatus::Error;
+        queue.entries[3].status = QueueEntryStatus::Analyzing;
+        let progress = queue.provider_search_progress().unwrap();
+        assert_eq!(progress.completed, 2);
+        assert_eq!(progress.in_flight, 2);
+        assert_eq!(progress.label(), "Buscando en proveedores: 2 de 5 canciones");
+
+        // Cuando todas las canciones ya fueron analizadas no hay búsqueda en curso.
+        queue.entries[1].status = QueueEntryStatus::Ready;
+        queue.entries[3].status = QueueEntryStatus::Ready;
+        queue.entries[4].status = QueueEntryStatus::Ready;
+        assert_eq!(queue.provider_search_progress(), None);
+    }
+
+    #[test]
+    fn progreso_busqueda_proveedores_singular_y_cola_vacia() {
+        let mut queue = MetadataQueue::new();
+        queue.start(vec![entry("unica.mp3", 1, 1, 1)]);
+        queue.entries[0].status = QueueEntryStatus::Analyzing;
+        assert_eq!(
+            queue.provider_search_progress().unwrap().label(),
+            "Buscando en proveedores: 0 de 1 canción"
+        );
+        queue.entries[0].status = QueueEntryStatus::Completed;
+        assert_eq!(queue.provider_search_progress(), None);
     }
 
     #[test]
