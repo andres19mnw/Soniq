@@ -21,7 +21,7 @@ use crate::downloads::{
 };
 use crate::metadata_queue::{
     self, AutoLyricsAction, AutoLyricsStatus, AutoWriteDecision, FileSortBy, MetadataFields,
-    MetadataQueueEntry, QueueEntryStatus, SortDir,
+    MetadataQueueEntry, ProviderSearchProgress, QueueEntryStatus, SortDir,
 };
 use crate::state::{
     self, BackgroundMessage, LogLevel, MetadataAnalysisOrigin, MetadataLyricsKind,
@@ -760,6 +760,18 @@ impl SoniqApp {
         self.metadata_auto_writing = false;
         self.metadata_expanded_candidate = None;
         self.metadata_after_queue_advance(cx);
+        if let Some(progress) = self.metadata_queue.provider_search_progress() {
+            let prefetch_concurrency = self.metadata_settings.prefetch_concurrency.clamp(1, 10);
+            self.push_log(
+                LogLevel::Info,
+                format!(
+                    "{} · {} en curso · prefetch en paralelo: {}",
+                    progress.label(),
+                    progress.in_flight,
+                    prefetch_concurrency
+                ),
+            );
+        }
     }
 
     pub(crate) fn metadata_after_queue_advance(&mut self, cx: &mut Context<Self>) {
@@ -819,7 +831,6 @@ impl SoniqApp {
             entry.file.path,
             None,
             MetadataAnalysisOrigin::Initial,
-            false,
             self.tx.clone(),
         );
         cx.notify();
@@ -838,48 +849,54 @@ impl SoniqApp {
             entry.file.path,
             Some(overrides),
             MetadataAnalysisOrigin::Rescan,
-            false,
             self.tx.clone(),
         );
         cx.notify();
     }
 
     /// Efectos automáticos de la entrada actual: auto-letras y auto-write.
+    ///
+    /// Las letras se consultan aquí, después de la búsqueda de metadatos y
+    /// solo para la canción actual cuyo mejor candidato supera el umbral
+    /// configurado; nunca bloquean el pool de prefetch.
     pub(crate) fn metadata_run_current_effects(&mut self, cx: &mut Context<Self>) {
         if !self.metadata_queue.is_active() || self.metadata_queue.is_done() {
             return;
         }
-        match self.metadata_queue.auto_lyrics_action() {
-            AutoLyricsAction::None => {}
-            AutoLyricsAction::MarkNotFound => {
-                if let Some(entry) = self.metadata_queue.current_mut() {
-                    entry.auto_lyrics_status = AutoLyricsStatus::NotFound;
+        if self.metadata_settings.prefetch_lyrics {
+            let threshold_pct = self.metadata_settings.auto_write_threshold as f64;
+            match self.metadata_queue.auto_lyrics_action(threshold_pct) {
+                AutoLyricsAction::None => {}
+                AutoLyricsAction::MarkNotFound => {
+                    if let Some(entry) = self.metadata_queue.current_mut() {
+                        entry.auto_lyrics_status = AutoLyricsStatus::NotFound;
+                    }
                 }
-            }
-            AutoLyricsAction::Fetch {
-                title,
-                artist,
-                duration_ms,
-            } => {
-                let Some(entry) = self.metadata_queue.current().cloned() else {
-                    return;
-                };
-                let isrc = metadata_queue::best_confidence_index(&entry.matches)
-                    .and_then(|index| entry.matches.get(index))
-                    .and_then(|candidate| candidate.isrc.clone());
-                if let Some(current) = self.metadata_queue.current_mut() {
-                    current.auto_lyrics_status = AutoLyricsStatus::Loading;
-                }
-                state::spawn_metadata_lyrics(
-                    self.db_path.clone(),
-                    entry.file.path,
+                AutoLyricsAction::Fetch {
                     title,
                     artist,
                     duration_ms,
-                    isrc,
-                    MetadataLyricsKind::AutoInitial,
-                    self.tx.clone(),
-                );
+                } => {
+                    let Some(entry) = self.metadata_queue.current().cloned() else {
+                        return;
+                    };
+                    let isrc = metadata_queue::best_confidence_index(&entry.matches)
+                        .and_then(|index| entry.matches.get(index))
+                        .and_then(|candidate| candidate.isrc.clone());
+                    if let Some(current) = self.metadata_queue.current_mut() {
+                        current.auto_lyrics_status = AutoLyricsStatus::Loading;
+                    }
+                    state::spawn_metadata_lyrics(
+                        self.db_path.clone(),
+                        entry.file.path,
+                        title,
+                        artist,
+                        duration_ms,
+                        isrc,
+                        MetadataLyricsKind::AutoInitial,
+                        self.tx.clone(),
+                    );
+                }
             }
         }
         self.metadata_maybe_auto_write(cx);
@@ -896,7 +913,6 @@ impl SoniqApp {
         if !self.metadata_queue.is_active() || self.metadata_queue.is_done() {
             return;
         }
-        let prefetch_lyrics = self.metadata_settings.prefetch_lyrics;
         let max_concurrency = self.metadata_settings.prefetch_concurrency.clamp(1, 10) as usize;
         let mut launched = false;
         while self.metadata_prefetch_in_flight.len() < max_concurrency {
@@ -916,7 +932,6 @@ impl SoniqApp {
                 path,
                 None,
                 MetadataAnalysisOrigin::Prefetch,
-                prefetch_lyrics,
                 self.tx.clone(),
             );
             launched = true;
@@ -1381,7 +1396,6 @@ impl SoniqApp {
         path: PathBuf,
         origin: MetadataAnalysisOrigin,
         result: Result<soniq_metadata::AnalysisResult, String>,
-        prefetched_lyrics: Option<Result<(String, String), String>>,
         cx: &mut Context<Self>,
     ) {
         if origin == MetadataAnalysisOrigin::Prefetch
@@ -1396,28 +1410,31 @@ impl SoniqApp {
             .current()
             .map(|entry| entry.file.path == path)
             .unwrap_or(false);
+        let mut entry_name: Option<String> = None;
+        let mut outcome: Option<(LogLevel, String)> = None;
         if let Some(entry) = self.metadata_queue.entry_mut_by_path(&path) {
+            entry_name = Some(entry.file.name.clone());
             match result {
                 Ok(analysis) => {
+                    let candidate_count = analysis.matches.len();
                     entry.apply_analysis(&analysis);
-                    if origin == MetadataAnalysisOrigin::Prefetch {
-                        match prefetched_lyrics {
-                            Some(Ok((lyrics, provider))) => {
-                                entry.prepared_lyrics = Some(lyrics);
-                                entry.prepared_lyrics_provider = Some(provider);
-                                entry.auto_lyrics_status = AutoLyricsStatus::Found;
-                            }
-                            Some(Err(_)) => {
-                                entry.auto_lyrics_status = AutoLyricsStatus::NotFound;
-                            }
-                            None => {}
-                        }
+                    if candidate_count == 0 {
+                        outcome = Some((LogLevel::Warning, "sin candidatos".to_string()));
+                    } else {
+                        outcome = Some((
+                            LogLevel::Info,
+                            format!(
+                                "{} candidato{}",
+                                candidate_count,
+                                if candidate_count == 1 { "" } else { "s" }
+                            ),
+                        ));
                     }
                 }
                 Err(error) => {
                     entry.status = QueueEntryStatus::Error;
                     entry.error = Some(error.clone());
-                    self.push_log(LogLevel::Error, format!("Análisis falló: {error}"));
+                    outcome = Some((LogLevel::Error, format!("error: {error}")));
                 }
             }
         }
@@ -1433,7 +1450,52 @@ impl SoniqApp {
             }
             self.metadata_schedule_prefetch(cx);
         }
+        if let (Some(name), Some(outcome)) = (entry_name, outcome) {
+            self.metadata_log_provider_search(&name, outcome);
+        }
         cx.notify();
+    }
+
+    /// Añade a `Logs` una línea con el avance de la búsqueda en proveedores y
+    /// el resultado de la canción que acaba de terminar.
+    fn metadata_log_provider_search(&mut self, name: &str, outcome: (LogLevel, String)) {
+        if !self.metadata_queue.is_active() {
+            return;
+        }
+        let (base_level, detail) = outcome;
+        if let Some(progress) = self.metadata_queue.provider_search_progress() {
+            self.push_log(
+                base_level,
+                format!(
+                    "{} · {} en curso · '{}': {}",
+                    progress.label(),
+                    progress.in_flight,
+                    name,
+                    detail
+                ),
+            );
+        } else {
+            let total = self.metadata_queue.len();
+            let progress = ProviderSearchProgress {
+                completed: total,
+                total,
+                in_flight: 0,
+            };
+            let level = if base_level == LogLevel::Info {
+                LogLevel::Success
+            } else {
+                base_level
+            };
+            self.push_log(
+                level,
+                format!(
+                    "{} · búsqueda completada · '{}': {}",
+                    progress.label(),
+                    name,
+                    detail
+                ),
+            );
+        }
     }
 
     pub(crate) fn metadata_handle_lyrics(
@@ -3109,7 +3171,7 @@ impl SoniqApp {
                             div()
                                 .text_size(theme::ts(12.0))
                                 .text_color(theme::text_secondary())
-                                .child("Buscando candidatos en Apple Music, Deezer y Spotify…"),
+                                .child("Buscando candidatos en Deezer y Spotify…"),
                         ),
                 );
             } else if no_matches {

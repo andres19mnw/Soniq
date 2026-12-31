@@ -9,7 +9,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
@@ -264,8 +264,6 @@ pub enum BackgroundMessage {
         path: PathBuf,
         origin: MetadataAnalysisOrigin,
         result: Result<AnalysisResult, String>,
-        /// Letras prefetched en segundo plano (`Ok` encontradas / `Err` no encontradas).
-        prefetched_lyrics: Option<Result<(String, String), String>>,
     },
     MetadataLyrics {
         path: PathBuf,
@@ -1952,13 +1950,30 @@ pub fn resolve_spotify_venv(configured: &str) -> Option<PathBuf> {
 
 /// Comprueba (silenciosamente) si un `python.exe` puede importar
 /// `spotify_scraper`. Un fallo de importación devuelve `false` sin propagar.
+/// Los entornos válidos se memorizan para no pagar el arranque de Python en
+/// cada canción del prefetch.
 fn venv_has_spotify_scraper(python: &Path) -> bool {
+    static VERIFIED: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+    let verified = VERIFIED.get_or_init(|| Mutex::new(HashSet::new()));
+    if verified
+        .lock()
+        .map(|set| set.contains(python))
+        .unwrap_or(false)
+    {
+        return true;
+    }
     let output = std::process::Command::new(python)
         .args(["-c", "import spotify_scraper"])
         .stderr(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .output();
-    matches!(output, Ok(result) if result.status.success())
+    let ok = matches!(output, Ok(result) if result.status.success());
+    if ok {
+        if let Ok(mut set) = verified.lock() {
+            set.insert(python.to_path_buf());
+        }
+    }
+    ok
 }
 
 /// Materializa el script puente de Spotify (incrustado en el binario) junto al
@@ -1970,14 +1985,17 @@ pub fn ensure_spotify_bridge_script(_db_path: &Path) -> Option<PathBuf> {
         .and_then(|exe| exe.parent().map(Path::to_path_buf))
         .unwrap_or_else(|| PathBuf::from("."));
     let script = dir.join("spotify_bridge.py");
-    if script.is_file() {
-        return Some(script);
-    }
-    fs::write(&script, soniq_providers::SPOTIFY_BRIDGE_SCRIPT)
-        .map_err(|error| {
+    let up_to_date = fs::read_to_string(&script)
+        .map(|content| content == soniq_providers::SPOTIFY_BRIDGE_SCRIPT)
+        .unwrap_or(false);
+    if !up_to_date {
+        if let Err(error) = fs::write(&script, soniq_providers::SPOTIFY_BRIDGE_SCRIPT) {
             eprintln!("no se pudo escribir el puente de Spotify: {error}");
-        })
-        .ok()?;
+            if !script.is_file() {
+                return None;
+            }
+        }
+    }
     Some(script)
 }
 
@@ -2853,21 +2871,11 @@ fn process_new_pending_downloads(
     let rt =
         Runtime::new().map_err(|error| format!("no se pudo iniciar el runtime async: {error}"))?;
 
-    // Proveedores de metadatos (Apple, Deezer, BetterLyrics y Spotify si hay puente).
+    // Proveedores automáticos: Deezer, Spotify y BetterLyrics. Apple queda
+    // fuera por su límite global de ~3 s por petición, que frena el prefetch.
     let http = HttpClient::with_timeout(Duration::from_secs(10));
-    let mut registry = ProviderRegistry::with_all_providers(http);
-    let spotify_venv = get_setting(db, KEY_SPOTIFY_VENV)
-        .map_err(|error| format!("no se pudo leer la configuración de Spotify: {error}"))?
-        .unwrap_or_default();
-    if let Some(venv) = resolve_spotify_venv(&spotify_venv) {
-        let python = python_in_venv(&venv);
-        if let Some(script) = ensure_spotify_bridge_script(Path::new(".")) {
-            registry = registry.with_spotify(
-                python.to_string_lossy().into_owned(),
-                script.to_string_lossy().into_owned(),
-            );
-        }
-    }
+    let registry = ProviderRegistry::with_all_providers(http);
+    let mut registry = register_spotify_auto(db, registry)?;
 
     // Gestor de letras sincronizadas (BetterLyrics + LRCLIB, solo LRC).
     let mut lyrics_manager = LyricsManager::default();
@@ -3261,19 +3269,8 @@ pub fn rescan_metadata(
         Runtime::new().map_err(|error| format!("no se pudo iniciar el runtime async: {error}"))?;
 
     let http = HttpClient::with_timeout(Duration::from_secs(10));
-    let mut registry = ProviderRegistry::with_all_providers(http);
-    let spotify_venv = get_setting(db, KEY_SPOTIFY_VENV)
-        .map_err(|error| format!("no se pudo leer la configuración de Spotify: {error}"))?
-        .unwrap_or_default();
-    if let Some(venv) = resolve_spotify_venv(&spotify_venv) {
-        let python = python_in_venv(&venv);
-        if let Some(script) = ensure_spotify_bridge_script(Path::new(".")) {
-            registry = registry.with_spotify(
-                python.to_string_lossy().into_owned(),
-                script.to_string_lossy().into_owned(),
-            );
-        }
-    }
+    let registry = ProviderRegistry::with_all_providers(http);
+    let mut registry = register_spotify_auto(db, registry)?;
 
     let mut candidates = search_candidates(&rt, &mut registry, artist, title);
     // C6 (Y9): el álbum editado en el modal participate del scoring.
@@ -3553,24 +3550,40 @@ pub fn spawn_apply_candidate(
 
 // ============================= Vista Metadata (Etapa Y6) =============================
 
-/// Construye los proveedores de metadatos y el gestor de letras sincronizadas
-/// a partir de los ajustes persistidos. Spotify solo se activa si hay un
-/// entorno uv/venv configurado y existente.
-fn metadata_providers(db: &Database) -> Result<(ProviderRegistry, LyricsManager), String> {
-    let http = HttpClient::with_timeout(Duration::from_secs(10));
-    let mut registry = ProviderRegistry::with_all_providers(http);
+/// Activa el puente de Spotify con el entorno uv/venv configurado o detectado.
+fn register_spotify_auto(
+    db: &Database,
+    registry: ProviderRegistry,
+) -> Result<ProviderRegistry, String> {
     let spotify_venv = get_setting(db, KEY_SPOTIFY_VENV)
         .map_err(|error| format!("no se pudo leer la configuración de Spotify: {error}"))?
         .unwrap_or_default();
-    if let Some(venv) = resolve_spotify_venv(&spotify_venv) {
-        let python = python_in_venv(&venv);
-        if let Some(script) = ensure_spotify_bridge_script(Path::new(".")) {
-            registry = registry.with_spotify(
-                python.to_string_lossy().into_owned(),
-                script.to_string_lossy().into_owned(),
-            );
+    Ok(match resolve_spotify_venv(&spotify_venv) {
+        Some(venv) => {
+            let python = python_in_venv(&venv);
+            match ensure_spotify_bridge_script(Path::new(".")) {
+                Some(script) => registry.with_spotify(
+                    python.to_string_lossy().into_owned(),
+                    script.to_string_lossy().into_owned(),
+                ),
+                None => registry,
+            }
         }
-    }
+        None => registry,
+    })
+}
+
+/// Construye los proveedores de metadatos y el gestor de letras sincronizadas
+/// a partir de los ajustes persistidos. La ráfaga de los clientes HTTP se
+/// alinea con `prefetch_concurrency` para que el prefetch realmente consulte
+/// en paralelo; Apple no se activa en automático por su límite de 3 s.
+fn metadata_providers(db: &Database) -> Result<(ProviderRegistry, LyricsManager), String> {
+    let prefetch_concurrency = load_metadata_settings(db)
+        .map(|settings| settings.prefetch_concurrency.clamp(1, 10))
+        .unwrap_or(5);
+    let http = HttpClient::with_timeout(Duration::from_secs(10));
+    let registry = ProviderRegistry::with_all_providers_burst(http, prefetch_concurrency);
+    let registry = register_spotify_auto(db, registry)?;
     let lyrics_manager = LyricsManager::default();
     Ok((registry, lyrics_manager))
 }
@@ -3723,81 +3736,23 @@ pub fn spawn_metadata_analyze(
     path: PathBuf,
     overrides: Option<AnalyzeOverrides>,
     origin: MetadataAnalysisOrigin,
-    prefetch_lyrics: bool,
     tx: Sender<BackgroundMessage>,
 ) {
     let path_for_message = path.clone();
     thread::spawn(move || {
-        let result = (|| -> Result<(AnalysisResult, Option<Result<(String, String), String>>), String> {
+        let result = (|| -> Result<AnalysisResult, String> {
             let rt = Runtime::new()
                 .map_err(|error| format!("no se pudo iniciar el runtime async: {error}"))?;
             let db = open_metadata_db(&db_path)?;
-            let analysis = rt.block_on(run_metadata_analyze_async(
-                path,
-                overrides,
-                &db,
-            ))?;
-            // Prefetch de letras opcional: solo si el mejor candidato supera
-            // estrictamente 0.80 (paridad con YouTube Downloader).
-            let prefetched = if prefetch_lyrics {
-                let best = analysis
-                    .matches
-                    .iter()
-                    .enumerate()
-                    .fold(None::<(usize, f64)>, |best, (index, candidate)| {
-                        let conf = candidate.confidence_or_zero();
-                        match best {
-                            Some((_, best_conf)) if conf <= best_conf => best,
-                            _ => Some((index, conf)),
-                        }
-                    })
-                    .map(|(index, conf)| (index, conf));
-                match best {
-                    Some((best_index, conf)) if conf > 0.80 => {
-                        let candidate = &analysis.matches[best_index];
-                        let duration = if candidate.duration_ms > 0 {
-                            Some(candidate.duration_ms as f64 / 1000.0)
-                        } else {
-                            None
-                        };
-                        let isrc = candidate.isrc.clone();
-                        let lyr_result = rt.block_on(run_metadata_lyrics_async(
-                            candidate.title.clone(),
-                            candidate.artist.clone(),
-                            duration,
-                            isrc,
-                        ));
-                        match lyr_result {
-                            Ok(Some((lyrics, provider))) => Some(Ok((lyrics, provider))),
-                            Ok(None) => None,
-                            Err(error) => Some(Err(error)),
-                        }
-                    }
-                    _ => None,
-                }
-            } else {
-                None
-            };
-            Ok((analysis, prefetched))
+            // Solo búsqueda de metadatos: las letras se consultan más tarde,
+            // únicamente para las canciones que superan el umbral.
+            rt.block_on(run_metadata_analyze_async(path, overrides, &db))
         })();
-        match result {
-            Ok((analysis, prefetched)) => {
-                let _ = tx.send(BackgroundMessage::MetadataAnalyzed {
-                    path: path_for_message,
-                    origin,
-                    result: Ok(analysis),
-                    prefetched_lyrics: prefetched,
-                });
-            }
-            Err(error) => {
-                let _ = tx.send(BackgroundMessage::MetadataAnalyzed {
-                    path: path_for_message,
-                    origin,
-                    result: Err(error.to_string()),
-                    prefetched_lyrics: None,
-                });
-            }
-        }
+        let _ = tx.send(BackgroundMessage::MetadataAnalyzed {
+            path: path_for_message,
+            origin,
+            result: result.map_err(|error| error.to_string()),
+        });
     });
 }
 

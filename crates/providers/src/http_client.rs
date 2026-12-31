@@ -7,7 +7,7 @@ use reqwest::{Client, StatusCode};
 use tracing::{debug, warn};
 
 use crate::error::{ProviderError, ProviderResult};
-use crate::rate_limiter::{shared_limiter, SharedRateLimiter};
+use crate::rate_limiter::{shared_limiter, shared_limiter_with_burst, SharedRateLimiter};
 
 /// Cliente HTTP base con timeout y rate limiting integrado.
 #[derive(Debug, Clone)]
@@ -141,6 +141,21 @@ impl RateLimitedClient {
             _name: provider.to_string(),
             http,
             limiter: shared_limiter(provider, min_interval),
+        }
+    }
+
+    /// Como [`Self::new_shared`], pero fija la ráfaga concurrente del
+    /// proveedor (p. ej. el prefetch en paralelo configurado).
+    pub fn new_shared_with_burst(
+        provider: &'static str,
+        http: HttpClient,
+        min_interval: Duration,
+        burst: u32,
+    ) -> Self {
+        Self {
+            _name: provider.to_string(),
+            http,
+            limiter: shared_limiter_with_burst(provider, min_interval, burst),
         }
     }
 

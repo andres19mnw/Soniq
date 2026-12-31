@@ -122,12 +122,39 @@ def _enrich(client: Any, candidate: dict[str, Any]) -> dict[str, Any]:
 
 
 def _search(client: Any, query: str, limit: int) -> list[dict[str, Any]]:
-    """Busca pistas y devuelve candidatos enriquecidos."""
+    """Busca pistas y enriquece los candidatos en una sola llamada por lote."""
     results = client.search(query, types=("track",), limit=limit)
-    candidates = []
-    for track in results.tracks:
-        candidate = _candidate(track)
-        candidates.append(_enrich(client, candidate))
+    tracks = list(results.tracks)
+    candidates = [_candidate(track) for track in tracks]
+    missing = [
+        index
+        for index, candidate in enumerate(candidates)
+        if candidate["track_number"] is None or candidate["year"] is None
+    ]
+    if not missing:
+        return candidates
+
+    ids = [tracks[index].id for index in missing]
+    if hasattr(client, "get_tracks"):
+        try:
+            by_id: dict[str, Any] = {}
+            for item in client.get_tracks(ids):
+                if getattr(item, "ok", False):
+                    full = getattr(item, "result", None)
+                    if full is not None:
+                        by_id[full.id] = full
+            for index in missing:
+                full = by_id.get(tracks[index].id)
+                if full is not None:
+                    candidates[index] = _candidate(full)
+                    continue
+                candidates[index] = _enrich(client, candidates[index])
+            return candidates
+        except Exception as exc:  # noqa: BLE001 - el enriquecimiento nunca tumba
+            print(f"get_tracks falló: {exc}", file=sys.stderr)
+
+    for index in missing:
+        candidates[index] = _enrich(client, candidates[index])
     return candidates
 
 

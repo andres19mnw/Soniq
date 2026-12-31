@@ -709,7 +709,11 @@ impl MetadataQueue {
     }
 
     /// Decide si la entrada actual debe recibir auto-letras.
-    pub fn auto_lyrics_action(&self) -> AutoLyricsAction {
+    ///
+    /// `threshold_pct` es el porcentaje configurado (0..=100, mismo umbral de
+    /// auto-escritura): solo se consultan letras si el mejor candidato lo
+    /// supera estrictamente.
+    pub fn auto_lyrics_action(&self, threshold_pct: f64) -> AutoLyricsAction {
         let Some(entry) = self.current() else {
             return AutoLyricsAction::None;
         };
@@ -725,7 +729,8 @@ impl MetadataQueue {
             return AutoLyricsAction::None;
         };
         let best = &entry.matches[best_index];
-        if best.confidence_or_zero() <= AUTO_LYRICS_CONFIDENCE {
+        let threshold = (threshold_pct / 100.0).clamp(0.0, 1.0);
+        if best.confidence_or_zero() <= threshold {
             return AutoLyricsAction::MarkNotFound;
         }
         AutoLyricsAction::Fetch {
@@ -746,8 +751,11 @@ impl MetadataQueue {
         if entry.status != QueueEntryStatus::Ready
             || entry.manual_edit
             || entry.selected_index.is_some()
-            || entry.auto_lyrics_status == AutoLyricsStatus::Idle
-            || entry.auto_lyrics_status == AutoLyricsStatus::Loading
+            || (settings.prefetch_lyrics
+                && matches!(
+                    entry.auto_lyrics_status,
+                    AutoLyricsStatus::Idle | AutoLyricsStatus::Loading
+                ))
             || entry.matches.is_empty()
             || self.auto_write_attempted.contains(entry.path())
         {
@@ -1447,26 +1455,34 @@ mod tests {
         queue.start(vec![entry("a.mp3", 1, 1, 1)]);
         let low = vec![candidate(Provider::Apple, "T", "Alb", 0.80)];
         queue.entries[0].apply_analysis(&analysis(low));
-        assert_eq!(queue.auto_lyrics_action(), AutoLyricsAction::MarkNotFound);
+        assert_eq!(
+            queue.auto_lyrics_action(80.0),
+            AutoLyricsAction::MarkNotFound
+        );
 
         let high = vec![
             candidate(Provider::Deezer, "T", "Alb", 0.82),
             candidate(Provider::Apple, "T", "Alb", 0.95),
         ];
         queue.entries[0].apply_analysis(&analysis(high));
-        match queue.auto_lyrics_action() {
+        match queue.auto_lyrics_action(80.0) {
             AutoLyricsAction::Fetch { title, artist, .. } => {
                 assert_eq!(title, "T");
                 assert_eq!(artist, "Artist");
             }
             other => panic!("esperaba Fetch, obtuve {other:?}"),
         }
+        // El umbral sale de Ajustes (estricto `>`), no está fijo en 80.
+        assert_eq!(
+            queue.auto_lyrics_action(95.0),
+            AutoLyricsAction::MarkNotFound
+        );
         queue.entries[0].auto_lyrics_status = AutoLyricsStatus::Loading;
-        assert_eq!(queue.auto_lyrics_action(), AutoLyricsAction::None);
+        assert_eq!(queue.auto_lyrics_action(80.0), AutoLyricsAction::None);
         // Seleccionar candidato bloquea auto-letras/auto-write.
         queue.entries[0].auto_lyrics_status = AutoLyricsStatus::Idle;
         queue.entries[0].selected_index = Some(0);
-        assert_eq!(queue.auto_lyrics_action(), AutoLyricsAction::None);
+        assert_eq!(queue.auto_lyrics_action(80.0), AutoLyricsAction::None);
     }
 
     #[test]

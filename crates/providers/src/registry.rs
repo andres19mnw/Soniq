@@ -38,31 +38,41 @@ impl ProviderRegistry {
         }
     }
 
-    /// Crea un registro con todos los proveedores activados usando un
-    /// `HttpClient` compartido para los clientes HTTP.
+    /// Crea un registro con los proveedores automáticos activados (Deezer,
+    /// Spotify y BetterLyrics) usando un `HttpClient` compartido y la ráfaga
+    /// por defecto.
     pub fn with_all_providers(http: HttpClient) -> Self {
+        Self::with_all_providers_burst(http, 5)
+    }
+
+    /// Como [`Self::with_all_providers`], con una ráfaga concurrente explícita
+    /// (normalmente el prefetch en paralelo configurado, 1..=10).
+    ///
+    /// Apple queda desactivado en la búsqueda automática porque su límite
+    /// global de ~3 s por petición frena todo el prefetch; Spotify, Deezer y
+    /// BetterLyrics se consultan en paralelo. Las rutas del puente de Spotify
+    /// se pueden personalizar con [`Self::with_spotify`].
+    pub fn with_all_providers_burst(http: HttpClient, burst: u32) -> Self {
         // Límites globales compartidos entre todas las canciones/hilos.
-        // Apple: ~20 req/min oficial (~3 s). Deezer: ~50 req/5 s (~10 req/s),
-        // usamos 4 req/s con margen. BetterLyrics: ~2 req/s.
-        let apple_interval = Duration::from_secs(3);
+        // Deezer: ~50 req/5 s (~10 req/s), usamos 4 req/s con margen.
+        // BetterLyrics: ~2 req/s. Apple (~20 req/min) no se usa en automático.
+        let burst = burst.clamp(1, 10);
         let deezer_interval = Duration::from_millis(250);
         let betterlyrics_interval = Duration::from_millis(500);
 
         Self {
-            apple: Some(AppleClient::new(RateLimitedClient::new_shared(
-                "apple",
-                http.clone(),
-                apple_interval,
-            ))),
-            deezer: Some(DeezerClient::new(RateLimitedClient::new_shared(
+            apple: None,
+            deezer: Some(DeezerClient::new(RateLimitedClient::new_shared_with_burst(
                 "deezer",
                 http,
                 deezer_interval,
+                burst,
             ))),
-            betterlyrics: Some(BetterLyricsClient::new(RateLimitedClient::new_shared(
+            betterlyrics: Some(BetterLyricsClient::new(RateLimitedClient::new_shared_with_burst(
                 "betterlyrics",
                 HttpClient::with_timeout(Duration::from_secs(10)),
                 betterlyrics_interval,
+                burst,
             ))),
             spotify: Some(SpotifyBridge::default()),
         }
@@ -284,12 +294,12 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn registro_con_todos_los_proveedores() {
+    fn registro_por_defecto_usa_spotify_y_excluye_apple() {
         let http = HttpClient::with_timeout(Duration::from_secs(10));
         let registry = ProviderRegistry::with_all_providers(http);
         assert!(registry.has_providers());
         let names = registry.active_providers();
-        assert!(names.contains(&"apple"));
+        assert!(!names.contains(&"apple"));
         assert!(names.contains(&"deezer"));
         assert!(names.contains(&"betterlyrics"));
         assert!(names.contains(&"spotify"));

@@ -1,9 +1,10 @@
 //! Limitador de tasa con backoff y jitter por proveedor.
 //!
 //! Cada proveedor lleva su propio limitador: intervalo mínimo entre llamadas,
-//! backoff exponencial tras fallos consecutivos y jitter para evitar
-//! picos sincronizados. `SharedRateLimiter` permite compartir el mismo estado
-//! entre todas las instancias de un proveedor (varias canciones/hilos).
+//! ráfaga inicial (`burst`) para permitir concurrencia real en el prefetch,
+//! backoff exponencial tras fallos consecutivos y jitter para evitar picos
+//! sincronizados. `SharedRateLimiter` permite compartir el mismo estado entre
+//! todas las instancias de un proveedor (varias canciones/hilos).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -24,8 +25,12 @@ fn jitter_fraction() -> f64 {
 pub struct RateLimiter {
     /// Intervalo mínimo entre llamadas exitosas.
     min_interval: Duration,
-    /// Momento de la última llamada (o del siguiente turno reservado).
-    last_call: Option<Instant>,
+    /// Máximo de fichas disponibles (ráfaga concurrente permitida).
+    burst: f64,
+    /// Fichas disponibles; pueden ser negativas para reservar turnos futuros.
+    tokens: f64,
+    /// Último instante de recarga de fichas.
+    last_refill: Instant,
     /// Fallos consecutivos (para backoff exponencial).
     consecutive_failures: u32,
     /// Pausa explícita del proveedor (por ejemplo `Retry-After`).
@@ -33,21 +38,42 @@ pub struct RateLimiter {
 }
 
 impl RateLimiter {
-    /// Crea un limitador con el intervalo mínimo dado.
+    /// Crea un limitador estricto (ráfaga de 1) con el intervalo mínimo dado.
     pub fn new(min_interval: Duration) -> Self {
+        Self::new_with_burst(min_interval, 1)
+    }
+
+    /// Crea un limitador con ráfaga inicial de `burst` llamadas.
+    ///
+    /// Permite que hasta `burst` tareas concurrentes salgan a la vez; después
+    /// el ritmo medio queda limitado por `min_interval`.
+    pub fn new_with_burst(min_interval: Duration, burst: u32) -> Self {
+        let burst = burst.max(1) as f64;
         Self {
             min_interval,
-            last_call: None,
+            burst,
+            tokens: burst,
+            last_refill: Instant::now(),
             consecutive_failures: 0,
             cooldown_until: None,
         }
     }
 
+    /// Ajusta la capacidad de ráfaga sin perder el estado de backoff/cooldown.
+    pub fn set_burst(&mut self, burst: u32) {
+        let burst = burst.max(1) as f64;
+        if burst > self.burst {
+            self.tokens = (self.tokens + (burst - self.burst)).min(burst);
+        }
+        self.burst = burst;
+        self.tokens = self.tokens.min(burst);
+    }
+
     /// Reserva el siguiente turno y devuelve cuánto hay que esperar.
     ///
-    /// La reserva actualiza `last_call` al instante del turno, de modo que
-    /// varias tareas concurrentes quedan espaciadas en orden sin retener
-    /// ningún lock durante el `sleep`.
+    /// Las primeras `burst` llamadas salen sin espera; a partir de ahí cada
+    /// tarea reserva una ficha futura descontándola del saldo (puede quedar
+    /// negativo). El lock no se retiene durante el `sleep`.
     pub fn reserve(&mut self) -> Duration {
         let now = Instant::now();
         let mut delay = self.min_interval;
@@ -65,22 +91,30 @@ impl RateLimiter {
             delay = self.min_interval + jitter;
         }
 
-        let mut ready_at = self
-            .last_call
-            .map(|last| last + delay)
+        let effective_now = self
+            .cooldown_until
+            .filter(|until| *until > now)
             .unwrap_or(now);
-        if let Some(cooldown_until) = self.cooldown_until {
-            if cooldown_until > now {
-                ready_at = ready_at.max(cooldown_until);
-            } else {
-                self.cooldown_until = None;
-            }
+        if self.cooldown_until.is_some_and(|until| until <= now) {
+            self.cooldown_until = None;
         }
-        if ready_at < now {
-            ready_at = now;
+
+        let elapsed = effective_now.saturating_duration_since(self.last_refill);
+        if !delay.is_zero() {
+            let refill = elapsed.as_secs_f64() / delay.as_secs_f64();
+            self.tokens = (self.tokens + refill).min(self.burst);
         }
-        self.last_call = Some(ready_at);
-        ready_at.saturating_duration_since(now)
+        self.last_refill = effective_now;
+        self.tokens -= 1.0;
+
+        let token_wait = if self.tokens >= 0.0 {
+            Duration::ZERO
+        } else {
+            delay.mul_f64(-self.tokens)
+        };
+        effective_now
+            .saturating_duration_since(now)
+            .saturating_add(token_wait)
     }
 
     /// Espera hasta que se pueda realizar la siguiente llamada y registra el
@@ -137,6 +171,18 @@ impl SharedRateLimiter {
         }
     }
 
+    /// Crea un limitador compartido con ráfaga inicial `burst`.
+    pub fn new_with_burst(min_interval: Duration, burst: u32) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(RateLimiter::new_with_burst(min_interval, burst))),
+        }
+    }
+
+    /// Ajusta la ráfaga del limitador compartido.
+    pub fn set_burst(&self, burst: u32) {
+        self.lock().set_burst(burst);
+    }
+
     fn lock(&self) -> MutexGuard<'_, RateLimiter> {
         self.inner
             .lock()
@@ -189,6 +235,18 @@ pub fn shared_limiter(provider: &'static str, min_interval: Duration) -> SharedR
         .clone()
 }
 
+/// Como [`shared_limiter`], pero fija/actualiza la capacidad de ráfaga del
+/// proveedor para alinearla con el prefetch concurrente configurado.
+pub fn shared_limiter_with_burst(
+    provider: &'static str,
+    min_interval: Duration,
+    burst: u32,
+) -> SharedRateLimiter {
+    let limiter = shared_limiter(provider, min_interval);
+    limiter.set_burst(burst);
+    limiter
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -235,6 +293,27 @@ mod tests {
         let start = Instant::now();
         clone.acquire().await;
         assert!(start.elapsed() >= Duration::from_millis(110));
+    }
+
+    #[tokio::test]
+    async fn rafaga_permite_llamadas_inmediatas_y_luego_espacia() {
+        let mut limiter = RateLimiter::new_with_burst(Duration::from_millis(80), 3);
+        let started = Instant::now();
+        limiter.acquire().await;
+        limiter.acquire().await;
+        limiter.acquire().await;
+        assert!(
+            started.elapsed() < Duration::from_millis(40),
+            "las 3 primeras llamadas deben salir en ráfaga; tardó {:?}",
+            started.elapsed()
+        );
+        let before = Instant::now();
+        limiter.acquire().await;
+        assert!(
+            before.elapsed() >= Duration::from_millis(70),
+            "la cuarta llamada debe respetar el intervalo; tardó {:?}",
+            before.elapsed()
+        );
     }
 
     #[tokio::test]

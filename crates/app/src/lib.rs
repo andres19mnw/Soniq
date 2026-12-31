@@ -35,7 +35,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::downloads::FolderItem;
-use crate::metadata_queue::{FileSortBy, MetadataQueue, ProviderSearchProgress, SortDir};
+use crate::metadata_queue::{FileSortBy, MetadataQueue, SortDir};
 use soniq_metadata::{AudioFileEntry, LocalMetadata};
 
 use gpui::{
@@ -1908,9 +1908,8 @@ impl SoniqApp {
                 path,
                 origin,
                 result,
-                prefetched_lyrics,
             } => {
-                self.metadata_handle_analyzed(path, origin, result, prefetched_lyrics, cx);
+                self.metadata_handle_analyzed(path, origin, result, cx);
             }
             BackgroundMessage::MetadataLyrics { path, kind, result } => {
                 // C6 (Y9): el "Re-consultar letras" del modal no toca la vista
@@ -4193,45 +4192,42 @@ impl SoniqApp {
             }
         }
 
-        let mut page = div()
+        div()
             .flex()
             .flex_col()
             .flex_1()
             .min_h(px(0.0))
             .w_full()
-            .child(header);
-        if let Some(progress) = self.metadata_queue.provider_search_progress() {
-            page = page.child(provider_search_progress_card(progress));
-        }
-        page.child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .px(px(24.0))
-                .pb(px(10.0))
-                .flex_shrink_0()
-                .child(
-                    div()
-                        .text_size(theme::ts(10.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme::text_disabled())
-                        .child("CONSOLA"),
-                )
-                .child(clear_button),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_h(px(0.0))
-                .px(px(24.0))
-                .pb(px(20.0))
-                .child(console),
-        )
-        .into_any_element()
+            .child(header)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .px(px(24.0))
+                    .pb(px(10.0))
+                    .flex_shrink_0()
+                    .child(
+                        div()
+                            .text_size(theme::ts(10.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text_disabled())
+                            .child("CONSOLA"),
+                    )
+                    .child(clear_button),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .px(px(24.0))
+                    .pb(px(20.0))
+                    .child(console),
+            )
+            .into_any_element()
     }
 
     fn render_settings(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -6069,7 +6065,7 @@ impl SoniqApp {
                     .text_color(theme::text_secondary())
                     .whitespace_normal()
                     .child(
-                        "Re-escanea con Apple Music, Deezer, Spotify y BetterLyrics para obtener \
+                        "Re-escanea con Deezer, Spotify y BetterLyrics para obtener \
                          candidatos. También puedes corregir los campos a mano y guardar.",
                     ),
             );
@@ -7213,75 +7209,6 @@ fn filter_chip(
                     theme::text_disabled()
                 })
                 .child(count.to_string()),
-        )
-}
-
-/// Tarjeta de progreso en vivo de la búsqueda de proveedores de Metadata,
-/// visible en `Logs` mientras el prefetch sigue analizando canciones.
-fn provider_search_progress_card(progress: ProviderSearchProgress) -> Div {
-    let percent = progress.percent();
-    let detail = if progress.in_flight > 0 {
-        format!("{} en curso", progress.in_flight)
-    } else {
-        "Preparando búsqueda…".to_string()
-    };
-    div()
-        .mx(px(24.0))
-        .mb(px(12.0))
-        .p(px(12.0))
-        .rounded(px(theme::CONTAINER_RADIUS))
-        .bg(theme::surface())
-        .border_1()
-        .border_color(theme::border())
-        .flex_shrink_0()
-        .flex()
-        .flex_col()
-        .gap(px(8.0))
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .child(svg_icon(icons::SEARCH, 14.0, theme::accent()))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .text_size(theme::ts(11.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme::text())
-                        .child(progress.label()),
-                )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .text_size(theme::ts(10.0))
-                        .text_color(theme::text_secondary())
-                        .child(detail),
-                )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .text_size(theme::ts(10.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme::accent())
-                        .child(format!("{percent:.0}%")),
-                ),
-        )
-        .child(
-            div()
-                .w_full()
-                .h(px(4.0))
-                .rounded(px(2.0))
-                .bg(theme::elevated())
-                .child(
-                    div()
-                        .h_full()
-                        .w(gpui::relative(percent / 100.0))
-                        .rounded(px(2.0))
-                        .bg(theme::accent()),
-                ),
         )
 }
 
