@@ -2,6 +2,13 @@
 
 Aplicación nativa en Rust (`soniq-cli` + `soniq-app` en GPUI) ubicada en `utilsmusic/Soniq/`, para gestión de playlists `.m3u`/`.m3u8`, descarga incremental desde YouTube, metadatos y caché SQLite.
 
+## Skill de Buenas Prácticas (Obligatorio)
+- **Uso estricto:** Este agente debe operar bajo las directrices de la skill `.opencode/skills/rust-best-practices/SKILL.md` en cada refactor, creación de módulo y corrección.
+- **Fronteras claras:** Separar estrictamente lógica de dominio, persistencia e I/O pesado de las interfaces (`soniq-cli` y `soniq-app` en GPUI).
+- **Asincronía en UI:** Nunca bloquear el hilo de render de GPUI con procesos externos (`yt-dlp`, python) o consultas SQLite; delegar a workers asíncronos y comunicarse mediante canales.
+- **Seguridad de tipos y errores:** Prohibido `.unwrap()`, `.expect()` y `panic!()` en producción. Uso de `thiserror` en crates internos y `anyhow` en binarios/fronteras.
+- **Persistencia atómica:** Escrituras y actualizaciones masivas agrupadas en transacciones SQLite, migraciones idempotentes y reescritura atómica de `.m3u` (archivo temporal + rename).
+
 ## Reglas críticas (no violar)
 - **Ubicación:** todo el código, migraciones, docs y pruebas viven únicamente dentro de `utilsmusic/Soniq/`. No modificar los repos Python existentes (`ytm-downloader/`, `playlist-manager/`, `m4a-mp3/`, `bats/`).
 - **Lógica 100 % nativa en Rust:** no reutilizar ni ejecutar módulos Python viejos para lógica de negocio. Portar a Rust matcher, parser/escritor M3U, caché, tags, `mtime`, snapshots, concurrencia y clientes HTTP (Apple iTunes, Deezer, BetterLyrics). Solo se invocan como procesos externos silenciosos (`CREATE_NO_WINDOW` en Windows): `yt-dlp`, `ffmpeg` y el puente aislado `uv`/`venv` de `spotifyscraper`.

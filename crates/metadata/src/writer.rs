@@ -4,13 +4,14 @@
 use std::path::Path;
 use std::time::Duration;
 
+use tracing::warn;
+
 use soniq_core::MatchCandidate;
 use soniq_providers::HttpClient;
 use soniq_tags::{write_tags, TagUpdate, WriteTagOptions};
 
 use crate::pipeline::PrepareResult;
 use crate::{MetadataError, Result};
-
 /// Metadatos finales listos para escribir en un archivo local.
 ///
 /// - `None` deja el tag existente intacto.
@@ -65,24 +66,6 @@ impl FinalMetadata {
     }
 }
 
-/// Opciones de escritura de metadatos locales.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct WriteOptions {
-    /// Conserva `atime`/`mtime` originales (por defecto `true`).
-    pub preserve_mtime: bool,
-    /// Recorta a cuadrado centrado y recodifica la portada en JPEG 95.
-    pub process_cover: bool,
-}
-
-impl Default for WriteOptions {
-    fn default() -> Self {
-        Self {
-            preserve_mtime: true,
-            process_cover: true,
-        }
-    }
-}
-
 /// Resultado de una escritura de metadatos.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WriteOutcome {
@@ -122,21 +105,19 @@ fn build_tag_update(metadata: &FinalMetadata, cover_bytes: Option<Vec<u8>>) -> T
 }
 
 /// Escribe metadatos con bytes de portada ya resueltos (sin red).
+///
+/// La portada se guarda tal cual (los proveedores la entregan cuadrada); solo
+/// la miniatura descargada de YouTube se recorta en su propio flujo.
 pub fn write_metadata_with_cover(
     path: impl AsRef<Path>,
     metadata: &FinalMetadata,
     cover_bytes: Option<Vec<u8>>,
-    options: WriteOptions,
 ) -> Result<WriteOutcome> {
     let path = path.as_ref();
     let cover = cover_bytes.filter(|bytes| !bytes.is_empty());
     let cover_embedded = cover.is_some();
     let update = build_tag_update(metadata, cover);
-    let tag_options = WriteTagOptions {
-        preserve_mtime: options.preserve_mtime,
-        process_cover: options.process_cover,
-    };
-    write_tags(path, &update, tag_options).map_err(MetadataError::from)?;
+    write_tags(path, &update, WriteTagOptions::default()).map_err(MetadataError::from)?;
     Ok(WriteOutcome {
         cover_embedded,
         cover_error: None,
@@ -152,22 +133,8 @@ pub fn write_metadata_with_cover(
 pub async fn write_metadata(
     path: impl AsRef<Path>,
     metadata: &FinalMetadata,
-    options: WriteOptions,
 ) -> Result<WriteOutcome> {
     let http = HttpClient::with_user_agent(Duration::from_secs(10), "Soniq/0.1.0 (metadata)");
-    write_metadata_with_http(path, metadata, options, &http).await
-}
-
-/// Variante de [`write_metadata`] que reutiliza un [`HttpClient`] ya existente
-/// (p. ej. el mismo cliente/rate limit que usa el registro de proveedores).
-///
-/// Si `metadata.clear_cover` es `true` no se descarga ninguna portada.
-pub async fn write_metadata_with_http(
-    path: impl AsRef<Path>,
-    metadata: &FinalMetadata,
-    options: WriteOptions,
-    http: &HttpClient,
-) -> Result<WriteOutcome> {
     let mut cover_error = None;
     let cover_bytes = if let Some(bytes) = metadata
         .cover_bytes
@@ -183,17 +150,18 @@ pub async fn write_metadata_with_http(
         .map(str::trim)
         .filter(|url| !url.is_empty())
     {
-        match fetch_cover_bytes(http, url).await {
+        match fetch_cover_bytes(&http, url).await {
             Ok(bytes) => Some(bytes),
             Err(error) => {
-                cover_error = Some(error);
+                cover_error = Some(error.clone());
+                warn!("No se pudo descargar la portada de {url}: {error}");
                 None
             }
         }
     } else {
         None
     };
-    let mut outcome = write_metadata_with_cover(path, metadata, cover_bytes, options)?;
+    let mut outcome = write_metadata_with_cover(path, metadata, cover_bytes)?;
     outcome.cover_error = cover_error;
     Ok(outcome)
 }

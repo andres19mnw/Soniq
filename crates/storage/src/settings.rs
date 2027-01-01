@@ -82,6 +82,8 @@ pub struct MetadataSettings {
     pub auto_write_enabled: bool,
     pub auto_write_threshold: i64,
     pub files_per_page: u32,
+    /// Recorta la portada a cuadrado centrado y la recodifica en JPEG 95.
+    pub square_cover: bool,
 }
 
 impl Default for MetadataSettings {
@@ -94,6 +96,7 @@ impl Default for MetadataSettings {
             auto_write_enabled: true,
             auto_write_threshold: DEFAULT_MATCH_THRESHOLD,
             files_per_page: 100,
+            square_cover: true,
         }
     }
 }
@@ -400,6 +403,7 @@ mod tests {
             auto_write_enabled: false,
             auto_write_threshold: 65,
             files_per_page: 250,
+            square_cover: false,
         };
         save_metadata_settings(&mut db, &valid).unwrap();
         assert_eq!(load_metadata_settings(&db).unwrap(), valid);

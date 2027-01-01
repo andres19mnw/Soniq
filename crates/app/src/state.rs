@@ -27,7 +27,6 @@ use soniq_metadata::{
     analyze_file, apply_order, enrich_deezer_details, lookup_spotify_track,
     prepare_for_write, read_local_metadata, scan_folder, write_metadata, AnalyzeOverrides,
     ApplyOrderResult, AnalysisResult, AudioFileEntry, FinalMetadata, PrepareResult,
-    WriteOptions as MetadataWriteOptions,
 };
 use soniq_providers::http_client::{HttpClient, RateLimitedClient};
 use soniq_providers::{
@@ -39,7 +38,7 @@ use soniq_storage::{
     PlaylistSettings, SnapshotEntry, TrackRecord, KEY_COOKIES_TXT, KEY_SPOTIFY_VENV, KEY_YT_DLP,
 };
 use soniq_sync::{compute_mtime_assignments, RemoteTrack, SyncEngine, DEFAULT_INTERVAL_MS};
-use soniq_tags::{write_tags, TagUpdate, WriteTagOptions};
+use soniq_tags::{square_crop_embedded_cover, write_tags, TagUpdate, WriteTagOptions};
 use tokio::runtime::Runtime;
 
 use crate::theme;
@@ -1127,6 +1126,21 @@ fn run_fetch_sync(
 
     if !dry_run {
         restore_downloaded_tracks(&db, &preserved, tx)?;
+        // P1-1: "Actualizar ahora" también reintenta las pistas `Failed` que
+        // siguen presentes en YouTube. Se resetean a `Pending` conservando su
+        // `local_path` para que las que ya tienen archivo resuelvan solo
+        // metadatos/letras sin volver a descargarse.
+        let remote_ids: HashSet<String> = remote.iter().map(|track| track.video_id.clone()).collect();
+        let retried = reset_failed_tracks(&db, playlist_id, Some(&remote_ids))?;
+        if retried > 0 {
+            send_log(
+                tx,
+                LogLevel::Info,
+                format!(
+                    "Se reintentarán {retried} pista(s) fallida(s) que siguen en YouTube."
+                ),
+            );
+        }
     }
 
     let mut skipped_existing = 0usize;
@@ -1171,6 +1185,44 @@ fn run_fetch_sync(
         result.missing_remote_count,
         reported_failed
     ))
+}
+
+/// Resetea a `Pending` las pistas `Failed` de una playlist para reintentarlas.
+///
+/// Conserva `local_path`/tamaño/`mtime` para que las pistas que ya tienen
+/// archivo resuelvan solo metadatos sin volver a descargarse. Si
+/// `only_video_ids` está presente, solo se resetean las pistas que siguen en
+/// la lista remota de YouTube.
+fn reset_failed_tracks(
+    db: &Database,
+    playlist_id: i64,
+    only_video_ids: Option<&HashSet<String>>,
+) -> Result<usize, String> {
+    let tracks = db
+        .list_playlist_tracks(playlist_id)
+        .map_err(|error| format!("no se pudieron leer las pistas: {error}"))?;
+    let updated_at = now_unix_ms();
+    let mut reset = 0usize;
+    for track in tracks {
+        if track.status != TrackStatus::Failed {
+            continue;
+        }
+        if let Some(ids) = only_video_ids {
+            if !ids.contains(&track.video_id) {
+                continue;
+            }
+        }
+        let mut record = track;
+        record.status = TrackStatus::Pending;
+        record.last_error = None;
+        record.metadata_score = None;
+        record.lyrics_status = LyricsStatus::None;
+        record.updated_at = updated_at;
+        db.upsert_track(&record)
+            .map_err(|error| format!("no se pudo resetear la pista {}: {error}", record.video_id))?;
+        reset += 1;
+    }
+    Ok(reset)
 }
 
 /// Cuenta las pistas de la playlist que quedaron en estado `Failed`.
@@ -1301,29 +1353,46 @@ fn write_entry_for_track(
     })
 }
 
+/// Entrada del `.m3u` durante la inserci?n del delta nuevo.
+struct M3uSlot {
+    entry: WriteEntry,
+    position: Option<i64>,
+    new_track: Option<TrackRecord>,
+}
+
 /// Actualiza el `.m3u` con las pistas descargadas.
 ///
 /// - Si la playlist no tiene snapshot aprobado y todas las entradas actuales
-///   tienen posición remota conocida, reconstruye el orden según YouTube
-///   (insertando también las nuevas en su posición) y devuelve todas las
-///   pistas en ese orden para re-estampar el `mtime`.
-/// - Si hay snapshot aprobado (o faltan posiciones), conserva las entradas
-///   existentes y anexa solo el delta nuevo en orden de YouTube.
+///   tienen posici?n remota conocida, reconstruye el orden seg?n YouTube
+///   (insertando tambi?n las nuevas en su posici?n) y devuelve **solo el
+///   delta nuevo** en su orden final para estampar el `mtime`.
+/// - Si hay snapshot aprobado (o faltan posiciones), conserva intacto el
+///   orden relativo de las entradas existentes e inserta el delta nuevo en su
+///   posici?n relativa de YouTube (al inicio si corresponde), dejando las
+///   entradas sin posici?n en su sitio y avisando en Logs.
+/// - Si el `.m3u` configurado no existe, lo crea de nuevo con `#EXTM3U` y el
+///   delta en orden, registrando un aviso.
 fn append_downloaded_to_m3u(
     db: &Database,
     playlist: &PlaylistRecord,
     remote: &[RemoteTrack],
+    tx: &Sender<BackgroundMessage>,
 ) -> Result<M3uUpdate, String> {
     let empty = M3uUpdate {
         added: 0,
         to_stamp: Vec::new(),
     };
-    let m3u_path = Path::new(&playlist.m3u_path);
-    if !m3u_path.exists() {
-        return Ok(empty);
+    if playlist.m3u_path.trim().is_empty() {
+        return Err("la playlist no tiene una ruta .m3u configurada".to_string());
     }
-    let existing = soniq_m3u::parse_file(m3u_path)
-        .map_err(|error| format!("error al leer el .m3u: {error}"))?;
+    let m3u_path = Path::new(&playlist.m3u_path);
+    let m3u_existed = m3u_path.exists();
+    let existing = if m3u_existed {
+        soniq_m3u::parse_file(m3u_path)
+            .map_err(|error| format!("error al leer el .m3u: {error}"))?
+    } else {
+        Vec::new()
+    };
     let positions = track_positions_map(db, playlist.id, remote)?;
     let tracks = db
         .list_playlist_tracks(playlist.id)
@@ -1341,16 +1410,26 @@ fn append_downloaded_to_m3u(
         .map(|entry| path_match_key(&entry.path))
         .collect();
 
-    let mut downloaded: Vec<TrackRecord> = tracks
+    // Solo entran al .m3u las pistas descargadas o las que ya pasaron por el
+    // pipeline y quedaron `Pending` para revisi?n manual (con score). Una pista
+    // `Pending` sin score todav?a no fue analizada y no debe aparentar estar
+    // etiquetada; una `Failed` tampoco entra.
+    let mut new_tracks: Vec<TrackRecord> = tracks
         .iter()
         .filter(|track| {
-            matches!(track.status, TrackStatus::Downloaded | TrackStatus::Pending)
-                && track.local_path.is_some()
+            track.local_path.is_some()
+                && (track.status == TrackStatus::Downloaded
+                    || (track.status == TrackStatus::Pending && track.metadata_score.is_some()))
         })
         .cloned()
         .collect();
-    downloaded.sort_by_key(|track| positions.get(&track.video_id).copied().unwrap_or(i64::MAX));
-    downloaded.retain(|track| {
+    new_tracks.sort_by_key(|track| {
+        positions
+            .get(&track.video_id)
+            .copied()
+            .unwrap_or(i64::MAX)
+    });
+    new_tracks.retain(|track| {
         track
             .local_path
             .as_deref()
@@ -1369,12 +1448,12 @@ fn append_downloaded_to_m3u(
         .is_some();
 
     // Rama sin snapshot: si todas las entradas existentes se resuelven a una
-    // pista con posición conocida, se puede reordenar toda la lista según
+    // pista con posici?n conocida, se puede reordenar toda la lista seg?n
     // YouTube (repara .m3u de playlists nuevas creadas antes del arreglo).
-    let mut combined: Vec<(i64, WriteEntry, TrackRecord)> = Vec::new();
-    let mut can_reorder = !has_snapshot && !existing.is_empty();
-    let mut expected_path_keys: Vec<String> = Vec::with_capacity(existing.len());
-    if can_reorder {
+    if !has_snapshot && !existing.is_empty() {
+        let mut combined: Vec<(i64, WriteEntry, TrackRecord, bool)> = Vec::new();
+        let mut expected_path_keys: Vec<String> = Vec::with_capacity(existing.len());
+        let mut can_reorder = true;
         for entry in &existing {
             let key = path_match_key(&entry.path);
             let Some(video_id) = path_to_video_id.get(&key) else {
@@ -1390,65 +1469,124 @@ fn append_downloaded_to_m3u(
                 break;
             };
             expected_path_keys.push(key);
-            combined.push((position, WriteEntry::from_entry(entry), track));
-        }
-    }
-    if can_reorder {
-        for track in &downloaded {
-            let Some(position) = positions.get(&track.video_id).copied() else {
-                can_reorder = false;
-                break;
-            };
-            let Some(write_entry) = write_entry_for_track(track, &remote_by_id) else {
-                can_reorder = false;
-                break;
-            };
-            expected_path_keys.push(path_match_key(&write_entry.path));
-            combined.push((position, write_entry, track.clone()));
+            combined.push((position, WriteEntry::from_entry(entry), track, false));
         }
         if can_reorder {
-            // Orden estable por posición remota; los empates conservan el orden
+            for track in &new_tracks {
+                let Some(position) = positions.get(&track.video_id).copied() else {
+                    can_reorder = false;
+                    break;
+                };
+                let Some(write_entry) = write_entry_for_track(track, &remote_by_id) else {
+                    can_reorder = false;
+                    break;
+                };
+                expected_path_keys.push(path_match_key(&write_entry.path));
+                combined.push((position, write_entry, track.clone(), true));
+            }
+        }
+        if can_reorder {
+            // Orden estable por posici?n remota; los empates conservan el orden
             // previo (entradas existentes primero, luego el delta).
-            combined.sort_by_key(|(position, _, _)| *position);
+            combined.sort_by_key(|(position, _, _, _)| *position);
             let final_path_keys: Vec<String> = combined
                 .iter()
-                .map(|(_, entry, _)| path_match_key(&entry.path))
+                .map(|(_, entry, _, _)| path_match_key(&entry.path))
                 .collect();
             let reordered = final_path_keys != expected_path_keys;
-            let added = downloaded.len();
+            let added = new_tracks.len();
             if added == 0 && !reordered {
                 return Ok(empty);
             }
             let write_entries: Vec<WriteEntry> =
-                combined.iter().map(|(_, entry, _)| entry.clone()).collect();
+                combined.iter().map(|(_, entry, _, _)| entry.clone()).collect();
             soniq_m3u::write_atomic(m3u_path, &write_entries, soniq_m3u::WriteOptions::default())
                 .map_err(|error| format!("error al escribir el .m3u: {error}"))?;
-            let to_stamp = combined.into_iter().map(|(_, _, track)| track).collect();
+            let to_stamp = combined
+                .into_iter()
+                .filter(|(_, _, _, is_new)| *is_new)
+                .map(|(_, _, track, _)| track)
+                .collect();
             return Ok(M3uUpdate { added, to_stamp });
         }
+        send_log(
+            tx,
+            LogLevel::Warning,
+            "No se pudo reordenar todo el .m3u seg?n YouTube (hay entradas sin videoId o posici?n conocida); se insertar?n las pistas nuevas en su posici?n relativa conservando el resto."
+                .to_string(),
+        );
     }
 
-    // Rama con snapshot o sin posiciones completas: conservar lo existente y
-    // anexar el delta nuevo en orden de YouTube.
-    let mut write_entries: Vec<WriteEntry> = existing.iter().map(WriteEntry::from_entry).collect();
-    let mut appended: Vec<TrackRecord> = Vec::new();
-    for track in downloaded {
-        let Some(write_entry) = write_entry_for_track(&track, &remote_by_id) else {
+    // Rama con snapshot o sin posiciones completas: conservar el orden
+    // relativo de lo existente e insertar cada pista nueva antes de la primera
+    // entrada con posici?n remota mayor (al inicio si le corresponde).
+    let mut slots: Vec<M3uSlot> = Vec::with_capacity(existing.len() + new_tracks.len());
+    let mut unresolved_existing = 0usize;
+    for entry in &existing {
+        let key = path_match_key(&entry.path);
+        let position = path_to_video_id
+            .get(&key)
+            .and_then(|video_id| positions.get(video_id).copied());
+        if position.is_none() {
+            unresolved_existing += 1;
+        }
+        slots.push(M3uSlot {
+            entry: WriteEntry::from_entry(entry),
+            position,
+            new_track: None,
+        });
+    }
+    if unresolved_existing > 0 {
+        send_log(
+            tx,
+            LogLevel::Warning,
+            format!(
+                "{unresolved_existing} entrada(s) del .m3u sin posici?n de YouTube conocida; se conservan en su sitio al insertar las pistas nuevas."
+            ),
+        );
+    }
+
+    for track in &new_tracks {
+        let Some(write_entry) = write_entry_for_track(track, &remote_by_id) else {
             continue;
         };
-        write_entries.push(write_entry);
-        appended.push(track);
+        let new_position = positions.get(&track.video_id).copied();
+        let insert_at = match new_position {
+            Some(position) => slots
+                .iter()
+                .position(|slot| slot.position.is_some_and(|existing| existing > position))
+                .unwrap_or(slots.len()),
+            None => slots.len(),
+        };
+        slots.insert(
+            insert_at,
+            M3uSlot {
+                entry: write_entry,
+                position: new_position,
+                new_track: Some(track.clone()),
+            },
+        );
     }
-    if appended.is_empty() {
+
+    let added = slots.iter().filter(|slot| slot.new_track.is_some()).count();
+    if added == 0 {
         return Ok(empty);
     }
+    let write_entries: Vec<WriteEntry> = slots.iter().map(|slot| slot.entry.clone()).collect();
     soniq_m3u::write_atomic(m3u_path, &write_entries, soniq_m3u::WriteOptions::default())
         .map_err(|error| format!("error al escribir el .m3u: {error}"))?;
-    let added = appended.len();
-    Ok(M3uUpdate {
-        added,
-        to_stamp: appended,
-    })
+    if !m3u_existed {
+        send_log(
+            tx,
+            LogLevel::Warning,
+            format!(
+                "El .m3u configurado no existía ({}); se creó de nuevo con las pistas nuevas.",
+                playlist.m3u_path
+            ),
+        );
+    }
+    let to_stamp = slots.into_iter().filter_map(|slot| slot.new_track).collect();
+    Ok(M3uUpdate { added, to_stamp })
 }
 
 /// Cierra la fase de descargas: actualiza el `.m3u` y estampa el `mtime`
@@ -1462,7 +1600,7 @@ fn finalize_new_tracks(
     remote: &[RemoteTrack],
     tx: &Sender<BackgroundMessage>,
 ) -> Result<(usize, usize), String> {
-    let update = append_downloaded_to_m3u(db, playlist, remote)?;
+    let update = append_downloaded_to_m3u(db, playlist, remote, tx)?;
     if update.to_stamp.is_empty() {
         return Ok((update.added, 0));
     }
@@ -1821,7 +1959,11 @@ fn clip_line(line: &str) -> String {
     }
 }
 
-fn send_log(tx: &Sender<BackgroundMessage>, level: LogLevel, message: impl Into<String>) {
+pub(crate) fn send_log(
+    tx: &Sender<BackgroundMessage>,
+    level: LogLevel,
+    message: impl Into<String>,
+) {
     let _ = tx.send(BackgroundMessage::Log(level, message.into()));
 }
 
@@ -2340,6 +2482,33 @@ fn is_retryable_download_error(error: &str) -> bool {
     !permanent_patterns.iter().any(|p| msg.contains(p))
 }
 
+/// Recorta a cuadrado la portada que `yt-dlp` incrusta al descargar (miniatura
+/// de YouTube, normalmente 16:9). Se aplica solo si Ajustes → Metadata tiene
+/// activado `square_cover` (por defecto sí). Cualquier fallo se reporta como
+/// warning: nunca tumba la descarga.
+pub(crate) fn square_crop_downloaded_cover(
+    db: &Database,
+    path: &Path,
+    tx: &Sender<BackgroundMessage>,
+) {
+    let enabled = load_metadata_settings(db)
+        .map(|settings| settings.square_cover)
+        .unwrap_or(true);
+    if !enabled {
+        return;
+    }
+    if let Err(error) = square_crop_embedded_cover(path) {
+        send_log(
+            tx,
+            LogLevel::Warning,
+            format!(
+                "No se pudo recortar la portada de {}: {error}",
+                path.display()
+            ),
+        );
+    }
+}
+
 /// Ejecuta un futuro async en un `Runtime` de bloqueo puntual.
 ///
 /// Evita crear un `Runtime` por cada operación cuando solo hace falta una
@@ -2541,6 +2710,8 @@ fn adopt_existing_download(
             track.file_size = Some(file_size);
             track.file_mtime_ns = file_mtime_ns;
             track.status = TrackStatus::Pending;
+            track.metadata_score = None;
+            track.lyrics_status = LyricsStatus::None;
             track.title = title;
             track.updated_at = updated_at;
             track
@@ -2590,11 +2761,21 @@ fn write_track_with_pipeline(
 
     let mut metadata = FinalMetadata::from_candidate(pick);
     metadata.lyrics = lyrics.clone();
-    // `write_metadata` descarga la portada (si hace falta), la normaliza a JPEG 95
-    // y escribe sin renombrar, preservando `mtime` por defecto.
-    let outcome = rt_block_on(write_metadata(&path, &metadata, MetadataWriteOptions::default()))
+    // `write_metadata` descarga la portada (si hace falta) y escribe sin
+    // renombrar, preservando `mtime` y guardando la imagen tal cual.
+    let outcome = rt_block_on(write_metadata(&path, &metadata))
         .map_err(|error| format!("no se pudieron escribir los metadatos: {error}"))?;
     let cover_embedded = outcome.cover_embedded;
+    if let Some(error) = &outcome.cover_error {
+        send_log(
+            tx,
+            LogLevel::Error,
+            format!(
+                "No se pudo descargar la portada para {}: {error}",
+                track.title
+            ),
+        );
+    }
 
     let times = capture_file_times(&path)
         .ok()
@@ -2814,11 +2995,160 @@ fn build_download_options(
     }
 }
 
-/// Descarga y etiqueta las pistas `new_pending` (status `Pending` sin `local_path`)
-/// en orden remoto, escribiendo metadatos cuando superan el umbral de auto-escritura.
+/// Resultado de resolver metadatos/letras para una pista con archivo local.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MetadataResolution {
+    Written,
+    PendingReview,
+    Failed,
+}
+
+/// Decide si una pista debe entrar en el procesamiento de descargas/metadatos.
+///
+/// - `Pending` sin archivo: falta adquirirlo (descarga o dedupe).
+/// - `Pending` con archivo y sin score: archivo adoptado (dedupe, entrada
+///   local o fallo de metadatos reseteado) que a?n no pas? por el pipeline.
+/// - `Pending` con archivo y score: qued? para revisi?n manual (bajo umbral o
+///   auto-write apagado); no se vuelve a consultar en cada corrida.
+/// - `Failed`: se resetea a `Pending` expl?citamente antes de procesar.
+fn should_process_track(track: &TrackRecord) -> bool {
+    match track.status {
+        TrackStatus::Pending => match track.local_path.as_deref() {
+            None => true,
+            Some(_) => track.metadata_score.is_none(),
+        },
+        _ => false,
+    }
+}
+
+/// Busca candidatos y aplica metadatos/letras a una pista que ya tiene archivo
+/// local, sin invocar a `yt-dlp`.
+#[allow(clippy::too_many_arguments)]
+fn resolve_track_metadata(
+    db: &mut Database,
+    track: &TrackRecord,
+    local_path: &Path,
+    rt: &Runtime,
+    registry: &mut ProviderRegistry,
+    lyrics_manager: &mut LyricsManager,
+    auto_write_enabled: bool,
+    threshold: f64,
+    prefetch_lyrics: bool,
+    tx: &Sender<BackgroundMessage>,
+    updated_at: i64,
+) -> MetadataResolution {
+    let artist_for_search = normalize_artist(&track.artist);
+    let artist_for_search = if artist_for_search.is_empty() {
+        track.artist.clone()
+    } else {
+        artist_for_search
+    };
+    let file_info = FileInfo::new(&track.title, &artist_for_search, "", track.duration_ms);
+    let mut candidates = search_candidates(rt, registry, &artist_for_search, &track.title);
+    score_and_sort(&file_info, &mut candidates);
+
+    let auto_pick = if auto_write_enabled {
+        candidates
+            .iter()
+            .position(|candidate| is_auto_write_eligible_with_threshold(candidate, threshold))
+    } else {
+        // B2 (Y9): auto-write desactivado en Ajustes ? no se aplican tags
+        // de proveedores; todas las pistas van a revisi?n manual.
+        None
+    };
+
+    match auto_pick {
+        Some(index) => {
+            // Umbral superado (estricto `>`): pipeline compartido ? merge de
+            // campos, portada ?ptima y letras sincronizadas, sin renombrar.
+            // B2 (Y9): las letras se consultan solo con `prefetch_lyrics`.
+            let prepare = rt.block_on(prepare_for_write(
+                Some(local_path),
+                &candidates,
+                index,
+                prefetch_lyrics,
+                Some(lyrics_manager),
+                threshold,
+            ));
+            if let Err(error) = write_track_with_pipeline(
+                db,
+                track,
+                &prepare.matched,
+                prepare.lyrics,
+                tx,
+                updated_at,
+            ) {
+                // A5 (Y9): el archivo ya est? descargado; conservamos su
+                // `local_path`/tama?o/`mtime` en el registro (estado
+                // `Failed`) para que el reintento no lo re-descargue.
+                record_failed_track(db, track, local_path, &error, updated_at);
+                send_log(
+                    tx,
+                    LogLevel::Error,
+                    format!("no se pudo aplicar el candidato a {}: {error}", track.title),
+                );
+                MetadataResolution::Failed
+            } else {
+                MetadataResolution::Written
+            }
+        }
+        None => {
+            // Bajo umbral o auto-write desactivado: conservar
+            // `T?tulo [videoId].m4a` y marcar como needs_review (Pending)
+            // con score; sigue entrando al .m3u.
+            let top = candidates.first();
+            let confidence = top.map(|c| c.confidence_or_zero()).unwrap_or(0.0);
+            let reason = if !auto_write_enabled {
+                "auto-escritura desactivada en Ajustes".to_string()
+            } else {
+                match top {
+                    None => "sin candidatos de proveedores".to_string(),
+                    Some(candidate) => {
+                        let mut missing: Vec<&str> = Vec::new();
+                        if candidate.album.is_empty() {
+                            missing.push("?lbum");
+                        }
+                        if !candidate.has_cover() {
+                            missing.push("portada");
+                        }
+                        if confidence * 100.0 <= threshold {
+                            format!("score {:.0}% ? {:.0}%", confidence * 100.0, threshold)
+                        } else if !missing.is_empty() {
+                            format!("faltan campos: {}", missing.join(", "))
+                        } else {
+                            "candidato no elegible".to_string()
+                        }
+                    }
+                }
+            };
+
+            // A6 (Y9): bajo el umbral NO se escribe ning?n tag (Etapa 6 de
+            // `STAGES_RUST.md`): el archivo conserva `T?tulo [videoId].m4a`
+            // y queda `needs_review` (Pending) con el score del candidato.
+            record_pending_track(db, track, local_path, confidence, updated_at);
+
+            send_log(
+                tx,
+                LogLevel::Warning,
+                format!(
+                    "Sin auto-escritura para {} (score {:.0}%, {reason}); queda para revisi?n manual",
+                    track.title,
+                    confidence * 100.0
+                ),
+            );
+            MetadataResolution::PendingReview
+        }
+    }
+}
+
+/// Descarga y etiqueta las pistas pendientes de una playlist: adquiere el
+/// archivo (o adopta uno existente por dedupe) y despu?s resuelve metadatos y
+/// letras con el pipeline compartido. Las pistas que ya tienen archivo local
+/// (adoptadas, de entradas locales o reseteadas tras un fallo) se procesan sin
+/// volver a invocar a `yt-dlp`.
 ///
 /// Usa el pipeline compartido de `soniq-metadata` (`prepare_for_write` +
-/// `write_metadata`): merge de campos, portada óptima (`>= 0.80`, Apple > Spotify >
+/// `write_metadata`): merge de campos, portada ?ptima (`>= 0.80`, Apple > Spotify >
 /// Deezer) y letras sincronizadas, **sin renombrar** el archivo y respetando el
 /// umbral configurable (`MetadataSettings`). Deduplica contra descargas manuales y
 /// pistas ya conocidas. `cancelled` permite abortar la corrida entre pistas.
@@ -2856,7 +3186,7 @@ fn process_new_pending_downloads(
         .map(PathBuf::from)
         .filter(|path| path.is_file());
     // B1 (Y9): las opciones de descarga de Ajustes (`PlaylistSettings`) se
-    // aplican a la descarga automática (calidad, contenedor, embeds,
+    // aplican a la descarga autom?tica (calidad, contenedor, embeds,
     // `skip_existing`); los reintentos los gestiona `download_with_retry`.
     let playlist_settings = load_playlist_settings(db)
         .map_err(|error| format!("no se pudo leer las opciones de playlist: {error}"))?;
@@ -2871,8 +3201,8 @@ fn process_new_pending_downloads(
     let rt =
         Runtime::new().map_err(|error| format!("no se pudo iniciar el runtime async: {error}"))?;
 
-    // Proveedores automáticos: Deezer, Spotify y BetterLyrics. Apple queda
-    // fuera por su límite global de ~3 s por petición, que frena el prefetch.
+    // Proveedores autom?ticos: Deezer, Spotify y BetterLyrics. Apple queda
+    // fuera por su l?mite global de ~3 s por petici?n, que frena el prefetch.
     let http = HttpClient::with_timeout(Duration::from_secs(10));
     let registry = ProviderRegistry::with_all_providers(http);
     let mut registry = register_spotify_auto(db, registry)?;
@@ -2880,8 +3210,8 @@ fn process_new_pending_downloads(
     // Gestor de letras sincronizadas (BetterLyrics + LRCLIB, solo LRC).
     let mut lyrics_manager = LyricsManager::default();
 
-    // B2 (Y9): el auto-write respeta `auto_write_enabled` (si está apagado,
-    // todas las pistas van a revisión manual con su archivo local) y
+    // B2 (Y9): el auto-write respeta `auto_write_enabled` (si est? apagado,
+    // todas las pistas van a revisi?n manual con su archivo local) y
     // `prefetch_lyrics` decide si se consultan letras sincronizadas.
     let metadata_settings = load_metadata_settings(db)
         .map_err(|error| format!("no se pudo leer las opciones de metadatos: {error}"))?;
@@ -2889,16 +3219,15 @@ fn process_new_pending_downloads(
     let auto_write_enabled = metadata_settings.auto_write_enabled;
     let prefetch_lyrics = metadata_settings.prefetch_lyrics;
 
-    // Pistas pendientes sin descargar, ordenadas por posición remota
-    // (`yt_position`); si no hay estado remoto se usan las persistidas en DB.
+    // Pistas pendientes por adquirir o por analizar, ordenadas por posici?n
+    // remota (`yt_position`); si no hay estado remoto se usan las persistidas.
     let positions = track_positions_map(db, playlist.id, remote)?;
-    let pending: Vec<TrackRecord> = db
+    let mut pending: Vec<TrackRecord> = db
         .list_playlist_tracks(playlist.id)
         .map_err(|error| format!("no se pudieron leer las pistas: {error}"))?
         .into_iter()
-        .filter(|track| track.status == TrackStatus::Pending && track.local_path.is_none())
+        .filter(should_process_track)
         .collect();
-    let mut pending = pending;
     pending.sort_by_key(|track| positions.get(&track.video_id).copied().unwrap_or(i64::MAX));
 
     let updated_at = now_unix_ms();
@@ -2914,12 +3243,49 @@ fn process_new_pending_downloads(
             break;
         }
 
+        let mut track = track;
+        let existing_local = track
+            .local_path
+            .as_deref()
+            .map(PathBuf::from)
+            .filter(|path| path.is_file());
+
+        // Pista con archivo local ya disponible (dedupe/entrada local/fallo
+        // previo): resolver metadatos sin volver a invocar a `yt-dlp`.
+        if let Some(local_path) = existing_local {
+            outcome.processed += 1;
+            let resolution = resolve_track_metadata(
+                db,
+                &track,
+                &local_path,
+                &rt,
+                &mut registry,
+                &mut lyrics_manager,
+                auto_write_enabled,
+                threshold,
+                prefetch_lyrics,
+                tx,
+                updated_at,
+            );
+            if resolution == MetadataResolution::Failed {
+                outcome.failed += 1;
+            }
+            continue;
+        }
+        // Si el registro apuntaba a un archivo desaparecido, se trata como
+        // descarga pendiente y se limpia la ruta hu?rfana.
+        if track.local_path.is_some() {
+            track.local_path = None;
+            track.file_size = None;
+            track.file_mtime_ns = None;
+        }
+
         // Dedupe con descargas manuales/conocidas: una pista ya descargada o
-        // presente en el historial con archivo válido no se vuelve a bajar; se
-        // adopta su `local_path` (queda Pending y entra al `.m3u` vía delta).
+        // presente en el historial con archivo v?lido no se vuelve a bajar; se
+        // adopta su `local_path` y se resuelven metadatos/letras sobre ?l.
         if let Some(existing_file) = find_existing_download(db, &track.video_id) {
             match adopt_existing_download(db, &track.video_id, &existing_file, &track.title) {
-                Ok(_) => {
+                Ok(adopted) => {
                     outcome.skipped_existing += 1;
                     send_log(
                         tx,
@@ -2930,6 +3296,23 @@ fn process_new_pending_downloads(
                             existing_file.display()
                         ),
                     );
+                    outcome.processed += 1;
+                    let resolution = resolve_track_metadata(
+                        db,
+                        &adopted,
+                        &existing_file,
+                        &rt,
+                        &mut registry,
+                        &mut lyrics_manager,
+                        auto_write_enabled,
+                        threshold,
+                        prefetch_lyrics,
+                        tx,
+                        updated_at,
+                    );
+                    if resolution == MetadataResolution::Failed {
+                        outcome.failed += 1;
+                    }
                 }
                 Err(error) => {
                     outcome.failed += 1;
@@ -2956,7 +3339,7 @@ fn process_new_pending_downloads(
         send_log(
             tx,
             LogLevel::Info,
-            format!("Descargando {} ({})…", track.title, track.video_id),
+            format!("Descargando {} ({})?", track.title, track.video_id),
         );
 
         let result = download_with_retry(
@@ -2976,7 +3359,7 @@ fn process_new_pending_downloads(
                     tx,
                     LogLevel::Error,
                     format!(
-                        "Descarga falló para {}: {}",
+                        "Descarga fall? para {}: {}",
                         track.title,
                         result.last_error.unwrap_or_default()
                     ),
@@ -2985,13 +3368,13 @@ fn process_new_pending_downloads(
             }
             TrackDownloadStatus::Downloaded => {}
             TrackDownloadStatus::Pending => {
-                // Cancelación solicitada: la pista queda tal cual (Pending sin
-                // tocar) para que el próximo sync la recoja.
+                // Cancelaci?n solicitada: la pista queda tal cual (Pending sin
+                // tocar) para que el pr?ximo sync la recoja.
                 if cancelled.load(Ordering::Relaxed) {
                     send_log(
                         tx,
                         LogLevel::Warning,
-                        "Cancelación atendida; deteniendo descargas.".to_string(),
+                        "Cancelaci?n atendida; deteniendo descargas.".to_string(),
                     );
                     break;
                 }
@@ -3018,100 +3401,35 @@ fn process_new_pending_downloads(
 
         outcome.processed += 1;
 
-        // --- Metadatos -----------------------------------------------------
-        let artist_for_search = normalize_artist(&track.artist);
-        let artist_for_search = if artist_for_search.is_empty() {
-            track.artist.clone()
-        } else {
-            artist_for_search
-        };
-        let file_info = FileInfo::new(&track.title, &artist_for_search, "", track.duration_ms);
-        let mut candidates =
-            search_candidates(&rt, &mut registry, &artist_for_search, &track.title);
-        score_and_sort(&file_info, &mut candidates);
+        // Recién descargada: recorta a cuadrado la miniatura de YouTube antes
+        // de resolver metadatos (la portada del proveedor, si aparece, se
+        // escribe después con el mismo criterio).
+        square_crop_downloaded_cover(db, Path::new(&local_path), tx);
 
-        let auto_pick = if auto_write_enabled {
-            candidates
-                .iter()
-                .position(|candidate| is_auto_write_eligible_with_threshold(candidate, threshold))
-        } else {
-            // B2 (Y9): auto-write desactivado en Ajustes — no se aplican tags
-            // de proveedores; todas las pistas van a revisión manual.
-            None
-        };
-
-        match auto_pick {
-            Some(index) => {
-                // Umbral superado (estricto `>`): pipeline compartido — merge de
-                // campos, portada óptima y letras sincronizadas, sin renombrar.
-                // B2 (Y9): las letras se consultan solo con `prefetch_lyrics`.
-                let prepare = rt.block_on(prepare_for_write(
-                    Some(Path::new(&local_path)),
-                    &candidates,
-                    index,
-                    prefetch_lyrics,
-                    Some(&mut lyrics_manager),
-                ));
-                if let Err(error) =
-                    write_track_with_pipeline(db, &track, &prepare.matched, prepare.lyrics, tx, updated_at)
-                {
-                    outcome.failed += 1;
-                    // A5 (Y9): el archivo ya está descargado; conservamos su
-                    // `local_path`/tamaño/`mtime` en el registro (estado
-                    // `Failed`) para que el reintento no lo re-descargue.
-                    record_failed_track(db, &track, Path::new(&local_path), &error, updated_at);
-                    send_log(
-                        tx,
-                        LogLevel::Error,
-                        format!("no se pudo aplicar el candidato a {}: {error}", track.title),
-                    );
-                }
-            }
-            None => {
-                // Bajo umbral o auto-write desactivado: conservar
-                // `Título [videoId].m4a` y marcar como needs_review (Pending)
-                // con score; sigue entrando al .m3u.
-                let top = candidates.first();
-                let confidence = top.map(|c| c.confidence_or_zero()).unwrap_or(0.0);
-                let reason = if !auto_write_enabled {
-                    "auto-escritura desactivada en Ajustes".to_string()
-                } else {
-                    match top {
-                        None => "sin candidatos de proveedores".to_string(),
-                        Some(candidate) => {
-                            let mut missing: Vec<&str> = Vec::new();
-                            if candidate.album.is_empty() {
-                                missing.push("álbum");
-                            }
-                            if !candidate.has_cover() {
-                                missing.push("portada");
-                            }
-                            if confidence * 100.0 <= threshold {
-                                format!("score {:.0}% ≤ {:.0}%", confidence * 100.0, threshold)
-                            } else if !missing.is_empty() {
-                                format!("faltan campos: {}", missing.join(", "))
-                            } else {
-                                "candidato no elegible".to_string()
-                            }
-                        }
-                    }
-                };
-
-                // A6 (Y9): bajo el umbral NO se escribe ningún tag (Etapa 6 de
-                // `STAGES_RUST.md`): el archivo conserva `Título [videoId].m4a`
-                // y queda `needs_review` (Pending) con el score del candidato.
-                record_pending_track(db, &track, Path::new(&local_path), confidence, updated_at);
-
-                send_log(
-                    tx,
-                    LogLevel::Warning,
-                    format!(
-                        "Sin auto-escritura para {} (score {:.0}%, {reason}); queda para revisión manual",
-                        track.title,
-                        confidence * 100.0
-                    ),
-                );
-            }
+        // --- Metadatos y letras -------------------------------------------
+        let mut metadata_track = track.clone();
+        metadata_track.local_path = Some(local_path.clone());
+        metadata_track.file_size = std::fs::metadata(&local_path)
+            .ok()
+            .map(|meta| meta.len() as i64);
+        metadata_track.file_mtime_ns = capture_file_times(&local_path)
+            .ok()
+            .map(|times| times.mtime_ns as i64);
+        let resolution = resolve_track_metadata(
+            db,
+            &metadata_track,
+            Path::new(&local_path),
+            &rt,
+            &mut registry,
+            &mut lyrics_manager,
+            auto_write_enabled,
+            threshold,
+            prefetch_lyrics,
+            tx,
+            updated_at,
+        );
+        if resolution == MetadataResolution::Failed {
+            outcome.failed += 1;
         }
     }
 
@@ -3151,16 +3469,9 @@ pub fn retry_failed_downloads(
         format!("Reintentando {} pista(s) fallida(s)…", failed.len()),
     );
 
-    // Resetear a Pending para que `process_new_pending_downloads` las recoja.
-    let updated_at = now_unix_ms();
-    for track in &failed {
-        let mut record = track.clone();
-        record.status = TrackStatus::Pending;
-        record.last_error = None;
-        record.updated_at = updated_at;
-        db.upsert_track(&record)
-            .map_err(|error| format!("no se pudo resetear la pista {}: {error}", track.video_id))?;
-    }
+    // Resetear a Pending para que `process_new_pending_downloads` las recoja
+    // (las que ya tienen archivo resuelven solo metadatos, sin re-descargar).
+    reset_failed_tracks(db, playlist.id, None)?;
 
     let outcome = process_new_pending_downloads(db, playlist, remote, yt_dlp, cancelled, tx)?;
     Ok(outcome.processed)
@@ -3326,8 +3637,23 @@ pub fn apply_manual_candidate(
         .filter(|url| !url.is_empty())
         .or(pick.cover_url.as_deref().map(str::trim).filter(|url| !url.is_empty()));
     let blocking_client = reqwest::blocking::Client::new();
-    let cover_bytes = effective_cover
-        .and_then(|url| download_cover_bytes(&blocking_client, url).ok());
+    let cover_bytes = match effective_cover {
+        Some(url) => match download_cover_bytes(&blocking_client, url) {
+            Ok(bytes) => Some(bytes),
+            Err(error) => {
+                send_log(
+                    tx,
+                    LogLevel::Warning,
+                    format!(
+                        "No se pudo descargar la portada de {}: {error}",
+                        track.title
+                    ),
+                );
+                None
+            }
+        },
+        None => None,
+    };
 
     let rt =
         Runtime::new().map_err(|error| format!("no se pudo iniciar el runtime async: {error}"))?;
@@ -3405,10 +3731,23 @@ pub fn accept_manual_metadata(
         ..MatchCandidate::default()
     };
     let blocking_client = reqwest::blocking::Client::new();
-    let cover_bytes = pick
-        .cover_url
-        .as_deref()
-        .and_then(|url| download_cover_bytes(&blocking_client, url).ok());
+    let cover_bytes = match pick.cover_url.as_deref() {
+        Some(url) => match download_cover_bytes(&blocking_client, url) {
+            Ok(bytes) => Some(bytes),
+            Err(error) => {
+                send_log(
+                    tx,
+                    LogLevel::Warning,
+                    format!(
+                        "No se pudo descargar la portada de {}: {error}",
+                        track.title
+                    ),
+                );
+                None
+            }
+        },
+        None => None,
+    };
     let updated_at = now_unix_ms();
     apply_candidate_to_track(
         db,
@@ -3633,12 +3972,16 @@ async fn run_metadata_prepare_edit_async(
     db: &Database,
 ) -> Result<MetadataEditData, String> {
     let (_registry, mut lyrics_manager) = metadata_providers(db)?;
+    let metadata_settings = load_metadata_settings(db)
+        .map_err(|error| format!("no se pudo leer las opciones de metadatos: {error}"))?;
+    let threshold = metadata_settings.auto_write_threshold as f64;
     let prepare = prepare_for_write(
         Some(&path),
         &matches,
         candidate_index,
         include_lyrics,
         Some(&mut lyrics_manager),
+        threshold,
     )
     .await;
     let file_lyrics = read_local_metadata(&path)
@@ -3652,12 +3995,27 @@ async fn run_metadata_prepare_edit_async(
 }
 
 /// Escribe metadatos locales sin renombrar, descargando la portada si hace falta.
-async fn run_metadata_write_async(path: PathBuf, metadata: FinalMetadata) -> Result<String, String> {
-    let options = soniq_metadata::WriteOptions::default(); // preserve_mtime = true por defecto
-    write_metadata(&path, &metadata, options)
+async fn run_metadata_write_async(
+    path: PathBuf,
+    metadata: FinalMetadata,
+    tx: &Sender<BackgroundMessage>,
+) -> Result<String, String> {
+    let outcome = write_metadata(&path, &metadata)
         .await
-        .map(|_| format!("Metadatos escritos en {}", path.display()))
-        .map_err(|error| format!("no se pudieron escribir los metadatos: {error}"))
+        .map_err(|error| format!("no se pudieron escribir los metadatos: {error}"))?;
+
+    if let Some(error) = &outcome.cover_error {
+        send_log(
+            tx,
+            LogLevel::Error,
+            format!(
+                "No se pudo descargar la portada para {}: {error}",
+                path.display()
+            ),
+        );
+    }
+
+    Ok(format!("Metadatos escritos en {}", path.display()))
 }
 
 /// Aplica un orden `mtime` secuencial a una lista de rutas.
@@ -3823,7 +4181,6 @@ pub fn spawn_metadata_prepare_edit(
 }
 
 pub fn spawn_metadata_write(
-    db_path: PathBuf,
     path: PathBuf,
     metadata: FinalMetadata,
     kind: MetadataWriteKind,
@@ -3834,8 +4191,7 @@ pub fn spawn_metadata_write(
         let result = (|| -> Result<String, String> {
             let rt = Runtime::new()
                 .map_err(|error| format!("no se pudo iniciar el runtime async: {error}"))?;
-            let _db = open_metadata_db(&db_path)?;
-            rt.block_on(run_metadata_write_async(path, metadata))
+            rt.block_on(run_metadata_write_async(path, metadata, &tx))
         })();
         let _ = tx.send(BackgroundMessage::MetadataWriteDone {
             path: path_for_message,
@@ -3869,7 +4225,7 @@ pub fn spawn_metadata_direct_write(
                 &db,
             ))?;
             let metadata = FinalMetadata::from_prepare(&prepare.prepare);
-            rt.block_on(run_metadata_write_async(path, metadata))
+            rt.block_on(run_metadata_write_async(path, metadata, &tx))
         })();
         let _ = tx.send(BackgroundMessage::MetadataWriteDone {
             path: path_for_message,
@@ -3909,12 +4265,16 @@ pub fn spawn_metadata_auto_write_prepare(
                 .map_err(|error| format!("no se pudo iniciar el runtime async: {error}"))?;
             let db = open_metadata_db(&db_path)?;
             let (_registry, mut lyrics_manager) = metadata_providers(&db)?;
+            let metadata_settings = load_metadata_settings(&db)
+                .map_err(|error| format!("no se pudo leer las opciones de metadatos: {error}"))?;
+            let threshold = metadata_settings.auto_write_threshold as f64;
             let prepared = rt.block_on(prepare_for_write(
                 Some(&path),
                 &matches,
                 candidate_index,
                 false,
                 Some(&mut lyrics_manager),
+                threshold,
             ));
             Ok(prepared)
         })();
@@ -5250,11 +5610,21 @@ mod tests {
             .collect();
         soniq_m3u::write_atomic(&m3u_path, &initial, soniq_m3u::WriteOptions::default()).unwrap();
 
+        let original_mtimes: Vec<i128> = ["vidA", "vidB", "vidC"]
+            .iter()
+            .map(|id| {
+                capture_file_times(&root.join(format!("{id}.m4a")))
+                    .unwrap()
+                    .mtime_ns
+            })
+            .collect();
+
         let playlist = db.get_playlist(playlist_id).unwrap().unwrap();
         let (tx, _rx) = std::sync::mpsc::channel();
         let (added, stamped) = finalize_new_tracks(&db, &playlist, &[], &tx).unwrap();
         assert_eq!(added, 1);
-        assert_eq!(stamped, 4);
+        // Solo el delta nuevo recibe mtime; las pistas existentes no se re-estampan.
+        assert_eq!(stamped, 1);
 
         let entries = soniq_m3u::parse_file(&m3u_path).unwrap();
         let ids: Vec<String> = entries
@@ -5270,20 +5640,19 @@ mod tests {
             .collect();
         assert_eq!(ids, vec!["vidC", "vidD", "vidA", "vidB"]);
 
-        let times: Vec<i128> = ["vidC", "vidD", "vidA", "vidB"]
-            .iter()
-            .map(|id| {
-                capture_file_times(&root.join(format!("{id}.m4a")))
-                    .unwrap()
-                    .mtime_ns
-            })
-            .collect();
-        for pair in times.windows(2) {
-            assert!(
-                pair[0] > pair[1],
-                "el mtime debe descender según el orden del .m3u: {times:?}"
-            );
+        for (id, before) in ["vidA", "vidB", "vidC"].iter().zip(original_mtimes) {
+            let after = capture_file_times(&root.join(format!("{id}.m4a")))
+                .unwrap()
+                .mtime_ns;
+            assert_eq!(after, before, "la pista existente {id} no debe re-estamparse");
         }
+        let stamped_new = capture_file_times(&root.join("vidD.m4a"))
+            .unwrap()
+            .mtime_ns;
+        assert_eq!(
+            db.get_track("vidD").unwrap().unwrap().file_mtime_ns,
+            Some(stamped_new as i64)
+        );
 
         // Segunda pasada sin cambios: no reescribe ni re-estampa.
         let (added_again, stamped_again) = finalize_new_tracks(&db, &playlist, &[], &tx).unwrap();
@@ -5292,15 +5661,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    fn m3u_ids(path: &Path) -> Vec<String> {
+        soniq_m3u::parse_file(path)
+            .unwrap()
+            .iter()
+            .map(|entry| {
+                entry
+                    .path
+                    .file_stem()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect()
+    }
+
     #[test]
-    fn finalize_new_tracks_con_snapshot_solo_anexa_el_delta() {
-        let root = temp_dir("m3u-snapshot");
+    fn finalize_new_tracks_con_snapshot_antepone_el_delta_al_inicio() {
+        let root = temp_dir("m3u-snapshot-prepend");
         std::fs::create_dir_all(&root).unwrap();
         let m3u_path = root.join("Aprobada.m3u");
         let mut db = Database::open_in_memory().unwrap();
         let playlist_id = db
             .upsert_playlist(
-                "aprobada-delta",
+                "aprobada-prepend",
                 "Aprobada",
                 &m3u_path.to_string_lossy(),
                 Some(&root.to_string_lossy()),
@@ -5308,7 +5692,14 @@ mod tests {
             )
             .unwrap();
 
-        for (id, position) in [("vidA", 0i64), ("vidB", 1), ("vidC", 2), ("vidD", 3)] {
+        // YouTube: dos nuevas al inicio (D, E) y las aprobadas después (A, B, C).
+        for (id, position) in [
+            ("vidD", 0i64),
+            ("vidE", 1),
+            ("vidA", 2),
+            ("vidB", 3),
+            ("vidC", 4),
+        ] {
             let path = root.join(format!("{id}.m4a"));
             std::fs::write(&path, b"x").unwrap();
             let mut track = TrackRecord::pending(id, format!("Titulo {id}"));
@@ -5331,26 +5722,378 @@ mod tests {
         db.create_snapshot(playlist_id, now_unix_ms(), None, &[])
             .unwrap();
 
+        let original_mtimes: Vec<i128> = ["vidA", "vidB", "vidC"]
+            .iter()
+            .map(|id| {
+                capture_file_times(&root.join(format!("{id}.m4a")))
+                    .unwrap()
+                    .mtime_ns
+            })
+            .collect();
+
         let playlist = db.get_playlist(playlist_id).unwrap().unwrap();
         let (tx, _rx) = std::sync::mpsc::channel();
         let (added, stamped) = finalize_new_tracks(&db, &playlist, &[], &tx).unwrap();
-        assert_eq!(added, 1);
-        assert_eq!(stamped, 1);
+        assert_eq!(added, 2);
+        assert_eq!(stamped, 2);
 
-        let entries = soniq_m3u::parse_file(&m3u_path).unwrap();
-        let ids: Vec<String> = entries
-            .iter()
-            .map(|entry| {
-                entry
-                    .path
-                    .file_stem()
-                    .unwrap()
-                    .to_string_lossy()
-                    .into_owned()
+        // Las aprobadas conservan su orden relativo y el delta se antepone
+        // en el mismo orden que YouTube.
+        assert_eq!(m3u_ids(&m3u_path), vec!["vidD", "vidE", "vidA", "vidB", "vidC"]);
+
+        let d_time = capture_file_times(&root.join("vidD.m4a"))
+            .unwrap()
+            .mtime_ns;
+        let e_time = capture_file_times(&root.join("vidE.m4a"))
+            .unwrap()
+            .mtime_ns;
+        assert!(
+            d_time > e_time,
+            "la primera nueva en YouTube debe tener el mtime más reciente"
+        );
+        assert_eq!(d_time - e_time, DEFAULT_INTERVAL_MS as i128 * 1_000_000);
+        for (id, before) in ["vidA", "vidB", "vidC"].iter().zip(original_mtimes) {
+            let after = capture_file_times(&root.join(format!("{id}.m4a")))
+                .unwrap()
+                .mtime_ns;
+            assert_eq!(after, before, "la pista aprobada {id} no debe re-estamparse");
+        }
+
+        // Segunda pasada: no duplica ni re-estampa nada.
+        let (added_again, stamped_again) = finalize_new_tracks(&db, &playlist, &[], &tx).unwrap();
+        assert_eq!((added_again, stamped_again), (0, 0));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn finalize_new_tracks_con_snapshot_inserta_delta_intermedio_sin_reordenar_aprobadas() {
+        let root = temp_dir("m3u-snapshot-middle");
+        std::fs::create_dir_all(&root).unwrap();
+        let m3u_path = root.join("Aprobada.m3u");
+        let mut db = Database::open_in_memory().unwrap();
+        let playlist_id = db
+            .upsert_playlist(
+                "aprobada-middle",
+                "Aprobada",
+                &m3u_path.to_string_lossy(),
+                Some(&root.to_string_lossy()),
+                now_unix_ms(),
+            )
+            .unwrap();
+
+        // YouTube: A (aprobada), D (nueva), B (aprobada), E (nueva), C (aprobada).
+        for (id, position) in [
+            ("vidA", 0i64),
+            ("vidD", 1),
+            ("vidB", 2),
+            ("vidE", 3),
+            ("vidC", 4),
+        ] {
+            let path = root.join(format!("{id}.m4a"));
+            std::fs::write(&path, b"x").unwrap();
+            let mut track = TrackRecord::pending(id, format!("Titulo {id}"));
+            track.status = TrackStatus::Downloaded;
+            track.local_path = Some(path.to_string_lossy().into_owned());
+            db.upsert_track(&track).unwrap();
+            db.upsert_playlist_track(playlist_id, id, Some(position), true)
+                .unwrap();
+        }
+        let initial: Vec<WriteEntry> = ["vidA", "vidB", "vidC"]
+            .into_iter()
+            .map(|id| WriteEntry {
+                path: root.join(format!("{id}.m4a")),
+                title: format!("Titulo {id}"),
+                duration_ms: 0,
             })
             .collect();
-        // Con snapshot aprobado no se reordena lo bloqueado: el delta va al final.
-        assert_eq!(ids, vec!["vidA", "vidB", "vidC", "vidD"]);
+        soniq_m3u::write_atomic(&m3u_path, &initial, soniq_m3u::WriteOptions::default()).unwrap();
+        db.create_snapshot(playlist_id, now_unix_ms(), None, &[])
+            .unwrap();
+
+        let playlist = db.get_playlist(playlist_id).unwrap().unwrap();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let (added, stamped) = finalize_new_tracks(&db, &playlist, &[], &tx).unwrap();
+        assert_eq!((added, stamped), (2, 2));
+        assert_eq!(
+            m3u_ids(&m3u_path),
+            vec!["vidA", "vidD", "vidB", "vidE", "vidC"]
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn finalize_new_tracks_crea_m3u_inexistente_con_el_delta() {
+        let root = temp_dir("m3u-missing");
+        std::fs::create_dir_all(&root).unwrap();
+        let m3u_path = root.join("Nueva.m3u");
+        let db = Database::open_in_memory().unwrap();
+        let playlist_id = db
+            .upsert_playlist(
+                "m3u-missing",
+                "Nueva",
+                &m3u_path.to_string_lossy(),
+                Some(&root.to_string_lossy()),
+                now_unix_ms(),
+            )
+            .unwrap();
+
+        for (id, position) in [("vidB", 0i64), ("vidA", 1)] {
+            let path = root.join(format!("{id}.m4a"));
+            std::fs::write(&path, b"x").unwrap();
+            let mut track = TrackRecord::pending(id, format!("Titulo {id}"));
+            track.status = TrackStatus::Downloaded;
+            track.local_path = Some(path.to_string_lossy().into_owned());
+            db.upsert_track(&track).unwrap();
+            db.upsert_playlist_track(playlist_id, id, Some(position), true)
+                .unwrap();
+        }
+
+        let playlist = db.get_playlist(playlist_id).unwrap().unwrap();
+        let (tx, mut rx) = std::sync::mpsc::channel();
+        let (added, stamped) = finalize_new_tracks(&db, &playlist, &[], &tx).unwrap();
+        assert_eq!((added, stamped), (2, 2));
+        assert!(m3u_path.is_file());
+
+        let content = std::fs::read_to_string(&m3u_path).unwrap();
+        assert!(content.starts_with("#EXTM3U\n"), "{content}");
+        assert!(content.contains("vidB.m4a"), "{content}");
+        assert!(!content.contains(&root.to_string_lossy().to_string()), "rutas relativas: {content}");
+        // Orden según YouTube (vidB posición 0, vidA posición 1).
+        assert_eq!(m3u_ids(&m3u_path), vec!["vidB", "vidA"]);
+
+        let b_time = capture_file_times(&root.join("vidB.m4a"))
+            .unwrap()
+            .mtime_ns;
+        let a_time = capture_file_times(&root.join("vidA.m4a"))
+            .unwrap()
+            .mtime_ns;
+        assert!(b_time > a_time);
+
+        let mut warned = false;
+        while let Ok(message) = rx.try_recv() {
+            if let BackgroundMessage::Log(LogLevel::Warning, text) = message {
+                warned = text.contains("no existía");
+            }
+        }
+        assert!(warned, "debe registrarse aviso al crear el .m3u de nuevo");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn finalize_new_tracks_sin_snapshot_con_entrada_no_resoluble_inserta_sin_reordenar_a_ciegas() {
+        let root = temp_dir("m3u-unresolved");
+        std::fs::create_dir_all(&root).unwrap();
+        let m3u_path = root.join("Mixta.m3u");
+        let db = Database::open_in_memory().unwrap();
+        let playlist_id = db
+            .upsert_playlist(
+                "mixta-unresolved",
+                "Mixta",
+                &m3u_path.to_string_lossy(),
+                Some(&root.to_string_lossy()),
+                now_unix_ms(),
+            )
+            .unwrap();
+
+        for (id, position) in [("vidC", 0i64), ("vidA", 2), ("vidB", 4)] {
+            let path = root.join(format!("{id}.m4a"));
+            std::fs::write(&path, b"x").unwrap();
+            let mut track = TrackRecord::pending(id, format!("Titulo {id}"));
+            track.status = TrackStatus::Downloaded;
+            track.local_path = Some(path.to_string_lossy().into_owned());
+            db.upsert_track(&track).unwrap();
+            db.upsert_playlist_track(playlist_id, id, Some(position), true)
+                .unwrap();
+        }
+
+        let legacy = root.join("legado.m4a");
+        std::fs::write(&legacy, b"x").unwrap();
+        let initial: Vec<WriteEntry> = vec![
+            WriteEntry {
+                path: legacy.clone(),
+                title: "Legado".to_string(),
+                duration_ms: 0,
+            },
+            WriteEntry {
+                path: root.join("vidA.m4a"),
+                title: "Titulo vidA".to_string(),
+                duration_ms: 0,
+            },
+            WriteEntry {
+                path: root.join("vidB.m4a"),
+                title: "Titulo vidB".to_string(),
+                duration_ms: 0,
+            },
+        ];
+        soniq_m3u::write_atomic(&m3u_path, &initial, soniq_m3u::WriteOptions::default()).unwrap();
+
+        let a_before = capture_file_times(&root.join("vidA.m4a"))
+            .unwrap()
+            .mtime_ns;
+        let b_before = capture_file_times(&root.join("vidB.m4a"))
+            .unwrap()
+            .mtime_ns;
+        let legacy_before = capture_file_times(&legacy).unwrap().mtime_ns;
+
+        let playlist = db.get_playlist(playlist_id).unwrap().unwrap();
+        let (tx, mut rx) = std::sync::mpsc::channel();
+        let (added, stamped) = finalize_new_tracks(&db, &playlist, &[], &tx).unwrap();
+        assert_eq!((added, stamped), (1, 1));
+        // La entrada legada se conserva en su sitio; la nueva (posición 0) se
+        // inserta antes de la primera entrada resoluble con posición mayor.
+        assert_eq!(
+            m3u_ids(&m3u_path),
+            vec!["legado", "vidC", "vidA", "vidB"]
+        );
+        assert_eq!(
+            capture_file_times(&root.join("vidA.m4a")).unwrap().mtime_ns,
+            a_before
+        );
+        assert_eq!(
+            capture_file_times(&root.join("vidB.m4a")).unwrap().mtime_ns,
+            b_before
+        );
+        assert_eq!(capture_file_times(&legacy).unwrap().mtime_ns, legacy_before);
+
+        let mut warned = false;
+        while let Ok(message) = rx.try_recv() {
+            if let BackgroundMessage::Log(LogLevel::Warning, text) = message {
+                if text.contains("sin videoId") || text.contains("sin posición") {
+                    warned = true;
+                }
+            }
+        }
+        assert!(warned, "debe avisarse de la entrada sin posición");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn should_process_track_distingue_pendientes_adoptadas_de_revision() {
+        let mut sin_archivo = TrackRecord::pending("vid1", "Uno");
+        assert!(should_process_track(&sin_archivo));
+
+        let mut adoptada = TrackRecord::pending("vid2", "Dos");
+        adoptada.local_path = Some(r"C:\Music\dos.m4a".to_string());
+        adoptada.metadata_score = None;
+        assert!(should_process_track(&adoptada));
+
+        let mut revision = adoptada.clone();
+        revision.metadata_score = Some(0.0);
+        assert!(!should_process_track(&revision));
+
+        let mut fallida = adoptada.clone();
+        fallida.status = TrackStatus::Failed;
+        assert!(!should_process_track(&fallida));
+
+        let mut descargada = adoptada;
+        descargada.status = TrackStatus::Downloaded;
+        assert!(!should_process_track(&descargada));
+
+        sin_archivo.status = TrackStatus::Pending;
+        assert!(sin_archivo.local_path.is_none());
+    }
+
+    #[test]
+    fn reset_failed_tracks_conserva_archivo_y_habilita_metadatos_sin_redescargar() {
+        let root = temp_dir("reset-failed");
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("vid1.m4a");
+        std::fs::write(&file, b"audio").unwrap();
+
+        let db = Database::open_in_memory().unwrap();
+        let playlist_id = db
+            .upsert_playlist("reset", "Reset", "reset.m3u", None, now_unix_ms())
+            .unwrap();
+
+        let mut con_archivo = TrackRecord::pending("vid1", "Uno");
+        con_archivo.status = TrackStatus::Failed;
+        con_archivo.local_path = Some(file.to_string_lossy().into_owned());
+        con_archivo.metadata_score = Some(0.4);
+        con_archivo.last_error = Some("fallo metadatos".to_string());
+        db.upsert_track(&con_archivo).unwrap();
+        db.upsert_playlist_track(playlist_id, "vid1", Some(0), true)
+            .unwrap();
+
+        let mut fuera_de_youtube = TrackRecord::pending("vid2", "Dos");
+        fuera_de_youtube.status = TrackStatus::Failed;
+        fuera_de_youtube.last_error = Some("fallo descarga".to_string());
+        db.upsert_track(&fuera_de_youtube).unwrap();
+        db.upsert_playlist_track(playlist_id, "vid2", Some(1), true)
+            .unwrap();
+
+        let mut en_youtube = HashSet::new();
+        en_youtube.insert("vid1".to_string());
+        let reset = reset_failed_tracks(&db, playlist_id, Some(&en_youtube)).unwrap();
+        assert_eq!(reset, 1);
+
+        let retried = db.get_track("vid1").unwrap().unwrap();
+        assert_eq!(retried.status, TrackStatus::Pending);
+        assert_eq!(retried.local_path.as_deref(), Some(file.to_string_lossy().as_ref()));
+        assert_eq!(retried.metadata_score, None);
+        assert_eq!(retried.lyrics_status, LyricsStatus::None);
+        assert!(retried.last_error.is_none());
+        // Al quedar Pending con archivo y sin score, el pipeline la procesa
+        // solo con metadatos (no vuelve a invocar a yt-dlp).
+        assert!(should_process_track(&retried));
+
+        let untouched = db.get_track("vid2").unwrap().unwrap();
+        assert_eq!(untouched.status, TrackStatus::Failed);
+
+        // Sin filtro (botón "Reintentar fallidas") se resetean todas.
+        assert_eq!(reset_failed_tracks(&db, playlist_id, None).unwrap(), 1);
+        assert_eq!(
+            db.get_track("vid2").unwrap().unwrap().status,
+            TrackStatus::Pending
+        );
+        assert!(should_process_track(&db.get_track("vid2").unwrap().unwrap()));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn finalize_new_tracks_no_anade_failed_ni_pending_sin_analizar() {
+        let root = temp_dir("m3u-exclude-unprocessed");
+        std::fs::create_dir_all(&root).unwrap();
+        let m3u_path = root.join("Lista.m3u");
+        let db = Database::open_in_memory().unwrap();
+        let playlist_id = db
+            .upsert_playlist(
+                "exclude-unprocessed",
+                "Lista",
+                &m3u_path.to_string_lossy(),
+                Some(&root.to_string_lossy()),
+                now_unix_ms(),
+            )
+            .unwrap();
+        let initial: Vec<WriteEntry> = Vec::new();
+        soniq_m3u::write_atomic(&m3u_path, &initial, soniq_m3u::WriteOptions::default()).unwrap();
+
+        for (id, status, score) in [
+            ("vid_fail", TrackStatus::Failed, None),
+            ("vid_pending_sin_score", TrackStatus::Pending, None),
+            ("vid_pending_revision", TrackStatus::Pending, Some(0.4)),
+        ] {
+            let path = root.join(format!("{id}.m4a"));
+            std::fs::write(&path, b"x").unwrap();
+            let mut track = TrackRecord::pending(id, id);
+            track.status = status;
+            track.local_path = Some(path.to_string_lossy().into_owned());
+            track.metadata_score = score;
+            db.upsert_track(&track).unwrap();
+            db.upsert_playlist_track(playlist_id, id, Some(0), true)
+                .unwrap();
+        }
+
+        let playlist = db.get_playlist(playlist_id).unwrap().unwrap();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let (added, stamped) = finalize_new_tracks(&db, &playlist, &[], &tx).unwrap();
+        // Solo la pista Pending con score (needs_review) entra al .m3u.
+        assert_eq!((added, stamped), (1, 1));
+        assert_eq!(m3u_ids(&m3u_path), vec!["vid_pending_revision"]);
 
         let _ = std::fs::remove_dir_all(&root);
     }

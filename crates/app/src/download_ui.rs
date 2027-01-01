@@ -1488,10 +1488,17 @@ fn toggle_chip(
 
 /// Extrae la resolución (`ANCHOxALTO`) de una URL de portada. Devuelve el
 /// patrón encontrado (`600x600bb`, `300x300`, etc.) o `None` si la URL no lo
-/// trae embebido (p. ej. las de Spotify).
+/// trae embebido. Las URLs de Spotify (`i.scdn.co`) no traen resolución, pero
+/// todas devuelven `640x640`, así que se informa como valor fijo.
 pub(crate) fn cover_resolution(url: &str) -> Option<String> {
     let re = regex::Regex::new(r"(\d{2,4}x\d{2,4})").ok()?;
-    re.captures(url).map(|caps| caps[1].to_string())
+    if let Some(caps) = re.captures(url) {
+        return Some(caps[1].to_string());
+    }
+    if url.contains("i.scdn.co") {
+        return Some("640x640".to_string());
+    }
+    None
 }
 
 pub(crate) fn thumbnail(url: Option<&str>, size: f32) -> AnyElement {

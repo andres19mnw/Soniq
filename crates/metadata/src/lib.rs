@@ -63,7 +63,4 @@ pub use pipeline::{
     AnalyzeOverrides, PrepareResult, DEFAULT_AUTO_WRITE_THRESHOLD_PCT,
 };
 pub use scan::{is_audio_path, scan_folder, AudioFileEntry, AUDIO_EXTENSIONS};
-pub use writer::{
-    write_metadata, write_metadata_with_cover, write_metadata_with_http, FinalMetadata,
-    WriteOptions, WriteOutcome,
-};
+pub use writer::{write_metadata, write_metadata_with_cover, FinalMetadata, WriteOutcome};

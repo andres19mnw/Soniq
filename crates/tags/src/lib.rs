@@ -156,7 +156,7 @@ pub struct TagUpdate {
     pub composer: Option<String>,
     /// `Some("")` limpia la letra explícitamente.
     pub lyrics: Option<String>,
-    /// Imagen cruda; se recorta a cuadrado JPEG 95 si `process_cover` está activo.
+    /// Imagen cruda; se guarda tal cual salvo que `process_cover` esté activo.
     pub cover: Option<Vec<u8>>,
     pub clear_cover: bool,
 }
@@ -166,7 +166,9 @@ pub struct TagUpdate {
 pub struct WriteTagOptions {
     /// Captura y restaura `atime_ns`/`mtime_ns` del audio.
     pub preserve_mtime: bool,
-    /// Recorta a cuadrado centrado y recodifica la portada en JPEG 95.
+    /// Recorta a cuadrado centrado y recodifica la portada en JPEG 95. Solo lo
+    /// usa el recorte de la miniatura descargada; el resto de portadas
+    /// (proveedores, ya cuadradas) se escriben sin re-codificar.
     pub process_cover: bool,
 }
 
@@ -174,9 +176,39 @@ impl Default for WriteTagOptions {
     fn default() -> Self {
         Self {
             preserve_mtime: true,
-            process_cover: true,
+            process_cover: false,
         }
     }
+}
+
+/// Recorta a cuadrado centrado la portada ya incrustada en `path` (la que deja
+/// `yt-dlp`/`ffmpeg` al descargar) y la recodifica en JPEG 95, sin tocar el
+/// resto de tags ni el `mtime`.
+///
+/// Devuelve `Ok(true)` si la portada se reemplazó; `Ok(false)` si no había
+/// portada o ya era cuadrada (no se re-codifica para no perder calidad).
+pub fn square_crop_embedded_cover(path: impl AsRef<Path>) -> Result<bool> {
+    let path = path.as_ref();
+    let tags = read_tags(path)?;
+    let Some(cover) = tags.cover else {
+        return Ok(false);
+    };
+    if cover.width == cover.height {
+        return Ok(false);
+    }
+    let update = TagUpdate {
+        cover: Some(cover.data),
+        ..TagUpdate::default()
+    };
+    write_tags(
+        path,
+        &update,
+        WriteTagOptions {
+            process_cover: true,
+            ..WriteTagOptions::default()
+        },
+    )?;
+    Ok(true)
 }
 
 /// Clasifica una letra ausente/vacía, sincronizada (LRC) o plana.
@@ -324,6 +356,19 @@ fn set_text_if_nonempty(tag: &mut Tag, key: ItemKey, value: &Option<String>) {
     }
 }
 
+/// Descarta todas las portadas embebidas del tag.
+///
+/// Los contenedores M4A/MP4 no guardan el tipo de imagen (`lofty` las devuelve
+/// como `PictureType::Other`), así que `remove_picture_type(CoverFront)` dejaba
+/// intacta la miniatura que `yt-dlp`/`ffmpeg` incrustan al descargar y el
+/// reproductor seguía mostrando la portada vieja. Soniq es dueño de la portada:
+/// reemplazarla o quitarla implica eliminar todas las existentes.
+fn remove_all_pictures(tag: &mut Tag) {
+    while !tag.pictures().is_empty() {
+        tag.remove_picture(0);
+    }
+}
+
 fn apply_update(tag: &mut Tag, update: &TagUpdate, options: WriteTagOptions) -> Result<()> {
     if let Some(value) = &update.title {
         if !value.is_empty() {
@@ -374,7 +419,7 @@ fn apply_update(tag: &mut Tag, update: &TagUpdate, options: WriteTagOptions) -> 
     }
 
     if update.clear_cover {
-        tag.remove_picture_type(PictureType::CoverFront);
+        remove_all_pictures(tag);
     }
     if let Some(raw) = &update.cover {
         if !raw.is_empty() {
@@ -393,7 +438,7 @@ fn apply_update(tag: &mut Tag, update: &TagUpdate, options: WriteTagOptions) -> 
                 .mime_type(mime)
                 .description("Cover")
                 .build();
-            tag.remove_picture_type(PictureType::CoverFront);
+            remove_all_pictures(tag);
             tag.push_picture(picture);
         }
     }
@@ -532,6 +577,64 @@ mod tests {
         assert_eq!(parse_year("2024"), Some(2024));
         assert_eq!(parse_year("2024-05-01"), Some(2024));
         assert_eq!(parse_year(""), None);
+    }
+
+    #[test]
+    fn cover_write_replaces_pictures_of_any_type() {
+        // M4A/MP4 no guardan tipo de imagen: `yt-dlp` deja la miniatura como
+        // `Other`. Al escribir una portada nueva debe quedar solo esa.
+        let mut tag = Tag::new(lofty::tag::TagType::Id3v2);
+        tag.push_picture(
+            Picture::unchecked(vec![0x0A, 0x0B])
+                .pic_type(PictureType::Other)
+                .mime_type(MimeType::Jpeg)
+                .build(),
+        );
+        tag.push_picture(
+            Picture::unchecked(vec![0x0C, 0x0D])
+                .pic_type(PictureType::CoverFront)
+                .mime_type(MimeType::Jpeg)
+                .build(),
+        );
+
+        let image = image::RgbImage::from_pixel(8, 8, image::Rgb([1, 2, 3]));
+        let mut png = Vec::new();
+        image
+            .write_to(
+                &mut std::io::Cursor::new(&mut png),
+                image::ImageFormat::Png,
+            )
+            .expect("png de prueba");
+
+        let update = TagUpdate {
+            cover: Some(png),
+            ..TagUpdate::default()
+        };
+        apply_update(&mut tag, &update, WriteTagOptions::default()).expect("aplicar portada");
+
+        assert_eq!(tag.pictures().len(), 1);
+        let picture = &tag.pictures()[0];
+        assert_eq!(picture.pic_type(), PictureType::CoverFront);
+        // Sin recorte (`process_cover = false` por defecto): bytes intactos.
+        assert!(picture.data().starts_with(&[0x89, b'P', b'N', b'G']));
+    }
+
+    #[test]
+    fn clear_cover_removes_pictures_of_any_type() {
+        let mut tag = Tag::new(lofty::tag::TagType::Id3v2);
+        tag.push_picture(
+            Picture::unchecked(vec![0x0A])
+                .pic_type(PictureType::Other)
+                .mime_type(MimeType::Jpeg)
+                .build(),
+        );
+
+        let update = TagUpdate {
+            clear_cover: true,
+            ..TagUpdate::default()
+        };
+        apply_update(&mut tag, &update, WriteTagOptions::default()).expect("quitar portada");
+        assert!(tag.pictures().is_empty());
     }
 
     #[test]

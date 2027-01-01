@@ -19,7 +19,7 @@ use soniq_storage::{
     KEY_COOKIES_TXT, KEY_YT_DLP,
 };
 
-use crate::state::{resolve_yt_dlp, BackgroundMessage, LogLevel};
+use crate::state::{resolve_yt_dlp, square_crop_downloaded_cover, BackgroundMessage, LogLevel};
 
 /// Namespaces del historial de navegación (`app_history`).
 pub const HISTORY_SEARCH: &str = "search";
@@ -275,6 +275,9 @@ pub fn start_single_download(
         let local_path = result.local_path.clone();
         match result.status {
             TrackDownloadStatus::Downloaded => {
+                if let (Some(db), Some(path)) = (db.as_ref(), local_path.as_deref()) {
+                    square_crop_downloaded_cover(db, Path::new(path), &tx);
+                }
                 let mut history = history_entry(
                     &track,
                     &options_for_task,
@@ -376,7 +379,6 @@ pub fn start_single_download(
             }
         }
     });
-    let _ = &tx; // el canal queda disponible para extensiones de logging de la UI
     Ok(job_id)
 }
 
@@ -492,6 +494,9 @@ pub fn start_playlist_download(
             match result.status {
                 TrackDownloadStatus::Downloaded => {
                     successful += 1;
+                    if let (Some(db), Some(path)) = (db.as_ref(), result.local_path.as_deref()) {
+                        square_crop_downloaded_cover(db, Path::new(path), &tx);
+                    }
                     let mut history = history_entry(
                         entry,
                         &options_for_task,
@@ -573,7 +578,6 @@ pub fn start_playlist_download(
             filepath: None,
         })
     });
-    let _ = &tx;
     Ok(job_id)
 }
 

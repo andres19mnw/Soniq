@@ -35,6 +35,7 @@ pub struct SettingsDraft {
     pub metadata_auto_write_enabled: bool,
     pub metadata_auto_write_threshold: String,
     pub metadata_files_per_page: String,
+    pub metadata_square_cover: bool,
 }
 
 /// Resultado ya saneado y persistido en SQLite.
@@ -77,6 +78,7 @@ impl SettingsDraft {
             metadata_auto_write_enabled: metadata.auto_write_enabled,
             metadata_auto_write_threshold: metadata.auto_write_threshold.to_string(),
             metadata_files_per_page: metadata.files_per_page.to_string(),
+            metadata_square_cover: metadata.square_cover,
         }
     }
 }
@@ -145,6 +147,7 @@ pub fn persist_settings(db: &mut Database, draft: &SettingsDraft) -> Result<Save
         auto_write_enabled: draft.metadata_auto_write_enabled,
         auto_write_threshold: parse_clamped_i64(&draft.metadata_auto_write_threshold, 80, 0, 100),
         files_per_page,
+        square_cover: draft.metadata_square_cover,
     };
     save_metadata_settings(db, &metadata)
         .map_err(|error| format!("no se pudieron guardar los ajustes de metadata: {error}"))?;
@@ -340,6 +343,7 @@ mod tests {
             metadata_auto_write_enabled: metadata.auto_write_enabled,
             metadata_auto_write_threshold: metadata.auto_write_threshold.to_string(),
             metadata_files_per_page: metadata.files_per_page.to_string(),
+            metadata_square_cover: metadata.square_cover,
         };
         let saved = persist_settings(&mut db, &draft).unwrap();
 
@@ -390,6 +394,7 @@ mod tests {
         draft.metadata_files_per_page = "5000".into();
         draft.metadata_prefetch_lyrics = false;
         draft.metadata_auto_write_enabled = false;
+        draft.metadata_square_cover = false;
 
         let saved = persist_settings(&mut db, &draft).unwrap();
 
@@ -407,6 +412,7 @@ mod tests {
         assert_eq!(saved.metadata.files_per_page, 1000);
         assert!(!saved.metadata.prefetch_lyrics);
         assert!(!saved.metadata.auto_write_enabled);
+        assert!(!saved.metadata.square_cover);
 
         assert_eq!(load_download_settings(&db).unwrap(), saved.download);
         assert_eq!(load_playlist_settings(&db).unwrap(), saved.playlist);

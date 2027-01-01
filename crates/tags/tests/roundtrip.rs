@@ -8,7 +8,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use soniq_core::{capture_file_times, restore_file_times, FileTimestamp, LyricsStatus};
-use soniq_tags::{probe, read_tags, write_tags, TagUpdate, WriteTagOptions};
+use soniq_tags::{
+    probe, read_tags, square_crop_embedded_cover, write_tags, TagUpdate, WriteTagOptions,
+};
 
 fn write_silent_wav(path: &Path) {
     let sample_rate: u32 = 8_000;
@@ -94,7 +96,15 @@ fn missing_and_untagged_files_never_fail() {
 #[test]
 fn full_roundtrip_with_unicode_lyrics_and_cover_crop() {
     let (_directory, path) = temp_wav();
-    write_tags(&path, &full_update(), WriteTagOptions::default()).unwrap();
+    write_tags(
+        &path,
+        &full_update(),
+        WriteTagOptions {
+            process_cover: true,
+            ..WriteTagOptions::default()
+        },
+    )
+    .unwrap();
 
     let tags = read_tags(&path).unwrap();
     assert_eq!(tags.title, "Déjà Vu 🎵");
@@ -119,6 +129,43 @@ fn full_roundtrip_with_unicode_lyrics_and_cover_crop() {
     assert_eq!(cover.mime, "image/jpeg");
     assert_eq!((cover.width, cover.height), (80, 80));
     assert!(cover.data.starts_with(&[0xFF, 0xD8]));
+}
+
+#[test]
+fn square_crop_fixes_non_square_embedded_thumbnail() {
+    let (_directory, path) = temp_wav();
+    // Miniatura 16:9 como la que incrusta `yt-dlp` (sin recorte cuadrado).
+    let raw = TagUpdate {
+        cover: Some(png_bytes(120, 80, [10, 20, 30])),
+        ..TagUpdate::default()
+    };
+    write_tags(
+        &path,
+        &raw,
+        WriteTagOptions {
+            process_cover: false,
+            ..WriteTagOptions::default()
+        },
+    )
+    .unwrap();
+    let before = read_tags(&path).unwrap().cover.expect("portada");
+    assert_eq!((before.width, before.height), (120, 80));
+
+    assert!(square_crop_embedded_cover(&path).unwrap());
+    let after = read_tags(&path).unwrap().cover.expect("portada");
+    assert_eq!((after.width, after.height), (80, 80));
+    assert_eq!(after.mime, "image/jpeg");
+    assert!(after.data.starts_with(&[0xFF, 0xD8]));
+
+    // Segunda pasada: ya es cuadrada, no re-codifica.
+    assert!(!square_crop_embedded_cover(&path).unwrap());
+}
+
+#[test]
+fn square_crop_without_cover_is_noop() {
+    let (_directory, path) = temp_wav();
+    assert!(!square_crop_embedded_cover(&path).unwrap());
+    assert!(read_tags(&path).unwrap().cover.is_none());
 }
 
 #[test]

@@ -1146,7 +1146,6 @@ impl SoniqApp {
         self.metadata_write_error = None;
         self.metadata_write_loading = true;
         state::spawn_metadata_write(
-            self.db_path.clone(),
             entry.file.path,
             metadata,
             MetadataWriteKind::Form,
@@ -1692,7 +1691,6 @@ impl SoniqApp {
                 metadata.lyrics = prepared_lyrics.or(metadata.lyrics);
                 let _ = candidate_index;
                 state::spawn_metadata_write(
-                    self.db_path.clone(),
                     path,
                     metadata,
                     MetadataWriteKind::Auto,

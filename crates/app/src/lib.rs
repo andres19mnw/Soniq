@@ -402,6 +402,7 @@ pub struct SoniqApp {
     settings_playlist_skip_existing: bool,
     settings_metadata_prefetch_lyrics: bool,
     settings_metadata_auto_write_enabled: bool,
+    settings_metadata_square_cover: bool,
     // Entradas de preferencias de Ajustes (Etapa Y8).
     settings_download_quality_input: Entity<TextInput>,
     settings_download_container_input: Entity<TextInput>,
@@ -946,8 +947,8 @@ impl SoniqApp {
             inspect_query: String::new(),
             inspect_query_input,
             inspect_query_sub: None,
-            inspect_sort_by: FileSortBy::Name,
-            inspect_sort_dir: SortDir::Asc,
+            inspect_sort_by: FileSortBy::Modified,
+            inspect_sort_dir: SortDir::Desc,
             inspect_selected_index: None,
             inspect_selected: HashSet::new(),
             inspect_ordered_selection: Vec::new(),
@@ -982,6 +983,7 @@ impl SoniqApp {
             settings_playlist_skip_existing: playlist_settings.skip_existing,
             settings_metadata_prefetch_lyrics: metadata_settings.prefetch_lyrics,
             settings_metadata_auto_write_enabled: metadata_settings.auto_write_enabled,
+            settings_metadata_square_cover: metadata_settings.square_cover,
             download_settings,
         };
 
@@ -2756,6 +2758,7 @@ impl SoniqApp {
             metadata_prefetch_concurrency: self.metadata_settings.prefetch_concurrency,
             metadata_prefetch_lyrics: self.settings_metadata_prefetch_lyrics,
             metadata_auto_write_enabled: self.settings_metadata_auto_write_enabled,
+            metadata_square_cover: self.settings_metadata_square_cover,
             metadata_auto_write_threshold: self
                 .settings_metadata_auto_write_threshold_input
                 .read(cx)
@@ -2911,6 +2914,7 @@ impl SoniqApp {
             .update(cx, |input, cx| input.set_value("100", cx));
         self.settings_metadata_prefetch_lyrics = true;
         self.settings_metadata_auto_write_enabled = true;
+        self.settings_metadata_square_cover = true;
 
         // Persistir en SQLite (mismas claves que `save_settings`).
         let result = (|| -> Result<(), String> {
@@ -4699,6 +4703,21 @@ impl SoniqApp {
                         cx.listener(move |this: &mut Self, _: &ClickEvent, _window, _cx| {
                             this.settings_metadata_auto_write_enabled =
                                 !this.settings_metadata_auto_write_enabled;
+                        }),
+                    ))
+                    .child(button(
+                        "settings-metadata-square-cover",
+                        if self.settings_metadata_square_cover {
+                            "Recorte cuadrado de portada (activado)"
+                        } else {
+                            "Recorte cuadrado de portada"
+                        },
+                        None,
+                        ButtonKind::Secondary,
+                        false,
+                        cx.listener(move |this: &mut Self, _: &ClickEvent, _window, _cx| {
+                            this.settings_metadata_square_cover =
+                                !this.settings_metadata_square_cover;
                         }),
                     )),
             );

@@ -10,7 +10,6 @@ use soniq_providers::{
     is_synced_lyrics_result, DeezerClient, LyricsManager, LyricsResult, ProviderRegistry,
     SpotifyBridge,
 };
-use soniq_tags::pick_cover_candidate;
 
 use crate::local::read_file_info;
 use crate::writer::FinalMetadata;
@@ -101,14 +100,15 @@ pub async fn analyze_file(
 }
 
 /// Prepara un candidato para escritura directa: fusiona campos faltantes,
-/// elige la portada óptima (`>= 0.80`, Apple > Spotify > Deezer) y busca una
-/// letra sincronizada opcional.
+/// elige la portada óptima (solo Deezer > Spotify > otros si superan el
+/// umbral configurado) y busca una letra sincronizada opcional.
 pub async fn prepare_for_write(
     path: Option<&Path>,
     matches: &[MatchCandidate],
     selected_index: usize,
     include_lyrics: bool,
     lyrics_manager: Option<&mut LyricsManager>,
+    threshold_pct: f64,
 ) -> PrepareResult {
     let mut warnings = Vec::new();
     let mut errors = Vec::new();
@@ -133,7 +133,12 @@ pub async fn prepare_for_write(
         .collect();
     let mut merged = merge_missing_fields(selected, &others);
 
-    if let Some(best_cover) = pick_cover_candidate(matches).and_then(|c| c.cover_url.clone()) {
+    // Solo la portada usa prioridad Deezer > Spotify > otros (solo si superan
+    // el umbral configurado en Ajustes). Los metadatos siguen del mejor
+    // candidato por confianza.
+    if let Some(best_cover) = pick_cover_candidate_deezer_first(matches, threshold_pct)
+        .and_then(|c| c.cover_url.clone())
+    {
         merged.cover_url = Some(best_cover);
     }
 
@@ -351,4 +356,28 @@ pub fn pick_auto_write(
     candidates
         .iter()
         .find(|candidate| is_auto_write_eligible(candidate, threshold_pct))
+}
+
+/// Elige la portada con prioridad **Deezer > Spotify > otros**, solo entre
+/// candidatos que superan el umbral configurado en Ajustes y tienen portada.
+///
+/// Se usa solo para la portada: los metadatos siguen del mejor candidato por
+/// confianza (`pick_auto_write` / `pick_auto_write_index`).
+pub fn pick_cover_candidate_deezer_first(
+    candidates: &[MatchCandidate],
+    threshold_pct: f64,
+) -> Option<&MatchCandidate> {
+    let eligible: Vec<&MatchCandidate> = candidates
+        .iter()
+        .filter(|c| {
+            c.has_cover() && c.confidence_or_zero() * 100.0 > threshold_pct
+        })
+        .collect();
+
+    for source in [Provider::Deezer, Provider::Spotify] {
+        if let Some(c) = eligible.iter().find(|c| c.source == source) {
+            return Some(*c);
+        }
+    }
+    eligible.into_iter().next()
 }

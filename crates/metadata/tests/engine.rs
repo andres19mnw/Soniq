@@ -8,7 +8,7 @@ use soniq_metadata::{
     analyze_file, apply_order_from_m3u, is_audio_path, is_auto_write_eligible,
     order_paths_by_m3u, pick_auto_write, prepare_for_write, read_file_info, read_local_metadata,
     scan_folder, spotify_track_id, write_metadata, write_metadata_with_cover, FinalMetadata,
-    MtimeStamper, WriteOptions, DEFAULT_ORDER_INTERVAL_MS,
+    MtimeStamper, DEFAULT_ORDER_INTERVAL_MS,
 };
 use soniq_providers::ProviderRegistry;
 use soniq_tags::read_tags;
@@ -87,7 +87,7 @@ fn reads_local_metadata_with_embedded_cover_and_fallback_title() {
     assert!(untagged.cover.is_none());
     assert!((untagged.duration_ms - 500).abs() <= 5);
 
-    let cover = png_bytes(120, 80, [20, 120, 200]);
+    let cover = png_bytes(100, 100, [20, 120, 200]);
     let final_meta = FinalMetadata {
         title: Some("Canción".to_string()),
         artist: Some("Artista".to_string()),
@@ -105,12 +105,12 @@ fn reads_local_metadata_with_embedded_cover_and_fallback_title() {
         clear_cover: false,
     };
     let outcome =
-        write_metadata_with_cover(&path, &final_meta, None, WriteOptions::default()).unwrap();
+        write_metadata_with_cover(&path, &final_meta, None).unwrap();
     assert!(!outcome.cover_embedded);
 
     // `write_metadata` usa `cover_bytes` sin descargar `cover_url`.
     let outcome =
-        futures_lite_block(write_metadata(&path, &final_meta, WriteOptions::default())).unwrap();
+        futures_lite_block(write_metadata(&path, &final_meta)).unwrap();
     assert!(outcome.cover_embedded);
 
     let local = read_local_metadata(&path).unwrap();
@@ -126,11 +126,12 @@ fn reads_local_metadata_with_embedded_cover_and_fallback_title() {
     assert_eq!(local.tags.composer, "Comp");
     assert_eq!(local.tags.lyrics, "[00:01.00] Hola\n[00:02.00] Mundo");
     let embedded = local.cover.expect("portada");
-    assert_eq!(embedded.mime, "image/jpeg");
-    assert_eq!(embedded.format.as_deref(), Some("JPEG"));
-    assert_eq!((embedded.width, embedded.height), (80, 80));
-    assert!(embedded.data.starts_with(&[0xFF, 0xD8]));
-    assert!(embedded.data_url.starts_with("data:image/jpeg;base64,"));
+    // La portada del proveedor se guarda tal cual (sin recorte ni re-codificación).
+    assert_eq!(embedded.mime, "image/png");
+    assert_eq!(embedded.format.as_deref(), Some("PNG"));
+    assert_eq!((embedded.width, embedded.height), (100, 100));
+    assert!(embedded.data.starts_with(&[0x89, b'P', b'N', b'G']));
+    assert!(embedded.data_url.starts_with("data:image/png;base64,"));
     assert_eq!(embedded.size_bytes, embedded.data.len());
 
     let info = read_file_info(&path);
@@ -206,7 +207,6 @@ fn writer_clears_cover_and_reports_cover_download_errors() {
         &path,
         &with_cover,
         Some(png_bytes(64, 64, [10, 20, 30])),
-        WriteOptions::default(),
     )
     .unwrap();
     assert!(outcome.cover_embedded);
@@ -218,7 +218,7 @@ fn writer_clears_cover_and_reports_cover_download_errors() {
         ..FinalMetadata::default()
     };
     let outcome =
-        write_metadata_with_cover(&path, &cleared, None, WriteOptions::default()).unwrap();
+        write_metadata_with_cover(&path, &cleared, None).unwrap();
     assert!(!outcome.cover_embedded);
     assert!(outcome.cover_error.is_none());
     assert!(read_local_metadata(&path).unwrap().cover.is_none());
@@ -229,7 +229,7 @@ fn writer_clears_cover_and_reports_cover_download_errors() {
         ..FinalMetadata::default()
     };
     let outcome =
-        futures_lite_block(write_metadata(&path, &failing, WriteOptions::default())).unwrap();
+        futures_lite_block(write_metadata(&path, &failing)).unwrap();
     assert!(!outcome.cover_embedded);
     assert!(outcome.cover_error.is_some());
     // El fallo de portada no impide escribir el resto de tags.
@@ -240,12 +240,7 @@ fn writer_clears_cover_and_reports_cover_download_errors() {
         cover_url: Some("no-es-una-url-valida".to_string()),
         ..FinalMetadata::default()
     };
-    let outcome = futures_lite_block(write_metadata(
-        &path,
-        &clear_with_url,
-        WriteOptions::default(),
-    ))
-    .unwrap();
+    let outcome = futures_lite_block(write_metadata(&path, &clear_with_url)).unwrap();
     assert!(!outcome.cover_embedded);
     assert!(outcome.cover_error.is_none());
 }
@@ -277,7 +272,7 @@ fn writing_preserves_mtime_by_default_and_never_renames() {
         lyrics: None,
         ..FinalMetadata::default()
     };
-    write_metadata_with_cover(&path, &metadata, None, WriteOptions::default()).unwrap();
+    write_metadata_with_cover(&path, &metadata, None).unwrap();
     let after = capture_file_times(&path).unwrap();
     assert_eq!(after.atime_ns, old.atime_ns);
     assert_eq!(after.mtime_ns, old.mtime_ns);
@@ -295,7 +290,7 @@ fn writing_preserves_mtime_by_default_and_never_renames() {
         lyrics: Some("[00:01.00] Línea".to_string()),
         ..FinalMetadata::default()
     };
-    write_metadata_with_cover(&path, &tagged, None, WriteOptions::default()).unwrap();
+    write_metadata_with_cover(&path, &tagged, None).unwrap();
     assert_eq!(
         read_tags(&path).unwrap().lyrics_status,
         soniq_core::LyricsStatus::Synced
@@ -305,18 +300,18 @@ fn writing_preserves_mtime_by_default_and_never_renames() {
         lyrics: None,
         ..FinalMetadata::default()
     };
-    write_metadata_with_cover(&path, &keep, None, WriteOptions::default()).unwrap();
+    write_metadata_with_cover(&path, &keep, None).unwrap();
     let tags = read_tags(&path).unwrap();
     assert_eq!(tags.title, "Título");
     assert!(tags.lyrics.is_some());
 
-    write_metadata_with_cover(&path, &metadata, None, WriteOptions::default()).unwrap();
+    write_metadata_with_cover(&path, &metadata, None).unwrap();
     let cleared = FinalMetadata {
         title: Some("Título".to_string()),
         lyrics: Some(String::new()),
         ..FinalMetadata::default()
     };
-    write_metadata_with_cover(&path, &cleared, None, WriteOptions::default()).unwrap();
+    write_metadata_with_cover(&path, &cleared, None).unwrap();
     let tags = read_tags(&path).unwrap();
     assert_eq!(tags.lyrics, None);
     assert_eq!(tags.lyrics_status, soniq_core::LyricsStatus::None);
@@ -388,7 +383,7 @@ fn prepare_merges_missing_fields_and_picks_best_cover_without_lyrics() {
             confidence: Some(0.99),
             ..MatchCandidate::default()
         };
-        prepare_for_write(None, &[selected, apple, deezer_hq], 0, false, None).await
+        prepare_for_write(None, &[selected, apple, deezer_hq], 0, false, None, 80.0).await
     });
 
     assert!(runtime.errors.is_empty());
@@ -397,12 +392,12 @@ fn prepare_merges_missing_fields_and_picks_best_cover_without_lyrics() {
     assert_eq!(runtime.matched.year, Some(2020));
     assert_eq!(
         runtime.matched.cover_url.as_deref(),
-        Some("https://apple/cover.jpg")
+        Some("https://deezer/cover.jpg")
     );
     assert!(runtime.lyrics.is_none());
     assert!(runtime.lyrics_provider.is_none());
 
-    let invalid = futures_lite_block(prepare_for_write(None, &[], 0, false, None));
+    let invalid = futures_lite_block(prepare_for_write(None, &[], 0, false, None, 80.0));
     assert!(!invalid.errors.is_empty());
 }
 

@@ -836,6 +836,9 @@ fn provider_resolution_priority(provider: &Provider) -> i32 {
 ///
 /// Requiere portada, título, artista y álbum, confianza estricta `> 0.80`, y
 /// desempata por Apple > Spotify > Deezer > YouTube Music.
+///
+/// El usuario pidió priorizar Deezer sobre Spotify en el auto-write automático
+/// (ver [`pick_auto_write_index`]); el orden de la lista no cambia.
 pub fn best_candidate_index(matches: &[MatchCandidate], selected_index: Option<i32>) -> Option<usize> {
     if selected_index.is_some() || matches.is_empty() {
         return None;
@@ -870,6 +873,9 @@ pub fn best_candidate_index(matches: &[MatchCandidate], selected_index: Option<i
 }
 
 /// Mejor candidato elegible para auto-write con umbral estricto `>`.
+///
+/// Para los metadatos se usa el mejor candidato por confianza. Solo la
+/// portada tiene prioridad de proveedor (ver `pick_cover_candidate_deezer_first`).
 pub fn pick_auto_write_index(matches: &[MatchCandidate], threshold_pct: f64) -> Option<usize> {
     let mut best: Option<(usize, f64)> = None;
     for (index, candidate) in matches.iter().enumerate() {
@@ -1200,7 +1206,6 @@ pub fn row_at_y(rows: &[(f32, f32)], y: f32) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use soniq_metadata::WriteOptions;
 
     fn entry(name: &str, size: u64, mtime: i64, ctime: i64) -> AudioFileEntry {
         AudioFileEntry {
@@ -1516,6 +1521,16 @@ mod tests {
     }
 
     #[test]
+    fn auto_write_elige_mejor_confianza_no_por_proveedor() {
+        // Deezer 81, Spotify 85: gana Spotify por más confianza (metadatos).
+        let matches = vec![
+            candidate(Provider::Deezer, "T", "Alb", 0.81),
+            candidate(Provider::Spotify, "T", "Alb", 0.85),
+        ];
+        assert_eq!(pick_auto_write_index(&matches, 80.0), Some(1));
+    }
+
+    #[test]
     fn seleccion_manual_y_restauracion() {
         let mut entry = MetadataQueueEntry::new(entry("a.mp3", 1, 1, 1));
         let saved = MetadataFields {
@@ -1549,9 +1564,6 @@ mod tests {
         let no_album = vec![candidate(Provider::Apple, "T", "", 0.95)];
         assert_eq!(best_candidate_index(&no_album, None), None);
         assert_eq!(pick_auto_write_index(&no_album, 80.0), None);
-
-        // `WriteOptions` default conserva mtime (verificación de contrato).
-        assert!(WriteOptions::default().preserve_mtime);
     }
 
     #[test]
