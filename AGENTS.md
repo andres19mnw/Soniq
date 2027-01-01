@@ -1,53 +1,63 @@
 # AGENTS.md — Soniq
+Rust nativo: `soniq-cli` + `soniq-app` (GPUI). Playlists `.m3u`/`.m3u8`, descarga incremental YouTube, metadatos, caché SQLite.
 
-Aplicación nativa en Rust (`soniq-cli` + `soniq-app` en GPUI) ubicada en `utilsmusic/Soniq/`, para gestión de playlists `.m3u`/`.m3u8`, descarga incremental desde YouTube, metadatos y caché SQLite.
+## Delegación de exploración (ahorro de contexto)
+- Antes de usar `glob`, `grep` o leer más de 1 archivo para explorar el repositorio, delega la investigación al subagente `explore`.
+- En cada llamada a `explore`, indica la pregunta o cambio exacto a localizar (nunca pidas "explora todo el proyecto").
+- En `Build`, usa `read` únicamente sobre las rutas y rangos de líneas exactos que devuelva `explore`, o cuando el usuario ya te haya dado la ruta.
+- Recorta las salidas verbosas de compilación/tests (por ejemplo, últimos 60 renglones) para no llenar la ventana de contexto.
 
-## Skill de Buenas Prácticas (Obligatorio)
-- **Uso estricto:** Este agente debe operar bajo las directrices de la skill `.opencode/skills/rust-best-practices/SKILL.md` en cada refactor, creación de módulo y corrección.
-- **Fronteras claras:** Separar estrictamente lógica de dominio, persistencia e I/O pesado de las interfaces (`soniq-cli` y `soniq-app` en GPUI).
-- **Asincronía en UI:** Nunca bloquear el hilo de render de GPUI con procesos externos (`yt-dlp`, python) o consultas SQLite; delegar a workers asíncronos y comunicarse mediante canales.
-- **Seguridad de tipos y errores:** Prohibido `.unwrap()`, `.expect()` y `panic!()` en producción. Uso de `thiserror` en crates internos y `anyhow` en binarios/fronteras.
-- **Persistencia atómica:** Escrituras y actualizaciones masivas agrupadas en transacciones SQLite, migraciones idempotentes y reescritura atómica de `.m3u` (archivo temporal + rename).
+## Reglas
+- Skill obligatoria en todo refactor, módulo nuevo y corrección: `.opencode/skills/rust-best-practices/SKILL.md` (cargar una vez por sesión).
+- `NO_TRACK_STAGES_RUST.md`: leer solo la tabla de estado y la etapa activa.
+- Documentación de trackeo local (planes, pendientes, bitácora): crear siempre con prefijo `NO_TRACK_` (ej. `NO_TRACK_PENDIENTES.md`); el patrón `NO_TRACK_*.md` está en `.gitignore` y git no la rastrea.
+- Código, migraciones, docs y tests SOLO en `utilsmusic/Soniq/`. No modificar `ytm-downloader/`, `playlist-manager/`, `m4a-mp3/`, `bats/`. Fuera de v1: `m4a-mp3`, `bats/`.
+- Lógica 100% Rust (matcher, M3U, caché, tags, `mtime`, snapshots, concurrencia, HTTP: iTunes/Deezer/BetterLyrics); no reutilizar ni ejecutar Python viejo. Únicos procesos externos: `yt-dlp`, `ffmpeg`, puente `uv`/`venv` de `spotifyscraper`.
+- Sin backend HTTP local ni terminales visibles; todo proceso externo con `CREATE_NO_WINDOW` (Windows).
+- Dominio, persistencia e I/O pesado separados de las UI (CLI/GPUI).
+- Nunca bloquear el render GPUI (procesos, SQLite): workers async + canales.
+- Prohibido `.unwrap()`, `.expect()`, `panic!()` en producción. `thiserror` en crates internos; `anyhow` en binarios/fronteras.
+- SQLite: escrituras masivas en transacciones; migraciones idempotentes.
+- `.m3u`: UTF-8, escritura atómica (tmp + rename), `#EXTM3U`, `#EXTINF:<segundos>,<titulo>`, rutas relativas con `/`, `preserve_mtime` por defecto.
+- Desaparición en YouTube: nunca borrar archivos locales ni entradas aprobadas; solo reportar `missing`/`failed`.
+- Snapshot aprobado: no reordenar entradas bloqueadas; orden/`mtime` secuencial (`interval_ms`=2000) solo al delta pendiente.
+- Umbral de matching: la única fuente de verdad es el valor de Ajustes (comparación estricta `score > umbral`); nunca fijarlo en código. 80 es solo el valor inicial.
+- Spotify: puente aislado, contrato `MatchCandidate`; fallo de proveedor → log + `[]`, nunca tumba el pipeline.
 
-## Reglas críticas (no violar)
-- **Ubicación:** todo el código, migraciones, docs y pruebas viven únicamente dentro de `utilsmusic/Soniq/`. No modificar los repos Python existentes (`ytm-downloader/`, `playlist-manager/`, `m4a-mp3/`, `bats/`).
-- **Lógica 100 % nativa en Rust:** no reutilizar ni ejecutar módulos Python viejos para lógica de negocio. Portar a Rust matcher, parser/escritor M3U, caché, tags, `mtime`, snapshots, concurrencia y clientes HTTP (Apple iTunes, Deezer, BetterLyrics). Solo se invocan como procesos externos silenciosos (`CREATE_NO_WINDOW` en Windows): `yt-dlp`, `ffmpeg` y el puente aislado `uv`/`venv` de `spotifyscraper`.
-- **Cierre de etapa y commits:** al terminar cada etapa definida en `STAGES_RUST.md`, detente, **sugiere un nombre de commit de una línea** (`tipo: descripción`) y **espera aprobación** antes de hacer commit o avanzar.
-  - Commits Convencionales sin scope: `feat:`, `fix:`, `docs:`, `refactor:`.
-- **Nunca borrar por desaparición en YouTube:** archivos locales y entradas ya aprobadas en `.m3u` se conservan; solo se reportan como `missing`/`failed`.
-- **Respetar snapshots aprobados:** tras aprobar una corrida, no reordenar entradas bloqueadas; aplicar orden o `mtime` secuencial (`interval_ms`, default 2000 ms) solo al delta nuevo pendiente.
-- **Sin servidores ni ventanas negras:** sin backend HTTP local ni terminales visibles. Todo proceso externo usa `CREATE_NO_WINDOW` en Windows.
-- **Spotify desacoplado:** usar puente aislado en `uv`/`venv` bajo el contrato `MatchCandidate`; un fallo de proveedor nunca tumba el pipeline (log + `[]`).
-- **Escritura atómica y UTF-8:** `.m3u`/`.m3u8` con `#EXTM3U`, `#EXTINF:<ms>,<titulo>`, rutas relativas con `/` y `preserve_mtime` por defecto.
-- **Fuera de alcance en v1:** `m4a-mp3` y `bats/`.
+## Etapas y commits
+Al terminar cada etapa de `NO_TRACK_STAGES_RUST.md`: detenerse, sugerir commit de una línea (`feat|fix|docs|refactor: descripción`, sin scope) y esperar aprobación antes de commit o avanzar.
 
-## Eficiencia y control de contexto (Obligatorio)
-- **Nunca leer:** `target/`, `Cargo.lock`, `.sqlite`, `.db`, archivos de caché ni logs grandes.
-- **Verificación por crate (no `--workspace` salvo cierre de etapa):** los errores de Rust/GPUI inflan el contexto. Usa siempre `-q`, `--message-format=short` y limita la salida:
-  - `cargo check -p <crate> -q --message-format=short 2>&1 | head -n 40`
-  - `cargo test -p <crate> -q -- --nocapture 2>&1 | head -n 50`
-- **Lectura quirúrgica:** no leas archivos de más de 250 líneas completos. Usa búsqueda (`grep`/`rg`) y lee solo el rango de líneas necesario.
-- **No repetir lecturas:** si ya inspeccionaste un archivo en la sesión, no vuelvas a leerlo entero para cambios menores.
+## Contexto
+- Nunca leer: `target/`, `Cargo.lock`, `.sqlite`, `.db`, caché, logs grandes.
+- Archivos >250 líneas: `rg` y leer solo el rango. No releer enteros para cambios menores.
 
-## Política de pruebas (tests)
-- **Solo tests de riesgo real**, no un test por cada helper o cambio. Priorizar lógica pura con riesgo de pérdida/corrupción de datos o regresiones: parser/escritor `.m3u`, matcher, SQLite/migraciones, snapshots/orden/`mtime`, ajustes (round-trip/sanitización), prefetch secuencial y lógica pura con muchos bordes.
-- **No añadir** tests que solo verifican constants, getters, constructores, setters triviales, valores `Default`, variantes de enum o que dupliquen la implementación sin aportar una regresión concreta.
-- **UI/GPUI:** no unit-testear el pegamento de la UI; usar prueba manual con checklist. Solo extraer y testear lógica pura si es reutilizable o tiene bordes claros.
-- **Ejecución económica:** durante el trabajo correr `cargo test -p <crate> -q <filtro>`; la suite completa `cargo test --workspace -q` solo al cerrar etapa o cuando el cambio toque varios crates.
-- **Mantener la suite limpia:** si un test deja de aportar (duplica otro, prueba algo trivial o es frágil), eliminarlo en vez de acumular deuda.
+## Verificación
+| Cuándo | Comando |
+|---|---|
+| Trabajo: check | `cargo check -p <crate> -q --message-format=short 2>&1 \| head -n 40` |
+| Trabajo: test | `cargo test -p <crate> -q <filtro> -- --nocapture 2>&1 \| head -n 50` |
+| Cierre de etapa: check | `cargo check --workspace -q --message-format=short 2>&1 \| head -n 60` |
+| Cierre de etapa o cambio multi-crate: test | `cargo test --workspace -q 2>&1 \| head -n 60` |
 
-## Estructura del workspace
-- `crates/core`: modelos (`MatchCandidate`, `FileInfo`), matcher nativo, normalización, errores.
-- `crates/storage`: SQLite (WAL), migraciones (`migrations/001_init.sql`), manifiesto `videoId`, snapshots, caché.
-- `crates/m3u`: lectura/escritura atómica `.m3u`/`.m3u8`, duplicados y rutas rotas.
-- `crates/tags`: lectura/escritura nativa (`lofty`), portadas (`image`) y `preserve_mtime`.
-- `crates/providers`: clientes HTTP nativos (Apple iTunes, Deezer, BetterLyrics) y runner `uv`/`venv` para Spotify.
-- `crates/downloader`: runners silenciosos (`CREATE_NO_WINDOW`) de `yt-dlp` y `ffmpeg`.
-- `crates/sync`: diff incremental, `--dry-run`, lock de orden, estampado `mtime` del delta y reporte de caídas.
-- `crates/cli`: comandos `sync`, `dry-run`, `approve`, `import`, `update-deps`.
-- `crates/app`: interfaz nativa de escritorio (GPUI, modo oscuro minimalista).
+**Obligatorio:** tras cada cambio de código (no solo docs), antes de reportarlo como terminado:
+`cargo build --release -p soniq-app -q --message-format=short 2>&1 | tail -n 40`
+Si falla, corregir y repetir.
 
-## Comandos base (cierre de etapa)
-```bash
-cargo check --workspace -q --message-format=short 2>&1 | head -n 60
-cargo test --workspace -q 2>&1 | head -n 60
+## Tests
+- Solo riesgo real (pérdida/corrupción de datos, regresiones): M3U, matcher, SQLite/migraciones, snapshots/orden/`mtime`, ajustes (round-trip/sanitización), prefetch secuencial, lógica pura con muchos bordes.
+- No testear constantes, getters, constructores, setters triviales, `Default`, variantes de enum ni duplicados de la implementación.
+- UI/GPUI: checklist manual; unit test solo a lógica pura extraíble, reutilizable o con bordes claros.
+- Eliminar tests duplicados, triviales o frágiles.
+
+## Crates (`crates/`)
+| Crate | Contenido |
+|---|---|
+| `core` | modelos (`MatchCandidate`, `FileInfo`), matcher, normalización, errores |
+| `storage` | SQLite WAL, `migrations/001_init.sql`, manifiesto `videoId`, snapshots, caché |
+| `m3u` | lectura/escritura atómica, duplicados, rutas rotas |
+| `tags` | `lofty`, portadas (`image`), `preserve_mtime` |
+| `providers` | HTTP (iTunes, Deezer, BetterLyrics), runner Spotify |
+| `downloader` | runners `yt-dlp`, `ffmpeg` |
+| `sync` | diff incremental, `--dry-run`, lock de orden, `mtime` del delta, reporte de caídas |
+| `cli` | `sync`, `dry-run`, `approve`, `import`, `update-deps` |
+| `app` | UI GPUI, oscura minimalista |

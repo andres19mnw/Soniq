@@ -5,3 +5,6 @@ soniq.db
 soniq.db-wal
 soniq.db-shm
 .opencode/
+
+# Documentación de trackeo local (no versionar)
+NO_TRACK_*.md
