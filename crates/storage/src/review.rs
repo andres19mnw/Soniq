@@ -57,6 +57,71 @@ impl Database {
         Ok(changed > 0)
     }
 
+    /// Guarda de forma transaccional la configuración editable de una
+    /// playlist: actualiza `source_key` (derivado del `.m3u`), la fila de
+    /// `playlists` y la URL espejo en `app_settings`.
+    ///
+    /// Falla si otro registro ya usa el mismo `.m3u` (`source_key`), sin
+    /// modificar nada.
+    pub fn save_playlist_configuration(
+        &mut self,
+        playlist_id: i64,
+        title: &str,
+        youtube_url: Option<&str>,
+        linked_folder: Option<&str>,
+        m3u_path: &str,
+        updated_at: i64,
+    ) -> Result<bool> {
+        let source_key = crate::normalize_path_key(m3u_path);
+        let tx = self.connection_mut().transaction()?;
+        let conflict: Option<(i64, String)> = tx
+            .query_row(
+                "SELECT id, title FROM playlists WHERE source_key = ?1 AND id <> ?2",
+                params![source_key, playlist_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((_, existing_title)) = conflict {
+            return Err(crate::StorageError::PlaylistM3uConflict {
+                title: existing_title,
+            });
+        }
+        let changed = tx.execute(
+            "UPDATE playlists SET source_key = ?2, title = ?3, youtube_url = ?4, \
+                                  linked_folder = ?5, m3u_path = ?6, updated_at = ?7 \
+             WHERE id = ?1",
+            params![
+                playlist_id,
+                source_key,
+                title,
+                youtube_url,
+                linked_folder,
+                m3u_path,
+                updated_at
+            ],
+        )?;
+        if changed > 0 {
+            let setting_key = format!("app.playlist.{playlist_id}.youtube_url");
+            match youtube_url.map(str::trim).filter(|url| !url.is_empty()) {
+                Some(url) => {
+                    tx.execute(
+                        "INSERT INTO app_settings (key, value) VALUES (?1, ?2) \
+                         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        params![setting_key, url],
+                    )?;
+                }
+                None => {
+                    tx.execute(
+                        "DELETE FROM app_settings WHERE key = ?1",
+                        params![setting_key],
+                    )?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(changed > 0)
+    }
+
     /// Fija (o limpia con `None`) la URL de YouTube de una playlist.
     pub fn set_playlist_youtube_url(
         &self,

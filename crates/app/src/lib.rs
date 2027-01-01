@@ -5,9 +5,9 @@
 //! largas se ejecutan en hilos de sistema, reportando su salida a `Logs`.
 //!
 //! Zonas:
-//! - sidebar colapsable (botón o `Ctrl+B`) con `Playlists`, `Importar`, `Logs` y `Ajustes`;
-//! - área central con las cuatro vistas;
-//! - inspector derecho colapsable con metadatos reales de playlist y pista;
+//! - sidebar colapsable (botón o `Ctrl+B`) con las vistas de la app;
+//! - área central a pantalla completa con las vistas y sus rutas internas
+//!   (`Playlist M3U`: lista → detalle → configuración, sin Inspector);
 //! - pie del sidebar con la base de datos `soniq.db` y el estado global.
 
 pub mod download_ui;
@@ -18,6 +18,7 @@ pub mod inspect_ui;
 pub mod metadata_queue;
 pub mod metadata_ui;
 mod net;
+pub mod playlist_config_ui;
 pub mod playlist_ui;
 mod settings_persist;
 pub mod state;
@@ -41,7 +42,8 @@ use soniq_metadata::{AudioFileEntry, LocalMetadata};
 use gpui::{
     actions, div, img, prelude::*, px, svg, AnyElement, App, ClickEvent, Context, Div, Entity,
     FontWeight, Hsla, Image, ImageFormat, ImageSource, InteractiveElement, IntoElement, KeyBinding,
-    ObjectFit, ParentElement, Render, ScrollHandle, SharedString, Stateful, Styled, Window,
+    MouseButton, ObjectFit, ParentElement, Render, ScrollHandle, SharedString, Stateful, Styled,
+    Window,
 };
 use soniq_core::{MatchCandidate, TrackStatus};
 use soniq_downloader::{DownloadJobManager, DownloadJobSnapshot, PlaylistInfo, SearchResult};
@@ -120,6 +122,10 @@ pub enum ConfirmAction {
         title: String,
         m3u_path: String,
     },
+    /// El `.m3u` cambió en disco desde que se abrió la configuración de la
+    /// playlist; guardar exige confirmación explícita (nunca sobrescribir en
+    /// silencio).
+    OverwriteM3u { playlist_id: i64, message: String },
 }
 
 /// Menú contextual abierto sobre una playlist de la lista principal.
@@ -179,6 +185,40 @@ pub struct SoniqApp {
     /// Valor en memoria del umbral de coincidencia (0-100), sincronizado con
     /// `match_threshold_input` y persistido en `soniq.db`.
     match_threshold: i64,
+    // --- Configuración de playlist M3U (Etapa 9.3) ---
+    /// Playlist cuyo formulario de configuración está abierto (`None` = fuera).
+    playlist_config_playlist_id: Option<i64>,
+    /// Origen de la pantalla de configuración: `true` = abierta desde el
+    /// engranaje del detalle; `false` = desde el menú contextual de la lista.
+    playlist_config_from_detail: bool,
+    playlist_config_title: Entity<TextInput>,
+    playlist_config_url: Entity<TextInput>,
+    playlist_config_folder: Entity<TextInput>,
+    playlist_config_m3u: Entity<TextInput>,
+    /// Error de validación/persistencia mostrado bajo el formulario.
+    playlist_config_error: Option<String>,
+    /// Huella del `.m3u` al abrir la configuración (conflictos en disco).
+    playlist_config_baseline: Option<state::M3uBaseline>,
+    /// Navegador de carpetas del campo «Carpeta vinculada».
+    playlist_folder_browser_open: bool,
+    playlist_folder_browser_path: String,
+    playlist_folder_browser_parent: Option<String>,
+    playlist_folder_browser_folders: Vec<FolderItem>,
+    playlist_folder_browser_error: Option<String>,
+    playlist_folder_create_name: Entity<TextInput>,
+    playlist_folder_create_error: Option<String>,
+    /// Selector de archivo/ubicación del campo «Ruta del .m3u» (carpetas +
+    /// archivos `.m3u`/`.m3u8`).
+    playlist_m3u_browser_open: bool,
+    playlist_m3u_browser_path: String,
+    playlist_m3u_browser_parent: Option<String>,
+    playlist_m3u_browser_folders: Vec<FolderItem>,
+    playlist_m3u_browser_files: Vec<FolderItem>,
+    playlist_m3u_browser_error: Option<String>,
+    /// Scroll de la lista de playlists, para no perder la posición al entrar
+    /// al detalle/configuración y volver.
+    playlist_list_scroll: ScrollHandle,
+    playlist_list_scroll_offset: Option<gpui::Point<gpui::Pixels>>,
     /// Formulario «Nueva playlist» (oculto por defecto).
     new_playlist_open: bool,
     new_playlist_title: Entity<TextInput>,
@@ -622,6 +662,23 @@ impl SoniqApp {
                 cx,
             )
         });
+        // Entradas del formulario de configuración de playlist (Etapa 9.3).
+        let playlist_config_title =
+            cx.new(|cx| TextInput::new("nombre de la playlist", String::new(), cx));
+        let playlist_config_url = cx.new(|cx| {
+            TextInput::new(
+                "https://www.youtube.com/playlist?list=... (opcional)",
+                String::new(),
+                cx,
+            )
+        });
+        let playlist_config_folder = cx.new(|cx| {
+            TextInput::new("carpeta de descarga (vacío = sin carpeta)", String::new(), cx)
+        });
+        let playlist_config_m3u =
+            cx.new(|cx| TextInput::new("ruta del archivo .m3u o .m3u8", String::new(), cx));
+        let playlist_folder_create_name =
+            cx.new(|cx| TextInput::new("nombre de la carpeta", String::new(), cx));
         let search_input = cx.new(|cx| {
             TextInput::new(
                 "Buscar canciones, artistas o pega una URL de YouTube",
@@ -775,6 +832,29 @@ impl SoniqApp {
             youtube_input,
             match_threshold_input,
             match_threshold,
+            playlist_config_playlist_id: None,
+            playlist_config_from_detail: false,
+            playlist_config_title,
+            playlist_config_url,
+            playlist_config_folder,
+            playlist_config_m3u,
+            playlist_config_error: None,
+            playlist_config_baseline: None,
+            playlist_folder_browser_open: false,
+            playlist_folder_browser_path: String::new(),
+            playlist_folder_browser_parent: None,
+            playlist_folder_browser_folders: Vec::new(),
+            playlist_folder_browser_error: None,
+            playlist_folder_create_name,
+            playlist_folder_create_error: None,
+            playlist_m3u_browser_open: false,
+            playlist_m3u_browser_path: String::new(),
+            playlist_m3u_browser_parent: None,
+            playlist_m3u_browser_folders: Vec::new(),
+            playlist_m3u_browser_files: Vec::new(),
+            playlist_m3u_browser_error: None,
+            playlist_list_scroll: ScrollHandle::new(),
+            playlist_list_scroll_offset: None,
             new_playlist_open: false,
             new_playlist_title,
             new_playlist_url,
@@ -1138,10 +1218,18 @@ impl SoniqApp {
             self.close_metadata_folder_browser(cx);
         } else if self.inspect_folder_browser_open {
             self.close_inspect_folder_browser(cx);
+        } else if self.playlist_folder_browser_open {
+            self.close_playlist_config_folder_browser(cx);
+        } else if self.playlist_m3u_browser_open {
+            self.close_playlist_config_m3u_browser(cx);
         } else if self.folder_browser_open {
             self.close_folder_browser(cx);
         } else if self.view == View::Playlists && self.playlist_route != PlaylistRoute::List {
-            self.back_to_playlist_list(cx);
+            if self.playlist_route == PlaylistRoute::Settings {
+                self.leave_playlist_settings(cx);
+            } else {
+                self.back_to_playlist_list(cx);
+            }
         }
     }
 
@@ -1176,14 +1264,51 @@ impl SoniqApp {
 
     fn open_playlist_detail(&mut self, playlist_id: i64, cx: &mut Context<Self>) {
         self.playlist_context_menu = None;
+        if self.playlist_route == PlaylistRoute::List {
+            self.playlist_list_scroll_offset = Some(self.playlist_list_scroll.offset());
+        }
         self.select_playlist(playlist_id, cx);
         self.playlist_route = PlaylistRoute::Detail;
         cx.notify();
     }
 
+    /// Abre la pantalla de configuración de una playlist con el formulario
+    /// precargado desde el registro y captura la huella del `.m3u` en un
+    /// hilo de fondo (para detectar cambios en disco al guardar).
     fn open_playlist_settings(&mut self, playlist_id: i64, cx: &mut Context<Self>) {
         self.playlist_context_menu = None;
+        if self.playlist_route == PlaylistRoute::List {
+            self.playlist_list_scroll_offset = Some(self.playlist_list_scroll.offset());
+        }
+        self.playlist_config_from_detail = self.playlist_route == PlaylistRoute::Detail;
         self.select_playlist(playlist_id, cx);
+        self.playlist_config_playlist_id = Some(playlist_id);
+        self.playlist_config_error = None;
+        self.playlist_config_baseline = None;
+        if let Some(summary) = self.selected_summary().cloned() {
+            let title = summary.record.title.clone();
+            let url = summary.youtube_url.clone();
+            let folder = summary.record.linked_folder.clone().unwrap_or_default();
+            let m3u_path = summary.record.m3u_path.clone();
+            let _ = self
+                .playlist_config_title
+                .update(cx, |input, cx| input.set_value(title, cx));
+            let _ = self
+                .playlist_config_url
+                .update(cx, |input, cx| input.set_value(url, cx));
+            let _ = self
+                .playlist_config_folder
+                .update(cx, |input, cx| input.set_value(folder, cx));
+            let _ = self
+                .playlist_config_m3u
+                .update(cx, |input, cx| input.set_value(m3u_path.clone(), cx));
+            state::spawn_playlist_config_baseline(
+                playlist_id,
+                m3u_path,
+                self.tx.clone(),
+            );
+        }
+        self.close_playlist_config_browsers(cx);
         self.playlist_route = PlaylistRoute::Settings;
         cx.notify();
     }
@@ -1191,6 +1316,9 @@ impl SoniqApp {
     fn back_to_playlist_list(&mut self, cx: &mut Context<Self>) {
         self.playlist_route = PlaylistRoute::List;
         self.playlist_context_menu = None;
+        if let Some(offset) = self.playlist_list_scroll_offset.take() {
+            self.playlist_list_scroll.set_offset(offset);
+        }
         cx.notify();
     }
 
@@ -1836,6 +1964,9 @@ impl SoniqApp {
                         self.reload_data();
                         self.sync_youtube_input(cx);
                     }
+                    // `SaveConfig` no emite `Finished`: su resultado llega por
+                    // `BackgroundMessage::PlaylistConfigSaved`.
+                    Operation::SaveConfig => {}
                 }
                 self.log_scroll.scroll_to_bottom();
                 cx.notify();
@@ -2200,6 +2331,49 @@ impl SoniqApp {
                 }
                 cx.notify();
             }
+            BackgroundMessage::PlaylistConfigBaseline {
+                playlist_id,
+                path,
+                fingerprint,
+            } => {
+                if self.playlist_config_playlist_id == Some(playlist_id) {
+                    self.playlist_config_baseline =
+                        Some(state::M3uBaseline { path, fingerprint });
+                }
+                cx.notify();
+            }
+            BackgroundMessage::PlaylistConfigSaved { playlist_id, result } => {
+                self.busy = None;
+                if self.playlist_config_playlist_id == Some(playlist_id) {
+                    match result {
+                        Ok(state::PlaylistConfigSaveOutcome::Saved { message }) => {
+                            self.push_log(LogLevel::Success, message);
+                            self.playlist_config_error = None;
+                            // Recarga de lista/detalle y vuelta al origen.
+                            self.reload_data();
+                            self.sync_youtube_input(cx);
+                            if self.playlist_config_from_detail {
+                                self.playlist_route = PlaylistRoute::Detail;
+                            } else {
+                                self.playlist_route = PlaylistRoute::List;
+                            }
+                        }
+                        Ok(state::PlaylistConfigSaveOutcome::Conflict { message, .. }) => {
+                            self.push_log(LogLevel::Warning, message.clone());
+                            self.playlist_config_error = Some(message.clone());
+                            self.open_confirm_modal(
+                                ConfirmAction::OverwriteM3u { playlist_id, message },
+                                cx,
+                            );
+                        }
+                        Err(error) => {
+                            self.push_log(LogLevel::Error, error.clone());
+                            self.playlist_config_error = Some(error);
+                        }
+                    }
+                }
+                cx.notify();
+            }
         }
     }
 
@@ -2330,7 +2504,7 @@ impl SoniqApp {
         if youtube_url.trim().is_empty() {
             self.push_log(
                 LogLevel::Warning,
-                "Configura una URL de YouTube para esta playlist en el Inspector.",
+                "Configura una URL de YouTube para esta playlist en su configuración (engranaje del detalle).",
             );
             cx.notify();
             return;
@@ -2844,6 +3018,11 @@ impl SoniqApp {
                 title,
                 ..
             }) => self.start_delete_playlist(playlist_id, title, cx),
+            Some(ConfirmAction::OverwriteM3u { playlist_id, .. }) => {
+                // Confirmación explícita: guarda la configuración aunque el
+                // `.m3u` haya cambiado en disco (sin reescribir el archivo).
+                self.save_playlist_config(playlist_id, true, cx);
+            }
             None => cx.notify(),
         }
     }
@@ -3416,15 +3595,120 @@ impl SoniqApp {
                             .min_h(px(0.0))
                             .overflow_y_scroll()
                             .pr(px(4.0))
+                            .track_scroll(&self.playlist_list_scroll)
                             .children(playlist_rows),
                     ),
             )
             .into_any_element()
     }
 
+    /// Cabecera a pantalla completa del detalle: `Volver`/`Esc`, título +
+    /// ruta del `.m3u`, `Aprobar orden` y engranaje de configuración.
+    fn render_playlist_detail_header(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let busy = self.busy.is_some();
+        let approve_busy = self.busy == Some(Operation::Approve);
+        let summary = self.selected_summary().cloned();
+        let (title, m3u_path, playlist_id) = match &summary {
+            Some(summary) => (
+                summary.record.title.clone(),
+                summary.record.m3u_path.clone(),
+                Some(summary.record.id),
+            ),
+            None => ("Playlist".to_string(), String::new(), None),
+        };
+
+        let mut actions = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .flex_shrink_0();
+        if let Some(playlist_id) = playlist_id {
+            actions = actions.child(button(
+                "playlist-detail-approve-order",
+                if approve_busy {
+                    "Aprobando…"
+                } else {
+                    "Aprobar orden"
+                },
+                Some(icons::APPROVE),
+                ButtonKind::Secondary,
+                busy,
+                cx.listener(move |this: &mut Self, _: &ClickEvent, _window, cx| {
+                    this.start_approve(cx);
+                }),
+            ));
+            actions = actions.child(icon_button(
+                "playlist-detail-settings-gear",
+                icons::SETTINGS,
+                false,
+                false,
+                cx.listener(move |this: &mut Self, _: &ClickEvent, _window, cx| {
+                    this.open_playlist_settings(playlist_id, cx);
+                }),
+            ));
+        }
+
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(10.0))
+            .px(px(24.0))
+            .pt(px(16.0))
+            .pb(px(10.0))
+            .flex_shrink_0()
+            .child(button(
+                "playlist-route-back",
+                "Volver",
+                None,
+                ButtonKind::Secondary,
+                false,
+                cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                    this.back_to_playlist_list(cx);
+                }),
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.0))
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .child(
+                        div()
+                            .text_size(theme::ts(14.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text())
+                            .truncate()
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .font_family("Consolas")
+                            .text_size(theme::ts(10.0))
+                            .text_color(theme::text_disabled())
+                            .truncate()
+                            .child(if m3u_path.is_empty() {
+                                "Sin archivo .m3u".to_string()
+                            } else {
+                                m3u_path
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(theme::ts(10.5))
+                    .text_color(theme::text_secondary())
+                    .child("Esc para volver"),
+            )
+            .child(actions)
+            .into_any_element()
+    }
+
     fn render_playlist_detail_route(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let summary = self.selected_summary().cloned();
-        let top_bar = self.playlist_route_top_bar("Detalle de playlist", cx);
+        let top_bar = self.render_playlist_detail_header(cx);
         let body = match summary {
             Some(summary) => div()
                 .flex()
@@ -3454,89 +3738,6 @@ impl SoniqApp {
             .w_full()
             .child(top_bar)
             .child(body)
-            .into_any_element()
-    }
-
-    fn render_playlist_settings_route(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let summary = self.selected_summary().cloned();
-        let top_bar = self.playlist_route_top_bar("Configuración de playlist", cx);
-        let body = match summary {
-            Some(summary) => div()
-                .flex()
-                .flex_col()
-                .gap(px(10.0))
-                .p(px(16.0))
-                .rounded(px(theme::CONTAINER_RADIUS))
-                .bg(theme::surface())
-                .border_1()
-                .border_color(theme::border())
-                .child(config_field("Título", summary.record.title))
-                .child(config_field(
-                    "URL de YouTube",
-                    summary.youtube_url,
-                ))
-                .child(config_field(
-                    "Carpeta vinculada",
-                    summary
-                        .record
-                        .linked_folder
-                        .unwrap_or_else(|| "(sin carpeta vinculada)".to_string()),
-                ))
-                .child(config_field("Ruta del .m3u", summary.record.m3u_path))
-                .child(hint(
-                    "Pantalla de configuración preparada; la edición de campos y los selectores de carpeta/.m3u se añaden en la siguiente subetapa.",
-                )),
-            None => div().child(
-                div()
-                    .text_size(theme::ts(12.0))
-                    .text_color(theme::text_secondary())
-                    .child("La playlist ya no existe."),
-            ),
-        };
-        div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h(px(0.0))
-            .w_full()
-            .child(top_bar)
-            .child(div().px(px(24.0)).pb(px(12.0)).child(body))
-            .into_any_element()
-    }
-
-    fn playlist_route_top_bar(&self, title: &'static str, cx: &mut Context<Self>) -> AnyElement {
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(10.0))
-            .px(px(24.0))
-            .pt(px(16.0))
-            .pb(px(10.0))
-            .flex_shrink_0()
-            .child(button(
-                "playlist-route-back",
-                "Volver",
-                None,
-                ButtonKind::Secondary,
-                false,
-                cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
-                    this.back_to_playlist_list(cx);
-                }),
-            ))
-            .child(
-                div()
-                    .text_size(theme::ts(14.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme::text())
-                    .child(title),
-            )
-            .child(
-                div()
-                    .text_size(theme::ts(10.5))
-                    .text_color(theme::text_secondary())
-                    .child("Esc para volver"),
-            )
             .into_any_element()
     }
 
@@ -5904,6 +6105,11 @@ impl SoniqApp {
                 ),
                 "Eliminar",
             ),
+            ConfirmAction::OverwriteM3u { message, .. } => (
+                "El .m3u cambió en disco".to_string(),
+                message,
+                "Guardar de todos modos",
+            ),
         };
 
         let cancel_button = button(
@@ -6040,6 +6246,8 @@ impl Render for SoniqApp {
         let folder_browser = self.render_folder_browser(cx);
         let metadata_folder_browser = self.render_metadata_folder_browser(cx);
         let inspect_folder_browser = self.render_inspect_folder_browser(cx);
+        let playlist_folder_browser = self.render_playlist_config_folder_browser(cx);
+        let playlist_m3u_browser = self.render_playlist_config_m3u_browser(cx);
 
         div()
             .relative()
@@ -6077,6 +6285,8 @@ impl Render for SoniqApp {
             .when_some(folder_browser, |el, modal| el.child(modal))
             .when_some(metadata_folder_browser, |el, modal| el.child(modal))
             .when_some(inspect_folder_browser, |el, modal| el.child(modal))
+            .when_some(playlist_folder_browser, |el, modal| el.child(modal))
+            .when_some(playlist_m3u_browser, |el, modal| el.child(modal))
     }
 }
 
@@ -6477,28 +6687,6 @@ fn context_menu_item(
     }
 }
 
-fn config_field(label: &'static str, value: String) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(3.0))
-        .child(
-            div()
-                .text_size(theme::ts(9.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme::text_disabled())
-                .child(label),
-        )
-        .child(
-            div()
-                .text_size(theme::ts(12.0))
-                .line_height(theme::lh(17.0))
-                .text_color(theme::text())
-                .whitespace_normal()
-                .child(value),
-        )
-}
-
 fn playlist_row(
     summary: &PlaylistSummary,
     selected: bool,
@@ -6557,12 +6745,19 @@ fn playlist_row(
                 .border_color(theme::color(0x353A41))
         })
         .active(|style| style.opacity(0.9))
+        // El clic derecho no genera `ClickEvent` en GPUI (solo el botón
+        // izquierdo), así que el menú contextual se abre con `on_mouse_down`.
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(
+                move |this: &mut SoniqApp, event: &gpui::MouseDownEvent, _window, cx| {
+                    this.open_playlist_context_menu(playlist_id, event.position, cx);
+                },
+            ),
+        )
         .on_click(cx.listener(
             move |this: &mut SoniqApp, event: &ClickEvent, _window, cx| {
-                if event.is_right_click() {
-                    let position = event.mouse_position().unwrap_or_else(|| event.position());
-                    this.open_playlist_context_menu(playlist_id, position, cx);
-                } else if event.standard_click() {
+                if event.standard_click() {
                     this.open_playlist_detail(playlist_id, cx);
                 }
             },

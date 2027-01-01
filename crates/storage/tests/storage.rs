@@ -468,6 +468,112 @@ fn playlist_configuration_review_state_and_m3u_membership_roundtrip() {
 }
 
 #[test]
+fn save_playlist_configuration_updates_source_key_and_youtube_setting_transactionally() {
+    let mut database = Database::open_in_memory().unwrap();
+    let playlist_id = database
+        .upsert_playlist(
+            &normalize_path_key("C:/Music/uno.m3u"),
+            "Uno",
+            "C:/Music/uno.m3u",
+            Some("C:/Music/Uno"),
+            1_000,
+        )
+        .unwrap();
+    let other_id = database
+        .upsert_playlist(
+            &normalize_path_key("C:/Music/dos.m3u"),
+            "Dos",
+            "C:/Music/dos.m3u",
+            None,
+            1_000,
+        )
+        .unwrap();
+
+    assert!(database
+        .save_playlist_configuration(
+            playlist_id,
+            "Uno editada",
+            Some("https://www.youtube.com/playlist?list=PL123"),
+            Some("D:/Otra"),
+            "D:/Otra/uno.m3u",
+            2_000,
+        )
+        .unwrap());
+    let saved = database.get_playlist(playlist_id).unwrap().unwrap();
+    assert_eq!(saved.title, "Uno editada");
+    assert_eq!(saved.source_key, normalize_path_key("D:/Otra/uno.m3u"));
+    assert_eq!(saved.m3u_path, "D:/Otra/uno.m3u");
+    assert_eq!(saved.linked_folder.as_deref(), Some("D:/Otra"));
+    assert_eq!(
+        saved.youtube_url.as_deref(),
+        Some("https://www.youtube.com/playlist?list=PL123")
+    );
+    let setting_key = format!("app.playlist.{playlist_id}.youtube_url");
+    assert_eq!(
+        soniq_storage::get_setting(&database, &setting_key)
+            .unwrap()
+            .as_deref(),
+        Some("https://www.youtube.com/playlist?list=PL123")
+    );
+    assert!(database
+        .find_playlist_by_source_key(&normalize_path_key("D:/Otra/uno.m3u"))
+        .unwrap()
+        .is_some());
+
+    // Un .m3u ya asociado a otra playlist se rechaza sin cambios parciales.
+    let error = database
+        .save_playlist_configuration(
+            playlist_id,
+            "Uno editada",
+            None,
+            None,
+            "C:/Music/dos.m3u",
+            3_000,
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("Dos"), "{error}");
+    let unchanged = database.get_playlist(playlist_id).unwrap().unwrap();
+    assert_eq!(unchanged.m3u_path, "D:/Otra/uno.m3u");
+    assert_eq!(
+        unchanged.youtube_url.as_deref(),
+        Some("https://www.youtube.com/playlist?list=PL123")
+    );
+    assert_eq!(
+        soniq_storage::get_setting(&database, &setting_key)
+            .unwrap()
+            .as_deref(),
+        Some("https://www.youtube.com/playlist?list=PL123")
+    );
+    assert_eq!(
+        database
+            .get_playlist(other_id)
+            .unwrap()
+            .unwrap()
+            .m3u_path,
+        "C:/Music/dos.m3u"
+    );
+
+    // Limpiar URL elimina también la clave espejo de app_settings.
+    assert!(database
+        .save_playlist_configuration(
+            playlist_id,
+            "Solo local",
+            None,
+            None,
+            "D:/Otra/uno.m3u",
+            4_000,
+        )
+        .unwrap());
+    assert_eq!(
+        soniq_storage::get_setting(&database, &setting_key).unwrap(),
+        None
+    );
+    let cleared = database.get_playlist(playlist_id).unwrap().unwrap();
+    assert_eq!(cleared.youtube_url, None);
+    assert_eq!(cleared.linked_folder, None);
+}
+
+#[test]
 fn delete_playlist_cascades_soniq_data_and_keeps_tracks() {
     let mut database = Database::open_in_memory().unwrap();
     let playlist_id = database

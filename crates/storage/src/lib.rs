@@ -102,6 +102,9 @@ pub enum StorageError {
 
     #[error("no existe la playlist {0}")]
     PlaylistNotFound(i64),
+
+    #[error("ya existe la playlist '{title}' asociada a ese archivo .m3u")]
+    PlaylistM3uConflict { title: String },
 }
 
 impl StorageError {

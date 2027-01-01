@@ -129,6 +129,7 @@ pub enum Operation {
     UpdateDeps,
     Download,
     Delete,
+    SaveConfig,
 }
 
 impl Operation {
@@ -141,6 +142,7 @@ impl Operation {
             Operation::UpdateDeps => "Actualizando dependencias...",
             Operation::Download => "Descargando...",
             Operation::Delete => "Eliminando playlist...",
+            Operation::SaveConfig => "Guardando configuración...",
         }
     }
 
@@ -153,6 +155,7 @@ impl Operation {
             Operation::UpdateDeps => "update-deps",
             Operation::Download => "descarga",
             Operation::Delete => "eliminar playlist",
+            Operation::SaveConfig => "guardar configuración",
         }
     }
 }
@@ -225,6 +228,47 @@ impl PlaylistSummary {
             ("pending", Tone::Warning)
         }
     }
+}
+
+/// Huella del archivo `.m3u` en disco para detectar cambios externos.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct M3uFingerprint {
+    pub exists: bool,
+    pub len: u64,
+    pub mtime_ns: i128,
+    pub content_hash: u64,
+}
+
+/// Estado del `.m3u` al abrir la pantalla de configuración.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct M3uBaseline {
+    pub path: String,
+    pub fingerprint: M3uFingerprint,
+}
+
+/// Formulario editable de configuración de una playlist.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PlaylistConfigRequest {
+    pub title: String,
+    pub youtube_url: String,
+    pub linked_folder: String,
+    pub m3u_path: String,
+}
+
+/// Configuración ya normalizada y validada (sin I/O).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedPlaylistConfig {
+    pub title: String,
+    pub youtube_url: Option<String>,
+    pub linked_folder: Option<String>,
+    pub m3u_path: String,
+}
+
+/// Resultado de guardar la configuración.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlaylistConfigSaveOutcome {
+    Saved { message: String },
+    Conflict { message: String, baseline: M3uBaseline },
 }
 
 /// Mensajes que los hilos de fondo envían a la UI.
@@ -332,6 +376,17 @@ pub enum BackgroundMessage {
     YtDlpLatestVersionFetched {
         version: String,
     },
+    /// Huella del `.m3u` actual capturada al abrir la configuración.
+    PlaylistConfigBaseline {
+        playlist_id: i64,
+        path: String,
+        fingerprint: M3uFingerprint,
+    },
+    /// Resultado de guardar la configuración editable de una playlist.
+    PlaylistConfigSaved {
+        playlist_id: i64,
+        result: Result<PlaylistConfigSaveOutcome, String>,
+    },
 }
 
 pub fn tone_for_track_status(status: TrackStatus) -> Tone {
@@ -406,9 +461,18 @@ pub fn load_playlist_summaries(db: &Database) -> Result<Vec<PlaylistSummary>, St
             .ok()
             .flatten()
             .map(|snapshot| snapshot.record.version);
-        let youtube_url = get_setting(&db, &youtube_url_key(record.id))
-            .ok()
-            .flatten()
+        let youtube_url = record
+            .youtube_url
+            .clone()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .or_else(|| {
+                get_setting(&db, &youtube_url_key(record.id))
+                    .ok()
+                    .flatten()
+                    .map(|value| value.trim().to_string())
+                    .filter(|value| !value.is_empty())
+            })
             .unwrap_or_default();
         summaries.push(PlaylistSummary {
             record,
@@ -501,11 +565,289 @@ pub fn save_ui_scale(db: &mut Database, percent: u32) -> Result<u32, String> {
     Ok(percent)
 }
 
-/// Guarda la URL de YouTube de una playlist en `app_settings`.
+/// Guarda la URL de YouTube de una playlist en `playlists` y `app_settings`.
 pub fn save_youtube_url(db_path: &Path, playlist_id: i64, url: &str) -> Result<(), String> {
     let mut db = open_db(db_path)?;
-    set_setting(&mut db, &youtube_url_key(playlist_id), url.trim())
+    let trimmed = url.trim();
+    let stored = if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    };
+    db.set_playlist_youtube_url(playlist_id, stored, now_unix_ms())
+        .map_err(|error| format!("no se pudo guardar la URL de YouTube: {error}"))?;
+    set_setting(&mut db, &youtube_url_key(playlist_id), trimmed)
         .map_err(|error| format!("no se pudo guardar la URL de YouTube: {error}"))
+}
+
+/// Huella de contenido FNV-1a de 64 bits (suficiente para detectar cambios).
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Captura la huella del `.m3u` en disco; un archivo inexistente también es
+/// una huella válida (`exists = false`).
+pub fn capture_m3u_fingerprint(path: &Path) -> M3uFingerprint {
+    match fs::read(path) {
+        Ok(bytes) => {
+            let metadata = fs::metadata(path).ok();
+            let mtime_ns = capture_file_times(path)
+                .map(|times| times.mtime_ns)
+                .unwrap_or(0);
+            M3uFingerprint {
+                exists: true,
+                len: metadata.map(|meta| meta.len()).unwrap_or(bytes.len() as u64),
+                mtime_ns,
+                content_hash: fnv1a_64(&bytes),
+            }
+        }
+        Err(_) => M3uFingerprint {
+            exists: false,
+            len: 0,
+            mtime_ns: 0,
+            content_hash: 0,
+        },
+    }
+}
+
+/// Valida y normaliza la configuración editable (función pura, sin I/O).
+pub fn validate_playlist_config(
+    request: &PlaylistConfigRequest,
+) -> Result<ValidatedPlaylistConfig, String> {
+    let title = request.title.trim();
+    if title.is_empty() {
+        return Err("El título de la playlist no puede estar vacío.".to_string());
+    }
+
+    let youtube_url = request.youtube_url.trim();
+    let youtube_url = if youtube_url.is_empty() {
+        None
+    } else {
+        if !(youtube_url.starts_with("http://") || youtube_url.starts_with("https://")) {
+            return Err("La URL de YouTube debe empezar con http:// o https://.".to_string());
+        }
+        if !is_youtube_playlist_url(youtube_url) {
+            return Err(
+                "La URL no parece una playlist/canal de YouTube. Esperado: \
+                 https://www.youtube.com/playlist?list=... (o un canal/usuario)."
+                    .to_string(),
+            );
+        }
+        Some(youtube_url.to_string())
+    };
+
+    let folder_trimmed = request.linked_folder.trim();
+    let linked_folder = if folder_trimmed.is_empty() {
+        None
+    } else {
+        Some(normalize_path_display(folder_trimmed))
+    };
+
+    let m3u_trimmed = request.m3u_path.trim();
+    if m3u_trimmed.is_empty() {
+        return Err("La ruta del .m3u no puede estar vacía.".to_string());
+    }
+    let mut m3u_path = PathBuf::from(m3u_trimmed);
+    if m3u_path.extension().is_none() {
+        m3u_path.set_extension("m3u");
+    }
+    let extension = m3u_path
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if extension != "m3u" && extension != "m3u8" {
+        return Err("El archivo de la playlist debe terminar en .m3u o .m3u8.".to_string());
+    }
+    let m3u_display = normalize_path_display(&m3u_path.to_string_lossy());
+    if m3u_display.is_empty() {
+        return Err("La ruta del .m3u no puede estar vacía.".to_string());
+    }
+
+    Ok(ValidatedPlaylistConfig {
+        title: title.to_string(),
+        youtube_url,
+        linked_folder,
+        m3u_path: m3u_display,
+    })
+}
+
+/// Captura la huella inicial del `.m3u` en un hilo de fondo.
+pub fn spawn_playlist_config_baseline(
+    playlist_id: i64,
+    path: String,
+    tx: Sender<BackgroundMessage>,
+) {
+    thread::spawn(move || {
+        let fingerprint = capture_m3u_fingerprint(Path::new(&path));
+        let _ = tx.send(BackgroundMessage::PlaylistConfigBaseline {
+            playlist_id,
+            path,
+            fingerprint,
+        });
+    });
+}
+
+/// Lanza el guardado de la configuración en un hilo de fondo.
+pub fn spawn_save_playlist_configuration(
+    db_path: PathBuf,
+    playlist_id: i64,
+    request: PlaylistConfigRequest,
+    baseline: Option<M3uBaseline>,
+    force: bool,
+    tx: Sender<BackgroundMessage>,
+) {
+    thread::spawn(move || {
+        let result = save_playlist_configuration_at(
+            &db_path,
+            playlist_id,
+            &request,
+            baseline.as_ref(),
+            force,
+        );
+        let _ = tx.send(BackgroundMessage::PlaylistConfigSaved {
+            playlist_id,
+            result,
+        });
+    });
+}
+
+/// Guarda la configuración de una playlist (validación, aviso de conflicto del
+/// `.m3u` y persistencia transaccional en SQLite).
+pub fn save_playlist_configuration_at(
+    db_path: &Path,
+    playlist_id: i64,
+    request: &PlaylistConfigRequest,
+    baseline: Option<&M3uBaseline>,
+    force: bool,
+) -> Result<PlaylistConfigSaveOutcome, String> {
+    let validated = validate_playlist_config(request)?;
+    let mut db = open_db(db_path)?;
+    let record = db
+        .get_playlist(playlist_id)
+        .map_err(|error| format!("no se pudo leer la playlist: {error}"))?
+        .ok_or_else(|| format!("la playlist #{playlist_id} no existe"))?;
+
+    // Aviso de conflicto: solo si el usuario NO movió el .m3u a otra ruta.
+    // Si el archivo cambió (o desapareció) en disco desde que se abrió la
+    // configuración, se exige confirmación explícita; nunca se sobrescribe
+    // nada en silencio.
+    if !force {
+        if let Some(baseline) = baseline {
+            let target_unchanged = normalize_path_key(&validated.m3u_path)
+                == normalize_path_key(&record.m3u_path);
+            if target_unchanged {
+                let current = capture_m3u_fingerprint(Path::new(&record.m3u_path));
+                if current != baseline.fingerprint {
+                    return Ok(PlaylistConfigSaveOutcome::Conflict {
+                        message: format!(
+                            "El archivo .m3u cambió (o desapareció) en disco desde que abriste la \
+                             configuración:\n\n{}\n\n\
+                             El guardado no reescribe el .m3u, pero la lista/detalle se recargará \
+                             con el estado actual en disco. Confirma para guardar de todos modos \
+                             o cancela y revisa el archivo.",
+                            record.m3u_path
+                        ),
+                        baseline: baseline.clone(),
+                    });
+                }
+            }
+        }
+    }
+
+    if let Some(folder) = validated.linked_folder.as_deref() {
+        if Path::new(folder).is_file() {
+            return Err(format!(
+                "La ruta '{}' es un archivo, no una carpeta de descarga.",
+                folder
+            ));
+        }
+    }
+
+    let target_m3u = PathBuf::from(&validated.m3u_path);
+    if target_m3u.is_dir() {
+        return Err(format!(
+            "La ruta '{}' es una carpeta; indica un archivo .m3u o .m3u8.",
+            validated.m3u_path
+        ));
+    }
+    if let Some(parent) = target_m3u.parent() {
+        if !parent.as_os_str().is_empty() && !parent.is_dir() {
+            return Err(format!(
+                "La carpeta de destino del .m3u no existe: {}",
+                parent.display()
+            ));
+        }
+    }
+
+    let mut created_new_m3u = false;
+    if !target_m3u.exists() {
+        use std::io::Write as _;
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target_m3u)
+        {
+            Ok(mut file) => {
+                if let Err(error) = file.write_all(b"#EXTM3U\n") {
+                    let _ = fs::remove_file(&target_m3u);
+                    return Err(format!(
+                        "no se pudo escribir el .m3u '{}': {error}",
+                        target_m3u.display()
+                    ));
+                }
+                created_new_m3u = true;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => {
+                return Err(format!(
+                    "no se pudo crear el .m3u '{}': {error}",
+                    target_m3u.display()
+                ));
+            }
+        }
+    }
+
+    let saved = db.save_playlist_configuration(
+        playlist_id,
+        &validated.title,
+        validated.youtube_url.as_deref(),
+        validated.linked_folder.as_deref(),
+        &validated.m3u_path,
+        now_unix_ms(),
+    );
+    match saved {
+        Ok(true) => Ok(PlaylistConfigSaveOutcome::Saved {
+            message: format!(
+                "Playlist '{}' guardada · carpeta: {} · m3u: {}",
+                validated.title,
+                validated
+                    .linked_folder
+                    .as_deref()
+                    .unwrap_or("(sin carpeta vinculada)"),
+                validated.m3u_path
+            ),
+        }),
+        Ok(false) => {
+            if created_new_m3u {
+                let _ = fs::remove_file(&target_m3u);
+            }
+            Err(format!(
+                "no se pudo guardar la configuración de la playlist #{playlist_id}"
+            ))
+        }
+        Err(error) => {
+            if created_new_m3u {
+                let _ = fs::remove_file(&target_m3u);
+            }
+            Err(format!("no se pudo guardar la configuración: {error}"))
+        }
+    }
 }
 
 /// Resultado de intentar borrar el `.m3u` de una playlist.
@@ -6284,6 +6626,236 @@ mod tests {
 
         assert!(remove_playlist_m3u(&audio_path).is_err());
         assert!(audio_path.exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn validate_playlist_config_valida_y_normaliza() {
+        // Título vacío.
+        let error = validate_playlist_config(&PlaylistConfigRequest {
+            title: "   ".to_string(),
+            youtube_url: String::new(),
+            linked_folder: String::new(),
+            m3u_path: "a.m3u".to_string(),
+        })
+        .unwrap_err();
+        assert!(error.contains("título"), "{error}");
+
+        // .m3u vacío.
+        let error = validate_playlist_config(&PlaylistConfigRequest {
+            title: "Lista".to_string(),
+            youtube_url: String::new(),
+            linked_folder: String::new(),
+            m3u_path: "  ".to_string(),
+        })
+        .unwrap_err();
+        assert!(error.contains(".m3u"), "{error}");
+
+        // URL sin esquema http/https.
+        let error = validate_playlist_config(&PlaylistConfigRequest {
+            title: "Lista".to_string(),
+            youtube_url: "www.youtube.com/playlist?list=PL1".to_string(),
+            linked_folder: String::new(),
+            m3u_path: "a.m3u".to_string(),
+        })
+        .unwrap_err();
+        assert!(error.contains("http"), "{error}");
+
+        // URL que no es de YouTube.
+        let error = validate_playlist_config(&PlaylistConfigRequest {
+            title: "Lista".to_string(),
+            youtube_url: "https://vimeo.com/album/1".to_string(),
+            linked_folder: String::new(),
+            m3u_path: "a.m3u".to_string(),
+        })
+        .unwrap_err();
+        assert!(error.contains("YouTube"), "{error}");
+
+        // Extensión no soportada.
+        let error = validate_playlist_config(&PlaylistConfigRequest {
+            title: "Lista".to_string(),
+            youtube_url: String::new(),
+            linked_folder: String::new(),
+            m3u_path: "a.txt".to_string(),
+        })
+        .unwrap_err();
+        assert!(error.contains(".m3u"), "{error}");
+
+        // Válida: recorta espacios, asume `.m3u` sin extensión y normaliza
+        // separadores; carpeta/URL vacías => None.
+        let validated = validate_playlist_config(&PlaylistConfigRequest {
+            title: "  Lista  ".to_string(),
+            youtube_url: "  https://www.youtube.com/playlist?list=PL1  ".to_string(),
+            linked_folder: r"C:\Music\Lista\".to_string(),
+            m3u_path: r"C:\Music\Lista\lista".to_string(),
+        })
+        .unwrap();
+        assert_eq!(validated.title, "Lista");
+        assert_eq!(
+            validated.youtube_url.as_deref(),
+            Some("https://www.youtube.com/playlist?list=PL1")
+        );
+        let expected_folder = normalize_path_display(r"C:\Music\Lista\");
+        assert_eq!(validated.linked_folder.as_deref(), Some(expected_folder.as_str()));
+        assert_eq!(
+            validated.m3u_path,
+            normalize_path_display(r"C:\Music\Lista\lista.m3u")
+        );
+
+        // `.m3u8` explícito y campos vacíos opcionales.
+        let validated = validate_playlist_config(&PlaylistConfigRequest {
+            title: "Lista".to_string(),
+            youtube_url: String::new(),
+            linked_folder: "   ".to_string(),
+            m3u_path: "D:/listas/lista.m3u8".to_string(),
+        })
+        .unwrap();
+        assert_eq!(validated.m3u_path, "D:/listas/lista.m3u8");
+        assert_eq!(validated.linked_folder, None);
+        assert_eq!(validated.youtube_url, None);
+    }
+
+    #[test]
+    fn save_playlist_configuration_detecta_cambio_del_m3u_en_disco() {
+        let root = temp_dir("config-conflict");
+        std::fs::create_dir_all(&root).unwrap();
+        let db_path = root.join("soniq.db");
+        let m3u = root.join("lista.m3u");
+        std::fs::write(&m3u, b"#EXTM3U\n").unwrap();
+
+        let playlist_id = {
+            let db = Database::open(&db_path).unwrap();
+            db.upsert_playlist(
+                &normalize_path_key(&m3u.to_string_lossy()),
+                "Lista",
+                &normalize_path_display(&m3u.to_string_lossy()),
+                None,
+                now_unix_ms(),
+            )
+            .unwrap()
+        };
+
+        let baseline = M3uBaseline {
+            path: normalize_path_display(&m3u.to_string_lossy()),
+            fingerprint: capture_m3u_fingerprint(&m3u),
+        };
+        let request = PlaylistConfigRequest {
+            title: "Lista editada".to_string(),
+            youtube_url: "https://www.youtube.com/playlist?list=PL9".to_string(),
+            linked_folder: normalize_path_display(&root.to_string_lossy()),
+            m3u_path: normalize_path_display(&m3u.to_string_lossy()),
+        };
+
+        // Sin cambios en disco: guarda y persiste (incluida la URL espejo).
+        let outcome =
+            save_playlist_configuration_at(&db_path, playlist_id, &request, Some(&baseline), false)
+                .unwrap();
+        assert!(matches!(outcome, PlaylistConfigSaveOutcome::Saved { .. }));
+        {
+            let db = Database::open(&db_path).unwrap();
+            let record = db.get_playlist(playlist_id).unwrap().unwrap();
+            assert_eq!(record.title, "Lista editada");
+            assert_eq!(
+                record.youtube_url.as_deref(),
+                Some("https://www.youtube.com/playlist?list=PL9")
+            );
+            let expected_folder = normalize_path_display(&root.to_string_lossy());
+            assert_eq!(record.linked_folder.as_deref(), Some(expected_folder.as_str()));
+            assert_eq!(
+                get_setting(&db, &youtube_url_key(playlist_id))
+                    .unwrap()
+                    .as_deref(),
+                Some("https://www.youtube.com/playlist?list=PL9")
+            );
+        }
+
+        // El .m3u cambia en disco: conflicto y ningún cambio parcial.
+        std::fs::write(&m3u, b"#EXTM3U\n#EXTINF:0,Externo\n").unwrap();
+        let outcome =
+            save_playlist_configuration_at(&db_path, playlist_id, &request, Some(&baseline), false)
+                .unwrap();
+        assert!(
+            matches!(outcome, PlaylistConfigSaveOutcome::Conflict { .. }),
+            "se esperaba conflicto: {outcome:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&m3u).unwrap(),
+            "#EXTM3U\n#EXTINF:0,Externo\n"
+        );
+
+        // Confirmación explícita (force): guarda pese al cambio en disco y no
+        // reescribe el archivo.
+        let outcome =
+            save_playlist_configuration_at(&db_path, playlist_id, &request, Some(&baseline), true)
+                .unwrap();
+        assert!(matches!(outcome, PlaylistConfigSaveOutcome::Saved { .. }));
+        assert_eq!(
+            std::fs::read_to_string(&m3u).unwrap(),
+            "#EXTM3U\n#EXTINF:0,Externo\n"
+        );
+
+        // Mover el .m3u a otra ruta es una acción explícita: no hay conflicto
+        // aunque el archivo original haya cambiado; el destino se crea vacío.
+        let moved = root.join("otra.m3u");
+        let request_moved = PlaylistConfigRequest {
+            m3u_path: normalize_path_display(&moved.to_string_lossy()),
+            ..request.clone()
+        };
+        let outcome = save_playlist_configuration_at(
+            &db_path,
+            playlist_id,
+            &request_moved,
+            Some(&baseline),
+            false,
+        )
+        .unwrap();
+        assert!(matches!(outcome, PlaylistConfigSaveOutcome::Saved { .. }));
+        assert_eq!(std::fs::read_to_string(&moved).unwrap(), "#EXTM3U\n");
+        assert_eq!(
+            std::fs::read_to_string(&m3u).unwrap(),
+            "#EXTM3U\n#EXTINF:0,Externo\n"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn save_playlist_configuration_rechaza_destino_inexistente() {
+        let root = temp_dir("config-destino");
+        std::fs::create_dir_all(&root).unwrap();
+        let db_path = root.join("soniq.db");
+        let m3u = root.join("lista.m3u");
+        std::fs::write(&m3u, b"#EXTM3U\n").unwrap();
+
+        let playlist_id = {
+            let db = Database::open(&db_path).unwrap();
+            db.upsert_playlist(
+                &normalize_path_key(&m3u.to_string_lossy()),
+                "Lista",
+                &normalize_path_display(&m3u.to_string_lossy()),
+                None,
+                now_unix_ms(),
+            )
+            .unwrap()
+        };
+
+        let request = PlaylistConfigRequest {
+            title: "Lista".to_string(),
+            youtube_url: String::new(),
+            linked_folder: String::new(),
+            m3u_path: root
+                .join("carpeta_inexistente")
+                .join("lista.m3u")
+                .to_string_lossy()
+                .into_owned(),
+        };
+        let error =
+            save_playlist_configuration_at(&db_path, playlist_id, &request, None, false)
+                .unwrap_err();
+        assert!(error.contains("no existe"), "{error}");
+        // El .m3u original no se toca.
+        assert_eq!(std::fs::read_to_string(&m3u).unwrap(), "#EXTM3U\n");
 
         let _ = std::fs::remove_dir_all(&root);
     }
