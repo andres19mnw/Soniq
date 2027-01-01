@@ -105,6 +105,25 @@ impl Database {
         Ok(playlists)
     }
 
+    /// Elimina el registro de una playlist y todos sus datos dependientes de
+    /// Soniq (snapshots, entradas de snapshot, membresías y la URL heredada en
+    /// `app_settings`) en una sola transacción.
+    ///
+    /// No elimina filas de `tracks` ni archivos de audio del disco.
+    pub fn delete_playlist(&mut self, playlist_id: i64) -> Result<bool> {
+        let tx = self.connection_mut().transaction()?;
+        let changed = tx.execute("DELETE FROM playlists WHERE id = ?1", [playlist_id])?;
+        if changed > 0 {
+            let setting_key = format!("app.playlist.{playlist_id}.youtube_url");
+            tx.execute(
+                "DELETE FROM app_settings WHERE key = ?1",
+                params![setting_key],
+            )?;
+        }
+        tx.commit()?;
+        Ok(changed > 0)
+    }
+
     /// Actualiza (o limpia con `None`) la carpeta vinculada de una playlist.
     pub fn set_linked_folder(
         &self,

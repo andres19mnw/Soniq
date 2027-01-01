@@ -128,6 +128,7 @@ pub enum Operation {
     Import,
     UpdateDeps,
     Download,
+    Delete,
 }
 
 impl Operation {
@@ -139,6 +140,7 @@ impl Operation {
             Operation::Import => "Importando...",
             Operation::UpdateDeps => "Actualizando dependencias...",
             Operation::Download => "Descargando...",
+            Operation::Delete => "Eliminando playlist...",
         }
     }
 
@@ -150,6 +152,7 @@ impl Operation {
             Operation::Import => "importar",
             Operation::UpdateDeps => "update-deps",
             Operation::Download => "descarga",
+            Operation::Delete => "eliminar playlist",
         }
     }
 }
@@ -503,6 +506,85 @@ pub fn save_youtube_url(db_path: &Path, playlist_id: i64, url: &str) -> Result<(
     let mut db = open_db(db_path)?;
     set_setting(&mut db, &youtube_url_key(playlist_id), url.trim())
         .map_err(|error| format!("no se pudo guardar la URL de YouTube: {error}"))
+}
+
+/// Resultado de intentar borrar el `.m3u` de una playlist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum M3uRemoval {
+    Removed,
+    Missing,
+}
+
+/// Borra únicamente el archivo `.m3u`/`.m3u8` indicado.
+///
+/// Si el archivo no existe se considera éxito (`Missing`) para que el llamador
+/// pueda limpiar igualmente el registro. Cualquier otra ruta (por ejemplo un
+/// audio) se rechaza para no borrar nunca archivos que no sean playlists.
+pub fn remove_playlist_m3u(path: &Path) -> Result<M3uRemoval, String> {
+    let extension = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default();
+    if !extension.eq_ignore_ascii_case("m3u") && !extension.eq_ignore_ascii_case("m3u8") {
+        return Err(format!(
+            "La ruta '{}' no es un archivo .m3u/.m3u8; no se eliminó nada.",
+            path.display()
+        ));
+    }
+    match fs::remove_file(path) {
+        Ok(()) => Ok(M3uRemoval::Removed),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(M3uRemoval::Missing),
+        Err(error) => Err(format!(
+            "No se pudo eliminar el .m3u '{}': {error}. No se eliminó el registro de la playlist.",
+            path.display()
+        )),
+    }
+}
+
+/// Elimina el registro de una playlist y su `.m3u` sin tocar los audios.
+pub fn delete_playlist(db_path: &Path, playlist_id: i64) -> Result<String, String> {
+    let mut db = open_db(db_path)?;
+    let playlist = db
+        .get_playlist(playlist_id)
+        .map_err(|error| format!("no se pudo leer la playlist: {error}"))?
+        .ok_or_else(|| format!("la playlist #{playlist_id} no existe"))?;
+    let m3u_path = Path::new(&playlist.m3u_path);
+    let removal = remove_playlist_m3u(m3u_path)?;
+    let deleted = db
+        .delete_playlist(playlist_id)
+        .map_err(|error| format!("no se pudo eliminar el registro de la playlist: {error}"))?;
+    if !deleted {
+        return Err(format!(
+            "no se pudo eliminar el registro de la playlist #{}",
+            playlist.id
+        ));
+    }
+    let file_note = match removal {
+        M3uRemoval::Removed => format!("archivo .m3u eliminado: {}", playlist.m3u_path),
+        M3uRemoval::Missing => format!(
+            "el archivo .m3u no existía, se limpió el registro: {}",
+            playlist.m3u_path
+        ),
+    };
+    Ok(format!(
+        "Playlist '{}' eliminada; {}. Los audios no se tocaron.",
+        playlist.title, file_note
+    ))
+}
+
+/// Lanza la eliminación de una playlist en un hilo de fondo.
+pub fn spawn_delete_playlist(
+    db_path: PathBuf,
+    playlist_id: i64,
+    tx: Sender<BackgroundMessage>,
+) {
+    thread::spawn(move || {
+        let result = delete_playlist(&db_path, playlist_id);
+        let _ = tx.send(BackgroundMessage::Finished {
+            operation: Operation::Delete,
+            result,
+        });
+    });
 }
 
 /// Datos del formulario «Nueva playlist».
@@ -6119,6 +6201,89 @@ mod tests {
         // Solo la pista Pending con score (needs_review) entra al .m3u.
         assert_eq!((added, stamped), (1, 1));
         assert_eq!(m3u_ids(&m3u_path), vec!["vid_pending_revision"]);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn delete_playlist_borra_m3u_y_registro_pero_conserva_audios() {
+        let root = temp_dir("delete-playlist");
+        std::fs::create_dir_all(&root).unwrap();
+        let db_path = root.join("soniq.db");
+        let m3u_path = root.join("Lista.m3u");
+        let audio_path = root.join("Tema.m4a");
+        std::fs::write(&m3u_path, "#EXTM3U\n#EXTINF:1000,Tema\nTema.m4a\n").unwrap();
+        std::fs::write(&audio_path, b"audio").unwrap();
+
+        {
+            let mut db = Database::open(&db_path).unwrap();
+            let playlist_id = db
+                .upsert_playlist(
+                    "lista",
+                    "Lista",
+                    &m3u_path.to_string_lossy(),
+                    Some(&root.to_string_lossy()),
+                    now_unix_ms(),
+                )
+                .unwrap();
+            let mut track = TrackRecord::pending("vid1", "Tema");
+            track.status = TrackStatus::Downloaded;
+            track.local_path = Some(audio_path.to_string_lossy().into_owned());
+            db.upsert_track(&track).unwrap();
+            db.upsert_playlist_track(playlist_id, "vid1", Some(0), true)
+                .unwrap();
+            set_setting(&mut db, &youtube_url_key(playlist_id), "https://youtu.be/x").unwrap();
+        }
+
+        let message = delete_playlist(&db_path, 1).unwrap();
+        assert!(message.contains("eliminada"), "{message}");
+        assert!(!m3u_path.exists());
+        assert!(audio_path.exists());
+
+        let db = Database::open(&db_path).unwrap();
+        assert!(db.get_playlist(1).unwrap().is_none());
+        assert!(db.list_playlist_tracks(1).unwrap().is_empty());
+        assert!(db.get_track("vid1").unwrap().is_some());
+        assert!(get_setting(&db, &youtube_url_key(1)).unwrap().is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn delete_playlist_reporta_m3u_ausente_y_limpia_igual_el_registro() {
+        let root = temp_dir("delete-missing-m3u");
+        std::fs::create_dir_all(&root).unwrap();
+        let db_path = root.join("soniq.db");
+        let m3u_path = root.join("no-existe.m3u");
+        {
+            let db = Database::open(&db_path).unwrap();
+            db.upsert_playlist(
+                "ausente",
+                "Ausente",
+                &m3u_path.to_string_lossy(),
+                None,
+                now_unix_ms(),
+            )
+            .unwrap();
+        }
+
+        let message = delete_playlist(&db_path, 1).unwrap();
+        assert!(message.contains("no existía"), "{message}");
+        let db = Database::open(&db_path).unwrap();
+        assert!(db.get_playlist(1).unwrap().is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn remove_playlist_m3u_rechaza_rutas_que_no_son_m3u() {
+        let root = temp_dir("remove-non-m3u");
+        std::fs::create_dir_all(&root).unwrap();
+        let audio_path = root.join("Tema.m4a");
+        std::fs::write(&audio_path, b"audio").unwrap();
+
+        assert!(remove_playlist_m3u(&audio_path).is_err());
+        assert!(audio_path.exists());
 
         let _ = std::fs::remove_dir_all(&root);
     }

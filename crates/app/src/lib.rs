@@ -54,8 +54,9 @@ use soniq_storage::{
 
 use state::{
     label_for_track_status, load_playlist_summaries, load_tracks, now_clock, spawn_apply_candidate,
-    spawn_approve, spawn_download, spawn_fetch_sync, spawn_import, spawn_modal_lyrics_refetch,
-    spawn_rescan_metadata, spawn_sync, spawn_update_deps, tone_for_log_level,
+    spawn_approve, spawn_delete_playlist, spawn_download, spawn_fetch_sync, spawn_import,
+    spawn_modal_lyrics_refetch, spawn_rescan_metadata, spawn_sync, spawn_update_deps,
+    tone_for_log_level,
     tone_for_track_status, BackgroundMessage, LogEntry, LogLevel, Operation, PlaylistSummary, Tone,
     View,
 };
@@ -111,9 +112,29 @@ struct SaveFeedback {
 }
 
 /// Acción destructiva que espera confirmación en un modal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfirmAction {
     ResetSettings,
+    DeletePlaylist {
+        playlist_id: i64,
+        title: String,
+        m3u_path: String,
+    },
+}
+
+/// Menú contextual abierto sobre una playlist de la lista principal.
+#[derive(Debug, Clone)]
+struct PlaylistContextMenu {
+    playlist_id: i64,
+    position: gpui::Point<gpui::Pixels>,
+}
+
+/// Ruta interna dentro de la vista `Playlist M3U`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlaylistRoute {
+    List,
+    Detail,
+    Settings,
 }
 
 /// C8 (Y9): copia de los campos del modal de revisión para restaurarlos al
@@ -137,12 +158,13 @@ struct PendingModalSnapshot {
 pub struct SoniqApp {
     db_path: PathBuf,
     view: View,
+    playlist_route: PlaylistRoute,
+    playlist_context_menu: Option<PlaylistContextMenu>,
     playlists: Vec<PlaylistSummary>,
     selected_playlist_id: Option<i64>,
     tracks: Vec<TrackRecord>,
     selected_track_id: Option<String>,
     track_filter: TrackFilter,
-    inspector_open: bool,
     sidebar_open: bool,
     logs: Vec<LogEntry>,
     settings: AppSettingsDto,
@@ -169,16 +191,8 @@ pub struct SoniqApp {
     save_feedback: Option<SaveFeedback>,
     tx: Sender<BackgroundMessage>,
     log_scroll: ScrollHandle,
-    inspector_scroll: ScrollHandle,
     tracks_scroll: ScrollHandle,
     settings_scroll: ScrollHandle,
-    /// Campos de edición manual de la pista seleccionada (Inspector).
-    inspector_edit_title: Entity<TextInput>,
-    inspector_edit_artist: Entity<TextInput>,
-    inspector_edit_album: Entity<TextInput>,
-    /// Candidatos del último re-escaneo (top-5) y a qué pista pertenecen.
-    inspector_candidates: Option<Vec<MatchCandidate>>,
-    inspector_candidate_video_id: Option<String>,
     /// Proveedor del candidato aplicado a la pista seleccionada (si existe).
     inspector_provider: Option<String>,
     /// Diálogo de metadatos de una pista pendiente (estilo YouTube Downloader).
@@ -548,9 +562,6 @@ impl SoniqApp {
                 cx,
             )
         });
-        let inspector_edit_title = cx.new(|cx| TextInput::new("título", String::new(), cx));
-        let inspector_edit_artist = cx.new(|cx| TextInput::new("artista", String::new(), cx));
-        let inspector_edit_album = cx.new(|cx| TextInput::new("álbum", String::new(), cx));
         let pending_modal_title = cx.new(|cx| TextInput::new("título", String::new(), cx));
         let pending_modal_artist = cx.new(|cx| TextInput::new("artista", String::new(), cx));
         let pending_modal_album = cx.new(|cx| TextInput::new("álbum", String::new(), cx));
@@ -722,19 +733,13 @@ impl SoniqApp {
         let weak_self = cx.weak_entity();
         App::on_action(cx, move |_: &DismissPendingModal, cx: &mut App| {
             if let Some(entity) = weak_self.upgrade() {
-                entity.update(cx, |app, cx| {
-                    if app.pending_modal_track.is_some() {
-                        app.close_pending_modal(cx);
-                    } else if app.confirm_action.is_some() {
-                        app.close_confirm_modal(cx);
-                    } else if app.metadata_folder_browser_open {
-                        app.close_metadata_folder_browser(cx);
-                    } else if app.inspect_folder_browser_open {
-                        app.close_inspect_folder_browser(cx);
-                    } else if app.folder_browser_open {
-                        app.close_folder_browser(cx);
-                    }
-                });
+                entity.update(cx, |app, cx| app.handle_dismiss(cx));
+            }
+        });
+        let weak_self = cx.weak_entity();
+        App::on_action(cx, move |_: &DismissConfirmModal, cx: &mut App| {
+            if let Some(entity) = weak_self.upgrade() {
+                entity.update(cx, |app, cx| app.handle_dismiss(cx));
             }
         });
 
@@ -751,12 +756,13 @@ impl SoniqApp {
         let mut app = Self {
             db_path,
             view: View::Playlists,
+            playlist_route: PlaylistRoute::List,
+            playlist_context_menu: None,
             playlists,
             selected_playlist_id,
             tracks,
             selected_track_id: None,
             track_filter: TrackFilter::All,
-            inspector_open: true,
             sidebar_open: true,
             logs,
             settings,
@@ -782,14 +788,8 @@ impl SoniqApp {
             save_feedback: None,
             tx,
             log_scroll: ScrollHandle::new(),
-            inspector_scroll: ScrollHandle::new(),
             tracks_scroll: ScrollHandle::new(),
             settings_scroll: ScrollHandle::new(),
-            inspector_edit_title,
-            inspector_edit_artist,
-            inspector_edit_album,
-            inspector_candidates: None,
-            inspector_candidate_video_id: None,
             inspector_provider: None,
             pending_modal_track: None,
             pending_modal_title,
@@ -1127,12 +1127,96 @@ impl SoniqApp {
         false
     }
 
+    fn handle_dismiss(&mut self, cx: &mut Context<Self>) {
+        if self.pending_modal_track.is_some() {
+            self.close_pending_modal(cx);
+        } else if self.confirm_action.is_some() {
+            self.close_confirm_modal(cx);
+        } else if self.playlist_context_menu.is_some() {
+            self.close_playlist_context_menu(cx);
+        } else if self.metadata_folder_browser_open {
+            self.close_metadata_folder_browser(cx);
+        } else if self.inspect_folder_browser_open {
+            self.close_inspect_folder_browser(cx);
+        } else if self.folder_browser_open {
+            self.close_folder_browser(cx);
+        } else if self.view == View::Playlists && self.playlist_route != PlaylistRoute::List {
+            self.back_to_playlist_list(cx);
+        }
+    }
+
     fn navigate(&mut self, view: View, cx: &mut Context<Self>) {
         self.view = view;
+        self.playlist_route = PlaylistRoute::List;
+        self.playlist_context_menu = None;
         if view == View::Logs {
             self.log_scroll.scroll_to_bottom();
         }
         cx.notify();
+    }
+
+    fn open_playlist_context_menu(
+        &mut self,
+        playlist_id: i64,
+        position: gpui::Point<gpui::Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.playlist_context_menu = Some(PlaylistContextMenu {
+            playlist_id,
+            position,
+        });
+        cx.notify();
+    }
+
+    fn close_playlist_context_menu(&mut self, cx: &mut Context<Self>) {
+        if self.playlist_context_menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn open_playlist_detail(&mut self, playlist_id: i64, cx: &mut Context<Self>) {
+        self.playlist_context_menu = None;
+        self.select_playlist(playlist_id, cx);
+        self.playlist_route = PlaylistRoute::Detail;
+        cx.notify();
+    }
+
+    fn open_playlist_settings(&mut self, playlist_id: i64, cx: &mut Context<Self>) {
+        self.playlist_context_menu = None;
+        self.select_playlist(playlist_id, cx);
+        self.playlist_route = PlaylistRoute::Settings;
+        cx.notify();
+    }
+
+    fn back_to_playlist_list(&mut self, cx: &mut Context<Self>) {
+        self.playlist_route = PlaylistRoute::List;
+        self.playlist_context_menu = None;
+        cx.notify();
+    }
+
+    fn request_delete_playlist(&mut self, playlist_id: i64, cx: &mut Context<Self>) {
+        self.playlist_context_menu = None;
+        let Some(summary) = self
+            .playlists
+            .iter()
+            .find(|summary| summary.record.id == playlist_id)
+            .cloned()
+        else {
+            self.push_log(
+                LogLevel::Warning,
+                format!("La playlist #{playlist_id} ya no existe."),
+            );
+            cx.notify();
+            return;
+        };
+        self.open_confirm_modal(
+            ConfirmAction::DeletePlaylist {
+                playlist_id,
+                title: summary.record.title,
+                m3u_path: summary.record.m3u_path,
+            },
+            cx,
+        );
     }
 
     fn selected_summary(&self) -> Option<&PlaylistSummary> {
@@ -1211,7 +1295,6 @@ impl SoniqApp {
             self.tracks.clear();
             self.close_pending_modal(cx);
         }
-        self.clear_inspector_edit_fields(cx);
         match Database::open(&self.db_path) {
             Ok(db) => self.reload_tracks_in(&db),
             Err(error) => self.push_log(
@@ -1227,7 +1310,6 @@ impl SoniqApp {
     fn select_track(&mut self, video_id: String, cx: &mut Context<Self>) {
         self.selected_track_id = Some(video_id);
         if let Some(track) = self.selected_track().cloned() {
-            self.set_inspector_edit_fields(&track, cx);
             // Las pistas pendientes abren el diálogo de metadatos editable.
             if track.status == TrackStatus::Pending {
                 self.open_pending_modal(&track, cx);
@@ -1625,9 +1707,6 @@ impl SoniqApp {
                     self.push_log(LogLevel::Success, text);
                     self.close_pending_modal(cx);
                     self.reload_data();
-                    if let Some(track) = self.selected_track().cloned() {
-                        self.set_inspector_edit_fields(&track, cx);
-                    }
                 }
                 Err(error) => {
                     self.pending_modal_error = Some(error.clone());
@@ -1730,8 +1809,15 @@ impl SoniqApp {
                     Operation::Import => {
                         if ok {
                             self.view = View::Playlists;
+                            self.playlist_route = PlaylistRoute::List;
                             self.reload_data();
                         }
+                    }
+                    Operation::Delete => {
+                        if ok {
+                            self.playlist_route = PlaylistRoute::List;
+                        }
+                        self.reload_data();
                     }
                     Operation::UpdateDeps => {
                         self.update_deps_result = Some((
@@ -1765,8 +1851,6 @@ impl SoniqApp {
                             self.pending_modal_selected_candidate = None;
                             self.pending_modal_error = None;
                         }
-                        self.inspector_candidates = Some(candidates);
-                        self.inspector_candidate_video_id = Some(video_id);
                         self.push_log(
                             LogLevel::Success,
                             "Re-escaneo completado. Selecciona un candidato para aplicar."
@@ -1781,8 +1865,6 @@ impl SoniqApp {
                             self.pending_modal_error =
                                 Some(format!("El re-escaneo falló: {error}"));
                         }
-                        self.inspector_candidates = None;
-                        self.inspector_candidate_video_id = None;
                         self.push_log(LogLevel::Error, format!("Re-escaneo falló: {error}"));
                     }
                 }
@@ -1790,8 +1872,6 @@ impl SoniqApp {
             }
             BackgroundMessage::MetadataApplied { video_id, result } => {
                 self.busy = None;
-                self.inspector_candidates = None;
-                self.inspector_candidate_video_id = None;
                 let modal_matches = self.pending_modal_track.as_deref() == Some(video_id.as_str());
                 match result {
                     Ok(text) => {
@@ -1800,9 +1880,6 @@ impl SoniqApp {
                             self.close_pending_modal(cx);
                         }
                         self.reload_data();
-                        if let Some(track) = self.selected_track().cloned() {
-                            self.set_inspector_edit_fields(&track, cx);
-                        }
                     }
                     Err(error) => {
                         if modal_matches {
@@ -2335,236 +2412,6 @@ impl SoniqApp {
         cx.notify();
     }
 
-    fn start_rescan_metadata(&mut self, cx: &mut Context<Self>) {
-        if self.busy.is_some() {
-            return;
-        }
-        let Some(track) = self.selected_track().cloned() else {
-            self.push_log(LogLevel::Warning, "Selecciona una pista primero.");
-            cx.notify();
-            return;
-        };
-        let title = self
-            .inspector_edit_title
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
-        let artist = self
-            .inspector_edit_artist
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
-        if title.is_empty() && artist.is_empty() {
-            self.push_log(
-                LogLevel::Warning,
-                "Escribe al menos un título o artista para re-escanear.".to_string(),
-            );
-            cx.notify();
-            return;
-        }
-        if title.is_empty() {
-            self.inspector_edit_title
-                .update(cx, |input, cx| input.set_value(track.title.clone(), cx));
-        }
-        if artist.is_empty() {
-            self.inspector_edit_artist
-                .update(cx, |input, cx| input.set_value(track.artist.clone(), cx));
-        }
-        let title = self.inspector_edit_title.read(cx).value();
-        let artist = self.inspector_edit_artist.read(cx).value();
-        let video_id = track.video_id.clone();
-        self.busy = Some(Operation::Sync); // reusa el busy para bloquear UI
-        self.push_log(
-            LogLevel::Info,
-            format!("Re-escanando metadatos de '{title}' / '{artist}'…"),
-        );
-        spawn_rescan_metadata(
-            self.db_path.clone(),
-            video_id,
-            title,
-            artist,
-            None, // el Inspector no expone override de álbum
-            self.tx.clone(),
-        );
-        cx.notify();
-    }
-
-    fn start_apply_candidate(&mut self, cx: &mut Context<Self>, pick: MatchCandidate) {
-        if self.busy.is_some() {
-            return;
-        }
-        let Some(track) = self.selected_track() else {
-            self.push_log(LogLevel::Warning, "Selecciona una pista primero.");
-            cx.notify();
-            return;
-        };
-        let video_id = track.video_id.clone();
-        self.busy = Some(Operation::Sync);
-        self.push_log(
-            LogLevel::Info,
-            format!(
-                "Aplicando candidato '{} - {}' ({})…",
-                pick.artist, pick.title, pick.source
-            ),
-        );
-        spawn_apply_candidate(
-            self.db_path.clone(),
-            video_id,
-            pick,
-            None, // el Inspector no expone letras; se conservan las del candidato
-            self.tx.clone(),
-        );
-        cx.notify();
-    }
-
-    fn save_manual_edit(&mut self, cx: &mut Context<Self>) {
-        let Some(track) = self.selected_track().cloned() else {
-            self.push_log(LogLevel::Warning, "Selecciona una pista primero.");
-            cx.notify();
-            return;
-        };
-        let title = self
-            .inspector_edit_title
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
-        let artist = self
-            .inspector_edit_artist
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
-        let album = self
-            .inspector_edit_album
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
-        if title.is_empty() {
-            self.push_log(
-                LogLevel::Warning,
-                "El título no puede estar vacío.".to_string(),
-            );
-            cx.notify();
-            return;
-        }
-        let db_path = self.db_path.clone();
-        let video_id = track.video_id.clone();
-        let result = (|| -> Result<String, String> {
-            let db = Database::open(&db_path)
-                .map_err(|error| format!("no se pudo abrir la base de datos: {error}"))?;
-            let track = db
-                .get_track(&video_id)
-                .map_err(|error| format!("no se pudo leer la pista: {error}"))?
-                .ok_or_else(|| format!("la pista {video_id} no existe"))?;
-            state::apply_manual_edit(&db, &track, title, artist, album)
-                .map(|_| format!("Edición manual guardada para '{video_id}'."))
-        })();
-        match result {
-            Ok(text) => {
-                self.push_log(LogLevel::Success, text);
-                self.reload_data();
-            }
-            Err(error) => {
-                self.push_log(LogLevel::Error, error);
-            }
-        }
-        cx.notify();
-    }
-
-    fn start_accept_metadata(&mut self, cx: &mut Context<Self>) {
-        if self.busy.is_some() {
-            return;
-        }
-        let Some(track) = self.selected_track().cloned() else {
-            self.push_log(LogLevel::Warning, "Selecciona una pista primero.");
-            cx.notify();
-            return;
-        };
-        if track.local_path.is_none() {
-            self.push_log(
-                LogLevel::Warning,
-                "La pista no tiene archivo local; no se pueden aceptar metadatos.",
-            );
-            cx.notify();
-            return;
-        }
-        let title = self
-            .inspector_edit_title
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
-        let artist = self
-            .inspector_edit_artist
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
-        let album = self
-            .inspector_edit_album
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
-        if title.is_empty() {
-            self.push_log(
-                LogLevel::Warning,
-                "El título no puede estar vacío.".to_string(),
-            );
-            cx.notify();
-            return;
-        }
-        let video_id = track.video_id.clone();
-        self.busy = Some(Operation::Sync);
-        self.push_log(
-            LogLevel::Info,
-            format!("Aceptando metadatos de '{title}' / '{artist}'…"),
-        );
-        state::spawn_accept_metadata(
-            self.db_path.clone(),
-            video_id,
-            title,
-            artist,
-            album,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            false, // clear_cover: el Inspector no expone "Quitar portada"
-            None,
-            self.tx.clone(),
-        );
-        cx.notify();
-    }
-
-    fn set_inspector_edit_fields(&mut self, track: &TrackRecord, cx: &mut Context<Self>) {
-        self.inspector_edit_title
-            .update(cx, |input, cx| input.set_value(track.title.clone(), cx));
-        self.inspector_edit_artist
-            .update(cx, |input, cx| input.set_value(track.artist.clone(), cx));
-        self.inspector_edit_album
-            .update(cx, |input, cx| input.set_value(track.album.clone(), cx));
-        self.inspector_candidates = None;
-        self.inspector_candidate_video_id = None;
-    }
-
-    fn clear_inspector_edit_fields(&mut self, cx: &mut Context<Self>) {
-        self.inspector_edit_title
-            .update(cx, |input, cx| input.set_value(String::new(), cx));
-        self.inspector_edit_artist
-            .update(cx, |input, cx| input.set_value(String::new(), cx));
-        self.inspector_edit_album
-            .update(cx, |input, cx| input.set_value(String::new(), cx));
-        self.inspector_candidates = None;
-        self.inspector_candidate_video_id = None;
-    }
-
     fn start_import(&mut self, cx: &mut Context<Self>) {
         if self.busy.is_some() {
             return;
@@ -2992,8 +2839,34 @@ impl SoniqApp {
     fn confirm_action_action(&mut self, cx: &mut Context<Self>) {
         match self.confirm_action.take() {
             Some(ConfirmAction::ResetSettings) => self.start_reset_settings(cx),
+            Some(ConfirmAction::DeletePlaylist {
+                playlist_id,
+                title,
+                ..
+            }) => self.start_delete_playlist(playlist_id, title, cx),
             None => cx.notify(),
         }
+    }
+
+    fn start_delete_playlist(
+        &mut self,
+        playlist_id: i64,
+        title: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy.is_some() {
+            self.push_log(
+                LogLevel::Warning,
+                "Espera a que termine la operación en curso antes de eliminar una playlist."
+                    .to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        self.busy = Some(Operation::Delete);
+        self.push_log(LogLevel::Info, format!("Eliminando playlist '{title}'…"));
+        spawn_delete_playlist(self.db_path.clone(), playlist_id, self.tx.clone());
+        cx.notify();
     }
 
     fn start_check_yt_dlp_version(&mut self, cx: &mut Context<Self>) {
@@ -3293,7 +3166,7 @@ impl SoniqApp {
             .into_any_element()
     }
 
-    fn view_header(&self, title: &'static str, subtitle: String, cx: &mut Context<Self>) -> Div {
+    fn view_header(&self, title: &'static str, subtitle: String, _cx: &mut Context<Self>) -> Div {
         div()
             .flex()
             .flex_row()
@@ -3327,30 +3200,6 @@ impl SoniqApp {
                             .child(subtitle),
                     ),
             )
-            // El toggle del Inspector solo aparece en "Playlist M3U"; en el
-            // resto de vistas el Inspector está oculto y el botón sobra.
-            .when(self.view == View::Playlists, |el| {
-                el.child(self.inspector_toggle(cx))
-            })
-    }
-
-    fn inspector_toggle(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        let open = self.inspector_open;
-        button(
-            "toggle-inspector",
-            "Inspector",
-            Some(icons::INSPECTOR),
-            if open {
-                ButtonKind::Tonal
-            } else {
-                ButtonKind::Ghost
-            },
-            false,
-            cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
-                this.inspector_open = !this.inspector_open;
-                cx.notify();
-            }),
-        )
     }
 
     fn render_view(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -3368,13 +3217,21 @@ impl SoniqApp {
     }
 
     fn render_playlists(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        match self.playlist_route {
+            PlaylistRoute::List => self.render_playlists_list(cx),
+            PlaylistRoute::Detail => self.render_playlist_detail_route(cx),
+            PlaylistRoute::Settings => self.render_playlist_settings_route(cx),
+        }
+    }
+
+    fn render_playlists_list(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let count = self.playlists.len();
         let subtitle = if count == 0 {
             "Gestiona tus playlists locales y su sincronización".to_string()
         } else if count == 1 {
-            "1 playlist · Dry-run, Sync y aprobación de snapshots".to_string()
+            "1 playlist · clic para abrir · clic derecho para opciones".to_string()
         } else {
-            format!("{count} playlists · Dry-run, Sync y aprobación de snapshots")
+            format!("{count} playlists · clic para abrir · clic derecho para opciones")
         };
 
         let header = self.view_header("Playlist M3U", subtitle, cx);
@@ -3528,12 +3385,9 @@ impl SoniqApp {
             .iter()
             .map(|summary| {
                 let is_selected = selected_id == Some(summary.record.id);
-                playlist_row(summary, is_selected, busy, cx).into_any_element()
+                playlist_row(summary, is_selected, cx).into_any_element()
             })
             .collect();
-
-        let selected_summary = self.selected_summary().cloned();
-        let detail = self.render_selected_playlist(selected_summary, cx);
 
         div()
             .flex()
@@ -3551,26 +3405,137 @@ impl SoniqApp {
                     .flex_1()
                     .min_h(px(0.0))
                     .px(px(24.0))
-                    .gap(px(12.0))
+                    .pb(px(12.0))
                     .child(
                         div()
                             .id("playlists-scroll")
                             .flex()
                             .flex_col()
-                            .gap(px(6.0))
-                            .max_h(px(212.0))
-                            .flex_shrink_0()
+                            .gap(px(8.0))
+                            .flex_1()
+                            .min_h(px(0.0))
                             .overflow_y_scroll()
+                            .pr(px(4.0))
                             .children(playlist_rows),
-                    )
-                    .child(
-                        div()
-                            .h(px(1.0))
-                            .w_full()
-                            .flex_shrink_0()
-                            .bg(theme::border()),
-                    )
-                    .child(detail),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_playlist_detail_route(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let summary = self.selected_summary().cloned();
+        let top_bar = self.playlist_route_top_bar("Detalle de playlist", cx);
+        let body = match summary {
+            Some(summary) => div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h(px(0.0))
+                .px(px(24.0))
+                .gap(px(10.0))
+                .child(self.render_selected_playlist(Some(summary), cx)),
+            None => div()
+                .flex()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .text_size(theme::ts(12.0))
+                        .text_color(theme::text_secondary())
+                        .child("La playlist ya no existe."),
+                ),
+        };
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.0))
+            .w_full()
+            .child(top_bar)
+            .child(body)
+            .into_any_element()
+    }
+
+    fn render_playlist_settings_route(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let summary = self.selected_summary().cloned();
+        let top_bar = self.playlist_route_top_bar("Configuración de playlist", cx);
+        let body = match summary {
+            Some(summary) => div()
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .p(px(16.0))
+                .rounded(px(theme::CONTAINER_RADIUS))
+                .bg(theme::surface())
+                .border_1()
+                .border_color(theme::border())
+                .child(config_field("Título", summary.record.title))
+                .child(config_field(
+                    "URL de YouTube",
+                    summary.youtube_url,
+                ))
+                .child(config_field(
+                    "Carpeta vinculada",
+                    summary
+                        .record
+                        .linked_folder
+                        .unwrap_or_else(|| "(sin carpeta vinculada)".to_string()),
+                ))
+                .child(config_field("Ruta del .m3u", summary.record.m3u_path))
+                .child(hint(
+                    "Pantalla de configuración preparada; la edición de campos y los selectores de carpeta/.m3u se añaden en la siguiente subetapa.",
+                )),
+            None => div().child(
+                div()
+                    .text_size(theme::ts(12.0))
+                    .text_color(theme::text_secondary())
+                    .child("La playlist ya no existe."),
+            ),
+        };
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.0))
+            .w_full()
+            .child(top_bar)
+            .child(div().px(px(24.0)).pb(px(12.0)).child(body))
+            .into_any_element()
+    }
+
+    fn playlist_route_top_bar(&self, title: &'static str, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(10.0))
+            .px(px(24.0))
+            .pt(px(16.0))
+            .pb(px(10.0))
+            .flex_shrink_0()
+            .child(button(
+                "playlist-route-back",
+                "Volver",
+                None,
+                ButtonKind::Secondary,
+                false,
+                cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
+                    this.back_to_playlist_list(cx);
+                }),
+            ))
+            .child(
+                div()
+                    .text_size(theme::ts(14.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::text())
+                    .child(title),
+            )
+            .child(
+                div()
+                    .text_size(theme::ts(10.5))
+                    .text_color(theme::text_secondary())
+                    .child("Esc para volver"),
             )
             .into_any_element()
     }
@@ -5082,530 +5047,6 @@ impl SoniqApp {
             .into_any_element()
     }
 
-    fn render_inspector(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let close_button = icon_button(
-            "close-inspector",
-            icons::CLOSE,
-            false,
-            false,
-            cx.listener(|this: &mut Self, _: &ClickEvent, _window, cx| {
-                this.inspector_open = false;
-                cx.notify();
-            }),
-        );
-
-        let mut body = div()
-            .id("inspector-scroll")
-            .track_scroll(&self.inspector_scroll)
-            .flex()
-            .flex_col()
-            .gap(px(14.0))
-            .flex_1()
-            .min_h(px(0.0))
-            .overflow_y_scroll()
-            .px(px(16.0))
-            .py(px(14.0));
-
-        match self.selected_summary().cloned() {
-            Some(summary) => {
-                let (approval_label, approval_tone) = summary.approval_status();
-
-                let mut playlist_section = div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.0))
-                    .flex_shrink_0()
-                    .child(section_label("PLAYLIST"))
-                    .child(
-                        div()
-                            .text_size(theme::ts(14.0))
-                            .line_height(theme::lh(19.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::text())
-                            .whitespace_normal()
-                            .child(summary.record.title.clone()),
-                    )
-                    .child(
-                        div()
-                            .font_family("Consolas")
-                            .text_size(theme::ts(10.5))
-                            .line_height(theme::lh(15.0))
-                            .text_color(theme::text_secondary())
-                            .whitespace_normal()
-                            .child(summary.record.m3u_path.clone()),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(inspector_label("Estado"))
-                            .child(badge(approval_label, approval_tone)),
-                    )
-                    .child(inspector_field(
-                        "Snapshot aprobado",
-                        &summary
-                            .snapshot_version
-                            .map(|version| format!("v{version}"))
-                            .unwrap_or_else(|| "Sin snapshot".to_string()),
-                        if summary.is_approved() {
-                            theme::text()
-                        } else {
-                            theme::text_secondary()
-                        },
-                        false,
-                    ))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .flex_wrap()
-                            .gap(px(6.0))
-                            .child(stat_pill("Pendientes", summary.pending, Tone::Warning))
-                            .child(stat_pill("Descargadas", summary.downloaded, Tone::Success))
-                            .child(stat_pill("Missing", summary.missing, Tone::Warning))
-                            .child(stat_pill("Fallidas", summary.failed, Tone::Error)),
-                    )
-                    .child(inspector_field(
-                        "Carpeta vinculada",
-                        summary
-                            .record
-                            .linked_folder
-                            .as_deref()
-                            .unwrap_or("Sin carpeta vinculada"),
-                        if summary.record.linked_folder.is_some() {
-                            theme::text()
-                        } else {
-                            theme::text_secondary()
-                        },
-                        false,
-                    ))
-                    .child(inspector_field(
-                        "source_key",
-                        &summary.record.source_key,
-                        theme::text_secondary(),
-                        true,
-                    ));
-
-                playlist_section = playlist_section.child(divider());
-                body = body.child(playlist_section);
-
-                // YouTube: URL remota + fetch real (panel JSON sigue siendo el modo manual).
-                let fetch_busy = self.busy.is_some();
-                let youtube_card = div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.0))
-                    .flex_shrink_0()
-                    .child(section_label("YOUTUBE"))
-                    .child(hint(
-                        "URL de la playlist remota. «Obtener y sincronizar» resuelve el videoId de las entradas locales del .m3u y aplica el diff.",
-                    ))
-                    .child(self.youtube_input.clone())
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .flex_wrap()
-                            .gap(px(6.0))
-                            .child(button(
-                                "youtube-save",
-                                "Guardar URL",
-                                None,
-                                ButtonKind::Ghost,
-                                fetch_busy,
-                                cx.listener(
-                                    |this: &mut Self, _: &ClickEvent, _window, cx| {
-                                        this.save_selected_youtube_url(cx);
-                                        this.push_log(
-                                            LogLevel::Success,
-                                            "URL de YouTube guardada.",
-                                        );
-                                        cx.notify();
-                                    },
-                                ),
-                            ))
-                            .child(button(
-                                "youtube-fetch",
-                                "Obtener y sincronizar",
-                                Some(icons::SYNC),
-                                ButtonKind::Primary,
-                                fetch_busy,
-                                cx.listener(
-                                    |this: &mut Self, _: &ClickEvent, _window, cx| {
-                                        this.start_fetch_sync(false, cx);
-                                    },
-                                ),
-                            ))
-                            .child(button(
-                                "youtube-dry",
-                                "Dry-run",
-                                Some(icons::DRY_RUN),
-                                ButtonKind::Secondary,
-                                fetch_busy,
-                                cx.listener(
-                                    |this: &mut Self, _: &ClickEvent, _window, cx| {
-                                        this.start_fetch_sync(true, cx);
-                                    },
-                                ),
-                            )),
-                    );
-                body = body.child(youtube_card);
-                body = body.child(divider());
-
-                // Pista seleccionada.
-                let selected_track = self.selected_track().cloned();
-                body = body.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(9.0))
-                        .flex_shrink_0()
-                        .child(section_label("PISTA SELECCIONADA"))
-                        .when_some(selected_track, |el, track| {
-                            let tone = tone_for_track_status(track.status);
-                            let status_label = label_for_track_status(track.status);
-                            el.child(
-                                div()
-                                    .text_size(theme::ts(13.5))
-                                    .line_height(theme::lh(18.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme::text())
-                                    .whitespace_normal()
-                                    .child(if track.title.is_empty() {
-                                        "(sin título)".to_string()
-                                    } else {
-                                        track.title.clone()
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .flex_wrap()
-                                    .child(badge(status_label, tone))
-                                    .child(
-                                        div()
-                                            .font_family("Consolas")
-                                            .text_size(theme::ts(10.0))
-                                            .text_color(theme::text_secondary())
-                                            .child(track.video_id.clone()),
-                                    ),
-                            )
-                            .child(inspector_field(
-                                "Artista",
-                                if track.artist.is_empty() {
-                                    "Sin artista"
-                                } else {
-                                    track.artist.as_str()
-                                },
-                                if track.artist.is_empty() {
-                                    theme::text_secondary()
-                                } else {
-                                    theme::text()
-                                },
-                                false,
-                            ))
-                            .when(!track.album.is_empty(), |el| {
-                                el.child(inspector_field(
-                                    "Álbum",
-                                    &track.album,
-                                    theme::text(),
-                                    false,
-                                ))
-                            })
-                            // ------------------------------------------------------------------
-                            // Edición manual de metadatos (Etapa 7)
-                            // ------------------------------------------------------------------
-                            .child(divider())
-                            .child(section_label("EDICIÓN MANUAL"))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(8.0))
-                                    .flex_shrink_0()
-                                    .child(
-                                        div()
-                                            .text_size(theme::ts(9.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme::text_disabled())
-                                            .child("TÍTULO"),
-                                    )
-                                    .child(self.inspector_edit_title.clone())
-                                    .child(
-                                        div()
-                                            .text_size(theme::ts(9.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme::text_disabled())
-                                            .child("ARTISTA"),
-                                    )
-                                    .child(self.inspector_edit_artist.clone())
-                                    .child(
-                                        div()
-                                            .text_size(theme::ts(9.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme::text_disabled())
-                                            .child("ÁLBUM"),
-                                    )
-                                    .child(self.inspector_edit_album.clone())
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .flex_wrap()
-                                    .gap(px(6.0))
-                                    .flex_shrink_0()
-                                    .child(button(
-                                        "inspector-save-manual",
-                                        "Guardar edición manual",
-                                        None,
-                                        ButtonKind::Ghost,
-                                        self.busy.is_some(),
-                                        cx.listener(
-                                            |this: &mut Self, _: &ClickEvent, _window, cx| {
-                                                this.save_manual_edit(cx);
-                                            },
-                                        ),
-                                    ))
-                                    .when(
-                                        track.status == TrackStatus::Pending
-                                            && track.local_path.is_some(),
-                                        |el| {
-                                            el.child(button(
-                                                "inspector-accept-metadata",
-                                                "Aceptar metadatos",
-                                                Some(icons::APPROVE),
-                                                ButtonKind::Secondary,
-                                                self.busy.is_some(),
-                                                cx.listener(
-                                                    |this: &mut Self,
-                                                     _: &ClickEvent,
-                                                     _window,
-                                                     cx| {
-                                                        this.start_accept_metadata(cx);
-                                                    },
-                                                ),
-                                            ))
-                                        },
-                                    )
-                                    .when(track.status == TrackStatus::Pending, |el| {
-                                        el.child(button(
-                                            "inspector-rescan",
-                                            "Re-escaneo",
-                                            Some(icons::SYNC),
-                                            ButtonKind::Secondary,
-                                            self.busy.is_some(),
-                                            cx.listener(
-                                                |this: &mut Self, _: &ClickEvent, _window, cx| {
-                                                    this.start_rescan_metadata(cx);
-                                                },
-                                            ),
-                                        ))
-                                    })
-                            )
-                            // Candidatos del re-escaneo (top-5).
-                            .when(
-                                self.inspector_candidates.is_some()
-                                    && self
-                                        .inspector_candidate_video_id
-                                        .as_deref()
-                                        == Some(track.video_id.as_str()),
-                                |el| {
-                                    let candidates = self
-                                        .inspector_candidates
-                                        .as_ref()
-                                        .map(Vec::as_slice)
-                                        .unwrap_or(&[]);
-                                    if !candidates.is_empty() {
-                                        let candidate_buttons: Vec<AnyElement> = candidates
-                                            .iter()
-                                            .enumerate()
-                                            .map(|(idx, pick)| {
-                                                let provider = pick.source.as_str();
-                                                let score = pick.confidence_or_zero() * 100.0;
-                                                let label = format!(
-                                                    "{provider} · {score:.0}%  |  {} - {}",
-                                                    pick.artist, pick.title
-                                                );
-                                                let pick_for_click = pick.clone();
-                                                button(
-                                                    format!("inspector-apply-{idx}"),
-                                                    label,
-                                                    None,
-                                                    ButtonKind::Ghost,
-                                                    self.busy.is_some(),
-                                                    cx.listener(
-                                                        move |this: &mut Self, _: &ClickEvent, _window, cx| {
-                                                            this.start_apply_candidate(cx, pick_for_click.clone());
-                                                        },
-                                                    ),
-                                                )
-                                                .into_any_element()
-                                            })
-                                            .collect();
-                                        el.child(divider())
-                                            .child(section_label("CANDIDATOS (TOP-5)"))
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap(px(5.0))
-                                                    .flex_shrink_0()
-                                                    .children(candidate_buttons),
-                                            )
-                                    } else {
-                                        el
-                                    }
-                                },
-                            )
-                            .child(inspector_field(
-                                "Proveedor de match",
-                                self.inspector_provider
-                                    .as_deref()
-                                    .unwrap_or("No registrado"),
-                                if self.inspector_provider.is_some() {
-                                    theme::text()
-                                } else {
-                                    theme::text_secondary()
-                                },
-                                false,
-                            ))
-                            .child(inspector_field(
-                                "Ruta local",
-                                track.local_path.as_deref().unwrap_or("Sin ruta local"),
-                                if track.local_path.is_some() {
-                                    theme::text()
-                                } else {
-                                    theme::text_secondary()
-                                },
-                                true,
-                            ))
-                            .child(match &track.last_error {
-                                Some(error) => {
-                                    inspector_field("Último error", error, theme::error(), false)
-                                }
-                                None => inspector_field(
-                                    "Último error",
-                                    "Ninguno",
-                                    theme::text_secondary(),
-                                    false,
-                                ),
-                            })
-                            .when_some(track.metadata_score, |el, score| {
-                                el.child(inspector_field(
-                                    "Calidad de match",
-                                    &format!("{:.0}%", (score * 100.0).clamp(0.0, 100.0)),
-                                    theme::text(),
-                                    false,
-                                ))
-                            })
-                        })
-                        .when(self.selected_track().is_none(), |el| {
-                            el.child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(4.0))
-                                    .p(px(12.0))
-                                    .rounded(px(theme::CONTAINER_RADIUS))
-                                    .bg(theme::bg())
-                                    .border_1()
-                                    .border_color(theme::border())
-                                    .child(
-                                        div()
-                                            .text_size(theme::ts(11.5))
-                                            .text_color(theme::text_secondary())
-                                            .child("Ninguna pista seleccionada"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(theme::ts(10.5))
-                                            .line_height(theme::lh(15.0))
-                                            .text_color(theme::text_disabled())
-                                            .child(
-                                                "Selecciona una pista en la lista para ver su estado, proveedor, ruta local y último error.",
-                                            ),
-                                    ),
-                            )
-                        }),
-                );
-            }
-            None => {
-                body = body.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.0))
-                        .p(px(14.0))
-                        .rounded(px(theme::CONTAINER_RADIUS))
-                        .bg(theme::bg())
-                        .border_1()
-                        .border_color(theme::border())
-                        .child(
-                            div()
-                                .text_size(theme::ts(12.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme::text_secondary())
-                                .child("Sin playlist seleccionada"),
-                        )
-                        .child(
-                            div()
-                                .text_size(theme::ts(10.5))
-                                .line_height(theme::lh(15.0))
-                                .text_color(theme::text_disabled())
-                                .child(
-                                    "Importa tu estado heredado o elige una playlist para inspeccionar su snapshot y sus pistas.",
-                                ),
-                        ),
-                );
-            }
-        }
-
-        div()
-            .w(px(theme::inspector_width()))
-            .h_full()
-            .flex_shrink_0()
-            .flex()
-            .flex_col()
-            .bg(theme::surface())
-            .border_l_1()
-            .border_color(theme::border())
-            .child(
-                div()
-                    .h(px(58.0))
-                    .flex_shrink_0()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .px(px(16.0))
-                    .border_b_1()
-                    .border_color(theme::border())
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(svg_icon(icons::INSPECTOR, 15.0, theme::text_secondary()))
-                            .child(
-                                div()
-                                    .text_size(theme::ts(13.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme::text())
-                                    .child("Inspector"),
-                            ),
-                    )
-                    .child(close_button),
-            )
-            .child(body)
-            .into_any_element()
-    }
 
     /// Diálogo modal de metadatos para una pista pendiente (estilo YouTube
     /// Downloader): campos editables, re-escaneo de proveedores, lista de
@@ -6354,18 +5795,114 @@ impl SoniqApp {
         )
     }
 
+    /// Menú contextual (clic derecho) de una playlist de la lista principal.
+    fn render_playlist_context_menu(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let menu = self.playlist_context_menu.clone()?;
+        if !self
+            .playlists
+            .iter()
+            .any(|summary| summary.record.id == menu.playlist_id)
+        {
+            return None;
+        }
+        let playlist_id = menu.playlist_id;
+        let busy = self.busy.is_some();
+
+        let card = div()
+            .id("playlist-context-menu")
+            .w(px(188.0))
+            .p(px(4.0))
+            .flex()
+            .flex_col()
+            .gap(px(1.0))
+            .rounded(px(theme::CONTROL_RADIUS))
+            .bg(theme::surface())
+            .border_1()
+            .border_color(theme::border())
+            .shadow(vec![gpui::BoxShadow {
+                color: gpui::Hsla {
+                    h: 0.0,
+                    s: 0.0,
+                    l: 0.0,
+                    a: 0.5,
+                },
+                offset: gpui::point(px(0.0), px(8.0)),
+                blur_radius: px(24.0),
+                spread_radius: px(0.0),
+            }])
+            .occlude()
+            .on_mouse_down_out(cx.listener(
+                |this: &mut Self, _: &gpui::MouseDownEvent, _window, cx| {
+                    this.close_playlist_context_menu(cx);
+                },
+            ))
+            .child(context_menu_item(
+                "playlist-context-open",
+                "Abrir",
+                icons::ARROW_RIGHT,
+                false,
+                false,
+                cx.listener(move |this: &mut Self, _: &ClickEvent, _window, cx| {
+                    this.open_playlist_detail(playlist_id, cx);
+                }),
+            ))
+            .child(context_menu_item(
+                "playlist-context-edit",
+                "Editar",
+                icons::PENCIL,
+                false,
+                false,
+                cx.listener(move |this: &mut Self, _: &ClickEvent, _window, cx| {
+                    this.open_playlist_settings(playlist_id, cx);
+                }),
+            ))
+            .child(
+                div()
+                    .h(px(1.0))
+                    .mx(px(4.0))
+                    .my(px(3.0))
+                    .bg(theme::border()),
+            )
+            .child(context_menu_item(
+                "playlist-context-delete",
+                "Eliminar",
+                icons::TRASH,
+                true,
+                busy,
+                cx.listener(move |this: &mut Self, _: &ClickEvent, _window, cx| {
+                    this.request_delete_playlist(playlist_id, cx);
+                }),
+            ));
+
+        Some(
+            gpui::anchored()
+                .position(menu.position)
+                .child(card)
+                .into_any_element(),
+        )
+    }
+
     /// Modal de confirmación para acciones destructivas (p. ej. restablecer
     /// ajustes). Estilo idéntico a `pending_modal`: backdrop oscuro, tarjeta
     /// centrada y cierre con Escape o clic fuera.
     fn render_confirm_modal(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let action = self.confirm_action?;
+        let action = self.confirm_action.clone()?;
         let busy = self.busy.is_some();
 
         let (title, message, confirm_label) = match action {
             ConfirmAction::ResetSettings => (
-                "Restablecer valores por defecto",
-                "Se borrarán todas las rutas y preferencias de Ajustes (yt-dlp, ffmpeg, cookies, Spotify, calidad, formato, umbral, paginación, etc.) y se guardarán los valores por defecto en soniq.db. Esta acción no se puede deshacer.",
+                "Restablecer valores por defecto".to_string(),
+                "Se borrarán todas las rutas y preferencias de Ajustes (yt-dlp, ffmpeg, cookies, Spotify, calidad, formato, umbral, paginación, etc.) y se guardarán los valores por defecto en soniq.db. Esta acción no se puede deshacer.".to_string(),
                 "Restablecer",
+            ),
+            ConfirmAction::DeletePlaylist {
+                title, m3u_path, ..
+            } => (
+                "Eliminar playlist".to_string(),
+                format!(
+                    "Se eliminará la playlist «{title}» y se borrará su archivo .m3u:\n\n{m3u_path}\n\nTambién se borrarán el registro, los snapshots y las membresías de Soniq. Los archivos de audio no se borran. Esta acción no se puede deshacer."
+                ),
+                "Eliminar",
             ),
         };
 
@@ -6497,14 +6034,7 @@ impl Render for SoniqApp {
         } else {
             Some(self.render_collapsed_nav(cx))
         };
-        // El Inspector solo tiene sentido en "Playlist M3U": en el resto de
-        // vistas se oculta por completo para que el área principal ocupe todo
-        // el ancho.
-        let inspector = if self.inspector_open && self.view == View::Playlists {
-            Some(self.render_inspector(cx))
-        } else {
-            None
-        };
+        let playlist_menu = self.render_playlist_context_menu(cx);
         let pending_modal = self.render_pending_modal(cx);
         let confirm_modal = self.render_confirm_modal(cx);
         let folder_browser = self.render_folder_browser(cx);
@@ -6539,9 +6069,9 @@ impl Render for SoniqApp {
                             .overflow_hidden()
                             .when_some(collapsed_nav, |el, bar| el.child(bar))
                             .child(view),
-                    )
-                    .when_some(inspector, |el, inspector| el.child(inspector)),
+                    ),
             )
+            .when_some(playlist_menu, |el, menu| el.child(menu))
             .when_some(pending_modal, |el, modal| el.child(modal))
             .when_some(confirm_modal, |el, modal| el.child(modal))
             .when_some(folder_browser, |el, modal| el.child(modal))
@@ -6899,51 +6429,109 @@ fn badge(label: impl Into<SharedString>, tone: Tone) -> Div {
         .child(label.into())
 }
 
-fn stat_pill(label: &'static str, count: usize, tone: Tone) -> Div {
-    let color = tone_color(tone);
-    div()
+fn context_menu_item(
+    id: impl Into<SharedString>,
+    label: &'static str,
+    icon: &'static [u8],
+    danger: bool,
+    disabled: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let fg = if danger {
+        theme::error()
+    } else {
+        theme::text()
+    };
+    let icon_fg = if danger {
+        theme::error()
+    } else {
+        theme::text_secondary()
+    };
+    let hover_bg = if danger {
+        theme::error().opacity(0.12)
+    } else {
+        theme::elevated()
+    };
+    let element = div()
+        .id(id.into())
+        .w_full()
+        .h(theme::sz(30.0))
+        .px(px(10.0))
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(5.0))
-        .h(px(23.0))
-        .px(px(8.0))
-        .rounded(px(5.0))
-        .bg(color.opacity(0.09))
-        .border_1()
-        .border_color(color.opacity(0.18))
-        .text_size(theme::ts(10.0))
-        .text_color(theme::text_secondary())
-        .whitespace_nowrap()
-        .child(label)
+        .gap(px(8.0))
+        .rounded(px(theme::CONTROL_RADIUS))
+        .text_size(theme::ts(11.5))
+        .text_color(fg)
+        .child(svg_icon(icon, 14.0, icon_fg))
+        .child(label);
+    if disabled {
+        element.opacity(0.5)
+    } else {
+        element
+            .cursor_pointer()
+            .hover(move |style| style.bg(hover_bg))
+            .active(|style| style.opacity(0.85))
+            .on_click(on_click)
+    }
+}
+
+fn config_field(label: &'static str, value: String) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(3.0))
         .child(
             div()
-                .text_size(theme::ts(11.0))
+                .text_size(theme::ts(9.5))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(color)
-                .child(count.to_string()),
+                .text_color(theme::text_disabled())
+                .child(label),
+        )
+        .child(
+            div()
+                .text_size(theme::ts(12.0))
+                .line_height(theme::lh(17.0))
+                .text_color(theme::text())
+                .whitespace_normal()
+                .child(value),
         )
 }
 
 fn playlist_row(
     summary: &PlaylistSummary,
     selected: bool,
-    busy: bool,
     cx: &mut Context<SoniqApp>,
 ) -> Stateful<Div> {
-    let (badge_label, badge_tone) = summary.sync_badge();
     let playlist_id = summary.record.id;
     let track_label = if summary.track_count == 1 {
         "1 pista".to_string()
     } else {
         format!("{} pistas", summary.track_count)
     };
-    let title_color = theme::text();
+    let mut meta_parts = Vec::new();
+    if let Some(folder) = summary
+        .record
+        .linked_folder
+        .as_deref()
+        .map(str::trim)
+        .filter(|folder| !folder.is_empty())
+    {
+        meta_parts.push(format!("Carpeta: {folder}"));
+    }
+    let youtube_url = summary.youtube_url.trim();
+    if !youtube_url.is_empty() {
+        meta_parts.push(format!("YouTube: {youtube_url}"));
+    }
+    let meta_line = meta_parts.join(" · ");
+    let (badge_label, badge_tone) = summary.sync_badge();
 
     div()
         .id(SharedString::from(format!("playlist-row-{playlist_id}")))
         .w_full()
-        .h(px(54.0))
+        .min_h(px(68.0))
+        .py(px(9.0))
         .flex_shrink_0()
         .flex()
         .flex_row()
@@ -6969,11 +6557,16 @@ fn playlist_row(
                 .border_color(theme::color(0x353A41))
         })
         .active(|style| style.opacity(0.9))
-        .on_click(
-            cx.listener(move |this: &mut SoniqApp, _: &ClickEvent, _window, cx| {
-                this.select_playlist(playlist_id, cx);
-            }),
-        )
+        .on_click(cx.listener(
+            move |this: &mut SoniqApp, event: &ClickEvent, _window, cx| {
+                if event.is_right_click() {
+                    let position = event.mouse_position().unwrap_or_else(|| event.position());
+                    this.open_playlist_context_menu(playlist_id, position, cx);
+                } else if event.standard_click() {
+                    this.open_playlist_detail(playlist_id, cx);
+                }
+            },
+        ))
         .child(
             div()
                 .size(px(32.0))
@@ -7015,7 +6608,7 @@ fn playlist_row(
                         .text_size(theme::ts(13.0))
                         .line_height(theme::lh(17.0))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(title_color)
+                        .text_color(theme::text())
                         .truncate()
                         .child(summary.record.title.clone()),
                 )
@@ -7027,6 +6620,18 @@ fn playlist_row(
                         .text_color(theme::text_secondary())
                         .truncate()
                         .child(summary.record.m3u_path.clone()),
+                )
+                .child(
+                    div()
+                        .text_size(theme::ts(10.0))
+                        .line_height(theme::lh(14.0))
+                        .text_color(theme::text_disabled())
+                        .truncate()
+                        .child(if meta_line.is_empty() {
+                            "Sin carpeta vinculada ni URL de YouTube".to_string()
+                        } else {
+                            meta_line
+                        }),
                 ),
         )
         .child(
@@ -7034,7 +6639,7 @@ fn playlist_row(
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(10.0))
+                .gap(px(8.0))
                 .flex_shrink_0()
                 .child(
                     div()
@@ -7043,25 +6648,28 @@ fn playlist_row(
                         .whitespace_nowrap()
                         .child(track_label),
                 )
-                .child(badge(badge_label, badge_tone))
-                .when(!summary.youtube_url.trim().is_empty(), |el| {
-                    let pid = summary.record.id;
-                    el.child(
-                        button(
-                            format!("playlist-update-{playlist_id}"),
-                            "Actualizar ahora",
-                            Some(icons::SYNC),
-                            ButtonKind::Ghost,
-                            busy,
-                            cx.listener(move |this: &mut SoniqApp, _: &ClickEvent, _window, cx| {
-                                if this.selected_playlist_id != Some(pid) {
-                                    this.select_playlist(pid, cx);
-                                }
-                                this.start_fetch_sync(false, cx);
-                            }),
-                        ),
-                    )
-                }),
+                .when(summary.failed > 0, |el| {
+                    el.child(badge(
+                        format!("{} fallidas", summary.failed),
+                        Tone::Error,
+                    ))
+                })
+                .when(summary.missing > 0, |el| {
+                    el.child(badge(
+                        format!("{} missing", summary.missing),
+                        Tone::Warning,
+                    ))
+                })
+                .when(summary.pending > 0, |el| {
+                    el.child(badge(
+                        format!("{} pendientes", summary.pending),
+                        Tone::Warning,
+                    ))
+                })
+                .when(
+                    summary.failed == 0 && summary.missing == 0 && summary.pending == 0,
+                    |el| el.child(badge(badge_label, badge_tone)),
+                ),
         )
 }
 
@@ -7533,35 +7141,4 @@ fn inspector_label(label: impl Into<String>) -> Div {
         .text_color(theme::text_secondary())
         .child(label)
 }
-
-fn inspector_field(label: &'static str, value: &str, color: Hsla, mono: bool) -> Div {
-    let mut value_element = div()
-        .w_full()
-        .text_size(theme::ts(11.5))
-        .line_height(theme::lh(16.0))
-        .text_color(color)
-        .whitespace_normal()
-        .child(value.to_string());
-    if mono {
-        value_element = value_element
-            .font_family("Consolas")
-            .text_size(theme::ts(10.5))
-            .line_height(theme::lh(15.0));
-    }
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(2.0))
-        .w_full()
-        .child(
-            div()
-                .text_size(theme::ts(9.5))
-                .line_height(theme::lh(12.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme::text_disabled())
-                .child(label.to_uppercase()),
-        )
-        .child(value_element)
-}
-
 

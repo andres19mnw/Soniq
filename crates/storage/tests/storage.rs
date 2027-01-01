@@ -468,6 +468,86 @@ fn playlist_configuration_review_state_and_m3u_membership_roundtrip() {
 }
 
 #[test]
+fn delete_playlist_cascades_soniq_data_and_keeps_tracks() {
+    let mut database = Database::open_in_memory().unwrap();
+    let playlist_id = database
+        .upsert_playlist(
+            &normalize_path_key(r"C:\Music\borrar.m3u"),
+            "Borrar",
+            "C:/Music/borrar.m3u",
+            Some("C:/Music/Borrar"),
+            1_000,
+        )
+        .unwrap();
+    let other_id = database
+        .upsert_playlist(
+            &normalize_path_key(r"C:\Music\conservar.m3u"),
+            "Conservar",
+            "C:/Music/conservar.m3u",
+            None,
+            1_000,
+        )
+        .unwrap();
+    database
+        .upsert_track(&TrackRecord::pending("vid1", "Tema"))
+        .unwrap();
+    database
+        .upsert_playlist_track(playlist_id, "vid1", Some(0), true)
+        .unwrap();
+    database
+        .upsert_playlist_track(other_id, "vid1", Some(0), true)
+        .unwrap();
+    let entry = SnapshotEntry {
+        position: 0,
+        video_id: Some("vid1".to_string()),
+        entry_path: "tema.m4a".to_string(),
+        extinf_ms: 1_000,
+        extinf_title: "Tema".to_string(),
+        is_locked: true,
+    };
+    database
+        .create_snapshot(playlist_id, 2_000, None, &[entry])
+        .unwrap();
+    soniq_storage::set_setting(
+        &mut database,
+        &format!("app.playlist.{playlist_id}.youtube_url"),
+        "https://www.youtube.com/playlist?list=PL123",
+    )
+    .unwrap();
+
+    assert!(database.delete_playlist(playlist_id).unwrap());
+    assert!(!database.delete_playlist(playlist_id).unwrap());
+
+    assert!(database.get_playlist(playlist_id).unwrap().is_none());
+    assert!(database
+        .latest_snapshot(playlist_id)
+        .unwrap()
+        .is_none());
+    let snapshot_entries: i64 = database
+        .connection()
+        .query_row("SELECT COUNT(*) FROM playlist_snapshot_entries", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(snapshot_entries, 0);
+    assert!(database
+        .list_playlist_tracks(playlist_id)
+        .unwrap()
+        .is_empty());
+    assert!(soniq_storage::get_setting(
+        &database,
+        &format!("app.playlist.{playlist_id}.youtube_url")
+    )
+    .unwrap()
+    .is_none());
+
+    // La otra playlist y la fila de `tracks` permanecen intactas.
+    assert!(database.get_playlist(other_id).unwrap().is_some());
+    assert_eq!(database.list_playlist_tracks(other_id).unwrap().len(), 1);
+    assert!(database.get_track("vid1").unwrap().is_some());
+}
+
+#[test]
 fn review_threshold_comes_from_configuration() {
     let mut database = Database::open_in_memory().unwrap();
     // La configuración por defecto es la heredada (80), pero es un dato de

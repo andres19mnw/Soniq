@@ -22,7 +22,6 @@ pub const WARNING: u32 = 0xD9AD70;
 pub const ERROR: u32 = 0xDF8585;
 
 pub const SIDEBAR_WIDTH: f32 = 200.0;
-pub const INSPECTOR_WIDTH: f32 = 320.0;
 pub const CONTROL_RADIUS: f32 = 6.0;
 pub const CONTAINER_RADIUS: f32 = 8.0;
 
@@ -30,11 +29,6 @@ pub const CONTAINER_RADIUS: f32 = 8.0;
 /// recortan al subir la tipografía).
 pub fn sidebar_width() -> f32 {
     SIDEBAR_WIDTH * ui_scale()
-}
-
-/// Ancho del inspector derecho escalado con el zoom.
-pub fn inspector_width() -> f32 {
-    INSPECTOR_WIDTH * ui_scale()
 }
 
 // ---------------------------------------------------------------------------
