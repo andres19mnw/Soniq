@@ -1846,42 +1846,73 @@ impl SoniqApp {
                     (dimension, details)
                 });
                 let has_cover = local.cover.is_some();
-                cover_card = cover_card
-                    .child(
-                        // Marco con esquinas curvas y `ObjectFit::Contain`: la
-                        // portada sale completa, sin recorte, y nunca se
-                        // desborda de la tarjeta.
-                        div()
-                            .w_full()
-                            .h(theme::sz(320.0))
-                            .max_h(theme::sz(320.0))
-                            .flex_shrink_0()
-                            .rounded(px(10.0))
-                            .bg(theme::elevated())
-                            .border_1()
-                            .border_color(theme::border())
-                            .overflow_hidden()
-                            .when_some(
-                                local.cover.as_ref(),
-                                |frame, cover| {
-                                    let format = ImageFormat::from_mime_type(&cover.mime)
-                                        .unwrap_or(ImageFormat::Png);
-                                    let image =
-                                        Image::from_bytes(format, cover.data.clone());
-                                    frame.child(
-                                        img(ImageSource::Image(std::sync::Arc::new(image)))
-                                            .w_full()
-                                            .h_full()
-                                            .object_fit(ObjectFit::Contain),
-                                    )
-                                },
-                            )
-                            .when(!has_cover, |frame| {
-                                frame
-                                    .bg(theme::bg())
-                                    .child(svg_icon(icons::MUSIC, 32.0, theme::text_disabled()))
-                            }),
-                    )
+                // Marco de la portada: caja del tamaño exacto de la imagen
+                // escalada. Se calcula con el viewport (ancho de la tarjeta y
+                // alto disponible) y la relación de aspecto real de la portada:
+                // se ve completa, sin recortes ni barras, y deja sitio a la
+                // ficha técnica de debajo sea cual sea la escala de fuente.
+                let viewport_w = f32::from(self.viewport_size.width).max(1.0);
+                let viewport_h = f32::from(self.viewport_size.height).max(1.0);
+                let content_w = (viewport_w - 48.0).max(0.0);
+                let card_w = (content_w * 0.32).clamp(240.0, 560.0);
+                let inner_w = (card_w - 28.0).max(80.0);
+                let max_h = (viewport_h * 0.42).clamp(140.0, 460.0);
+                let aspect = local
+                    .cover
+                    .as_ref()
+                    .map(|cover| {
+                        if cover.height == 0 {
+                            1.0
+                        } else {
+                            cover.width as f32 / cover.height as f32
+                        }
+                    })
+                    .unwrap_or(1.0)
+                    .clamp(0.25, 4.0);
+                let box_w = inner_w.min(max_h * aspect);
+                let box_h = (box_w / aspect).min(max_h);
+                let cover_frame = div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .flex()
+                    .justify_center()
+                    .when_some(local.cover.as_ref(), |row, cover| {
+                        let format =
+                            ImageFormat::from_mime_type(&cover.mime).unwrap_or(ImageFormat::Png);
+                        let image = Image::from_bytes(format, cover.data.clone());
+                        row.child(
+                            div()
+                                .w(px(box_w))
+                                .h(px(box_h))
+                                .flex_shrink_0()
+                                .rounded(px(10.0))
+                                .bg(theme::elevated())
+                                .border_1()
+                                .border_color(theme::border())
+                                .overflow_hidden()
+                                .child(
+                                    img(ImageSource::Image(std::sync::Arc::new(image)))
+                                        .w_full()
+                                        .h_full()
+                                        .rounded(px(10.0))
+                                        .object_fit(ObjectFit::Contain),
+                                ),
+                        )
+                    })
+                    .when(!has_cover, |row| {
+                        row.child(
+                            div()
+                                .w_full()
+                                .h(theme::sz(180.0))
+                                .rounded(px(10.0))
+                                .bg(theme::bg())
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(svg_icon(icons::MUSIC, 32.0, theme::text_disabled())),
+                        )
+                    });
+                cover_card = cover_card.child(cover_frame)
                     .child(
                         div()
                             .flex()

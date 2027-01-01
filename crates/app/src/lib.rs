@@ -219,6 +219,9 @@ pub struct SoniqApp {
     /// al detalle/configuración y volver.
     playlist_list_scroll: ScrollHandle,
     playlist_list_scroll_offset: Option<gpui::Point<gpui::Pixels>>,
+    /// Tamaño del viewport capturado en `render`, para calcular tamaños de
+    /// medios (p. ej. la portada de Inspect) que quepan en la ventana.
+    pub(crate) viewport_size: gpui::Size<gpui::Pixels>,
     /// Formulario «Nueva playlist» (oculto por defecto).
     new_playlist_open: bool,
     new_playlist_title: Entity<TextInput>,
@@ -855,6 +858,7 @@ impl SoniqApp {
             playlist_m3u_browser_error: None,
             playlist_list_scroll: ScrollHandle::new(),
             playlist_list_scroll_offset: None,
+            viewport_size: gpui::size(px(0.0), px(0.0)),
             new_playlist_open: false,
             new_playlist_title,
             new_playlist_url,
@@ -6228,7 +6232,8 @@ impl SoniqApp {
 }
 
 impl Render for SoniqApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.viewport_size = window.viewport_size();
         let view = self.render_view(cx);
         let sidebar = if self.sidebar_open {
             Some(self.render_sidebar(cx))
