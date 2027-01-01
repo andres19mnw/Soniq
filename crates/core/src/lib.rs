@@ -12,6 +12,7 @@ pub mod error;
 pub mod fs_time;
 pub mod matcher;
 pub mod models;
+pub mod playlist_review;
 pub mod text;
 pub mod util;
 
@@ -30,6 +31,11 @@ pub use matcher::{
     WEIGHT_TITLE,
 };
 pub use models::{FileInfo, LyricsStatus, MatchCandidate, Provider, SyncRunStatus, TrackStatus};
+pub use playlist_review::{
+    classify_track, exceeds_threshold, reconcile_playlist, summarize_tracks, M3uEntryInput,
+    ManifestTrackInput, PlaylistCounters, ReconciledEntry, RemoteTrackInput, ReviewState,
+    TrackClassification, TrackReviewInput, TrackState,
+};
 pub use text::{
     normalize_track_title, round_confidence, round_decimal, string_similarity, token_sort,
     token_sort_ratio,

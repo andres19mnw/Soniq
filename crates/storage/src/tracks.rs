@@ -8,6 +8,7 @@ use soniq_core::{LyricsStatus, TrackStatus};
 
 const COLUMNS: &str = "video_id, yt_url, title, artist, album, duration_ms, local_path, \
                        file_size, file_mtime_ns, status, metadata_score, lyrics_status, \
+                       lyrics_provider, metadata_provider, cover_width, cover_height, \
                        last_seen_yt_at, last_error, updated_at";
 
 fn from_row(row: &Row<'_>) -> rusqlite::Result<TrackRecord> {
@@ -30,6 +31,10 @@ fn from_row(row: &Row<'_>) -> rusqlite::Result<TrackRecord> {
         lyrics_status: lyrics_status
             .parse::<LyricsStatus>()
             .map_err(|_| invalid_value("lyrics_status", &lyrics_status))?,
+        lyrics_provider: row.get("lyrics_provider")?,
+        metadata_provider: row.get("metadata_provider")?,
+        cover_width: row.get("cover_width")?,
+        cover_height: row.get("cover_height")?,
         last_seen_yt_at: row.get("last_seen_yt_at")?,
         last_error: row.get("last_error")?,
         updated_at: row.get("updated_at")?,
@@ -42,8 +47,9 @@ impl Database {
         self.connection().execute(
             "INSERT INTO tracks (video_id, yt_url, title, artist, album, duration_ms, \
                                  local_path, file_size, file_mtime_ns, status, metadata_score, \
-                                 lyrics_status, last_seen_yt_at, last_error, updated_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15) \
+                                 lyrics_status, lyrics_provider, metadata_provider, \
+                                 cover_width, cover_height, last_seen_yt_at, last_error, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19) \
              ON CONFLICT(video_id) DO UPDATE SET \
                  yt_url = excluded.yt_url, \
                  title = excluded.title, \
@@ -56,6 +62,10 @@ impl Database {
                  status = excluded.status, \
                  metadata_score = excluded.metadata_score, \
                  lyrics_status = excluded.lyrics_status, \
+                 lyrics_provider = excluded.lyrics_provider, \
+                 metadata_provider = excluded.metadata_provider, \
+                 cover_width = excluded.cover_width, \
+                 cover_height = excluded.cover_height, \
                  last_seen_yt_at = excluded.last_seen_yt_at, \
                  last_error = excluded.last_error, \
                  updated_at = excluded.updated_at",
@@ -72,6 +82,10 @@ impl Database {
                 track.status.as_str(),
                 track.metadata_score,
                 track.lyrics_status.as_str(),
+                track.lyrics_provider,
+                track.metadata_provider,
+                track.cover_width,
+                track.cover_height,
                 track.last_seen_yt_at,
                 track.last_error,
                 track.updated_at,

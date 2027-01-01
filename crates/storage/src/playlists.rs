@@ -8,7 +8,7 @@ use crate::models::{PlaylistRecord, RecentPlaylist, Snapshot, SnapshotEntry, Sna
 use crate::{Database, Result};
 
 const PLAYLIST_COLUMNS: &str =
-    "id, source_key, title, m3u_path, linked_folder, approved_snapshot, updated_at";
+    "id, source_key, title, m3u_path, linked_folder, youtube_url, approved_snapshot, updated_at";
 
 fn playlist_from_row(row: &Row<'_>) -> rusqlite::Result<PlaylistRecord> {
     Ok(PlaylistRecord {
@@ -17,6 +17,7 @@ fn playlist_from_row(row: &Row<'_>) -> rusqlite::Result<PlaylistRecord> {
         title: row.get("title")?,
         m3u_path: row.get("m3u_path")?,
         linked_folder: row.get("linked_folder")?,
+        youtube_url: row.get("youtube_url")?,
         approved_snapshot: row.get("approved_snapshot")?,
         updated_at: row.get("updated_at")?,
     })

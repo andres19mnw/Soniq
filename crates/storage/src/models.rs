@@ -1,6 +1,6 @@
 //! Modelos persistidos en SQLite.
 
-use soniq_core::{LyricsStatus, SyncRunStatus, TrackStatus};
+use soniq_core::{LyricsStatus, ReviewState, SyncRunStatus, TrackStatus};
 use std::env;
 use std::path::PathBuf;
 
@@ -19,6 +19,10 @@ pub struct TrackRecord {
     pub status: TrackStatus,
     pub metadata_score: Option<f64>,
     pub lyrics_status: LyricsStatus,
+    pub lyrics_provider: Option<String>,
+    pub metadata_provider: Option<String>,
+    pub cover_width: Option<i64>,
+    pub cover_height: Option<i64>,
     pub last_seen_yt_at: Option<i64>,
     pub last_error: Option<String>,
     pub updated_at: i64,
@@ -40,6 +44,10 @@ impl TrackRecord {
             status: TrackStatus::Pending,
             metadata_score: None,
             lyrics_status: LyricsStatus::None,
+            lyrics_provider: None,
+            metadata_provider: None,
+            cover_width: None,
+            cover_height: None,
             last_seen_yt_at: None,
             last_error: None,
             updated_at: 0,
@@ -55,8 +63,22 @@ pub struct PlaylistRecord {
     pub title: String,
     pub m3u_path: String,
     pub linked_folder: Option<String>,
+    pub youtube_url: Option<String>,
     pub approved_snapshot: Option<i64>,
     pub updated_at: i64,
+}
+
+/// Fila de membresía `playlist_tracks` con estado de revisión y `.m3u`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlaylistTrackRecord {
+    pub playlist_id: i64,
+    pub video_id: String,
+    pub yt_position: Option<i64>,
+    pub in_yt_current: bool,
+    pub in_m3u: bool,
+    pub m3u_position: Option<i64>,
+    pub review_state: ReviewState,
+    pub approved_at: Option<i64>,
 }
 
 /// Fila de la tabla `playlist_snapshots`.

@@ -2421,6 +2421,10 @@ fn apply_candidate_to_track(
         } else {
             LyricsStatus::None
         },
+        lyrics_provider: None,
+        metadata_provider: None,
+        cover_width: None,
+        cover_height: None,
         last_seen_yt_at: Some(updated_at),
         last_error: None,
         updated_at,
@@ -2729,6 +2733,10 @@ fn adopt_existing_download(
             status: TrackStatus::Pending,
             metadata_score: None,
             lyrics_status: LyricsStatus::None,
+            lyrics_provider: None,
+            metadata_provider: None,
+            cover_width: None,
+            cover_height: None,
             last_seen_yt_at: None,
             last_error: None,
             updated_at,
@@ -2807,6 +2815,10 @@ fn write_track_with_pipeline(
         } else {
             LyricsStatus::None
         },
+        lyrics_provider: None,
+        metadata_provider: None,
+        cover_width: None,
+        cover_height: None,
         last_seen_yt_at: Some(updated_at),
         last_error: None,
         updated_at,
@@ -2887,6 +2899,10 @@ fn adopt_local_entry(
         status: TrackStatus::Pending, // needs_review; el diff conserva el archivo
         metadata_score: None,
         lyrics_status: LyricsStatus::None,
+        lyrics_provider: None,
+        metadata_provider: None,
+        cover_width: None,
+        cover_height: None,
         last_seen_yt_at: Some(updated_at),
         last_error: None,
         updated_at,
@@ -2924,6 +2940,10 @@ fn record_failed_track(
         status: TrackStatus::Failed,
         metadata_score: None,
         lyrics_status: LyricsStatus::None,
+        lyrics_provider: None,
+        metadata_provider: None,
+        cover_width: None,
+        cover_height: None,
         last_seen_yt_at: Some(updated_at),
         last_error: Some(error.to_string()),
         updated_at,
@@ -2959,6 +2979,10 @@ fn record_pending_track(
         status: TrackStatus::Pending, // needs_review
         metadata_score: Some(confidence),
         lyrics_status: LyricsStatus::None,
+        lyrics_provider: None,
+        metadata_provider: None,
+        cover_width: None,
+        cover_height: None,
         last_seen_yt_at: Some(updated_at),
         last_error: None,
         updated_at,
@@ -4591,6 +4615,7 @@ mod tests {
             title: "Lista".into(),
             m3u_path: "lista.m3u".into(),
             linked_folder: None,
+            youtube_url: None,
             approved_snapshot: Some(7),
             updated_at: 0,
         };

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use soniq_core::{LyricsStatus, SyncRunStatus, TrackStatus};
 use soniq_storage::{
     import_legacy_state, normalize_path_key, Database, MetadataCacheEntry, RecentPlaylist,
-    SnapshotEntry, TrackRecord,
+    ReviewState, SnapshotEntry, TrackRecord, SCHEMA_VERSION,
 };
 
 fn fixtures_dir() -> PathBuf {
@@ -315,6 +315,172 @@ fn importer_ignores_missing_files_without_failing() {
     assert_eq!(report.playlists_imported, 0);
     assert!(report.warnings.iter().any(|warning| warning.contains("config.json")));
     assert!(report.warnings.iter().any(|warning| warning.contains("metadata_cache.json")));
+}
+
+#[test]
+fn migration_v4_adds_columns_and_is_idempotent_on_legacy_database() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("legacy.db");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(soniq_storage::INIT_SQL).unwrap();
+        conn.execute(
+            "INSERT INTO playlists (source_key, title, m3u_path, linked_folder, updated_at) \
+             VALUES ('k', 'Lista', 'a.m3u', NULL, 1)",
+            [],
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", 3).unwrap();
+    }
+
+    let database = Database::open(&path).unwrap();
+    assert_eq!(database.schema_version().unwrap(), SCHEMA_VERSION);
+    for (table, column) in [
+        ("playlists", "youtube_url"),
+        ("playlist_tracks", "in_m3u"),
+        ("playlist_tracks", "m3u_position"),
+        ("playlist_tracks", "review_state"),
+        ("playlist_tracks", "approved_at"),
+        ("tracks", "cover_width"),
+        ("tracks", "cover_height"),
+        ("tracks", "lyrics_provider"),
+        ("tracks", "metadata_provider"),
+    ] {
+        assert!(
+            database.has_column(table, column).unwrap(),
+            "falta {table}.{column}"
+        );
+    }
+
+    // La playlist previa sobrevive con los valores por defecto.
+    let playlists = database.list_playlists().unwrap();
+    assert_eq!(playlists.len(), 1);
+    assert_eq!(playlists[0].title, "Lista");
+    assert_eq!(playlists[0].youtube_url, None);
+
+    // Reaplicar la migración no falla ni pierde datos.
+    database.migrate().unwrap();
+    assert_eq!(database.list_playlists().unwrap().len(), 1);
+    assert_eq!(database.schema_version().unwrap(), SCHEMA_VERSION);
+}
+
+#[test]
+fn playlist_configuration_review_state_and_m3u_membership_roundtrip() {
+    let database = Database::open_in_memory().unwrap();
+    let playlist_id = database
+        .upsert_playlist(
+            &normalize_path_key(r"C:\Music\lista.m3u"),
+            "Lista",
+            "C:/Music/lista.m3u",
+            Some("C:/Music/Carpeta"),
+            1_000,
+        )
+        .unwrap();
+    let configured = database
+        .update_playlist_configuration(
+            playlist_id,
+            "Lista editada",
+            Some("https://www.youtube.com/playlist?list=PL123"),
+            Some("D:/Otra"),
+            "D:/Otra/lista.m3u",
+            2_000,
+        )
+        .unwrap();
+    assert!(configured);
+    let playlist = database.get_playlist(playlist_id).unwrap().unwrap();
+    assert_eq!(playlist.title, "Lista editada");
+    assert_eq!(
+        playlist.youtube_url.as_deref(),
+        Some("https://www.youtube.com/playlist?list=PL123")
+    );
+    assert_eq!(playlist.linked_folder.as_deref(), Some("D:/Otra"));
+    assert_eq!(playlist.m3u_path, "D:/Otra/lista.m3u");
+
+    // Limpiar URL y carpeta con None.
+    assert!(database
+        .update_playlist_configuration(playlist_id, "Solo local", None, None, "D:/Otra/lista.m3u", 3_000)
+        .unwrap());
+    let playlist = database.get_playlist(playlist_id).unwrap().unwrap();
+    assert_eq!(playlist.youtube_url, None);
+    assert_eq!(playlist.linked_folder, None);
+
+    database
+        .upsert_track(&TrackRecord::pending("vid1", "Tema"))
+        .unwrap();
+    database
+        .upsert_playlist_track(playlist_id, "vid1", Some(0), true)
+        .unwrap();
+
+    let member = database
+        .get_playlist_member(playlist_id, "vid1")
+        .unwrap()
+        .expect("membresía");
+    assert!(!member.in_m3u);
+    assert_eq!(member.m3u_position, None);
+    assert_eq!(member.review_state, ReviewState::Auto);
+    assert_eq!(member.approved_at, None);
+
+    assert!(database
+        .set_playlist_member_m3u(playlist_id, "vid1", true, Some(3))
+        .unwrap());
+    assert!(database
+        .set_playlist_member_review_state(playlist_id, "vid1", ReviewState::PendingReview, None)
+        .unwrap());
+    let member = database
+        .get_playlist_member(playlist_id, "vid1")
+        .unwrap()
+        .unwrap();
+    assert!(member.in_m3u);
+    assert_eq!(member.m3u_position, Some(3));
+    assert_eq!(member.review_state, ReviewState::PendingReview);
+
+    // Aprobar marca la pista pero NO crea snapshot ni bloquea orden.
+    assert!(database
+        .approve_playlist_member(playlist_id, "vid1", 4_000)
+        .unwrap());
+    let member = database
+        .get_playlist_member(playlist_id, "vid1")
+        .unwrap()
+        .unwrap();
+    assert_eq!(member.review_state, ReviewState::Approved);
+    assert_eq!(member.approved_at, Some(4_000));
+    assert!(database.latest_snapshot(playlist_id).unwrap().is_none());
+    assert_eq!(
+        database.get_playlist(playlist_id).unwrap().unwrap().approved_snapshot,
+        None
+    );
+
+    // Guardar artefactos: None conserva lo previo.
+    assert!(database
+        .save_track_artifacts("vid1", Some(1200), Some(1200), Some("betterlyrics"), Some("apple"))
+        .unwrap());
+    assert!(database
+        .save_track_artifacts("vid1", None, None, None, Some("deezer"))
+        .unwrap());
+    let track = database.get_track("vid1").unwrap().unwrap();
+    assert_eq!(track.cover_width, Some(1200));
+    assert_eq!(track.cover_height, Some(1200));
+    assert_eq!(track.lyrics_provider.as_deref(), Some("betterlyrics"));
+    assert_eq!(track.metadata_provider.as_deref(), Some("deezer"));
+    assert!(!database
+        .save_track_artifacts("no_existe", Some(1), Some(1), None, None)
+        .unwrap());
+}
+
+#[test]
+fn review_threshold_comes_from_configuration() {
+    let mut database = Database::open_in_memory().unwrap();
+    // La configuración por defecto es la heredada (80), pero es un dato de
+    // configuración, no una constante de la lógica de revisión.
+    assert_eq!(
+        database.review_threshold_pct().unwrap(),
+        soniq_storage::DEFAULT_MATCH_THRESHOLD as f64
+    );
+
+    let mut settings = soniq_storage::load_metadata_settings(&database).unwrap();
+    settings.auto_write_threshold = 65;
+    soniq_storage::save_metadata_settings(&mut database, &settings).unwrap();
+    assert_eq!(database.review_threshold_pct().unwrap(), 65.0);
 }
 
 #[test]

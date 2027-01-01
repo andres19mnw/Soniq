@@ -17,6 +17,7 @@ mod importer;
 mod models;
 mod paths;
 mod playlists;
+mod review;
 mod runs;
 mod settings;
 mod tracks;
@@ -30,9 +31,10 @@ pub use downloads::MAX_DOWNLOAD_HISTORY;
 pub use importer::{import_legacy_state, ImportReport};
 pub use models::{
     AppHistoryEntry, AppSettingsDto, DownloadHistoryEntry, DownloadHistoryStatus,
-    MetadataCacheEntry, PlaylistRecord, RecentPlaylist, Snapshot, SnapshotEntry, SnapshotRecord,
-    SyncRunRecord, TrackRecord,
+    MetadataCacheEntry, PlaylistRecord, PlaylistTrackRecord, RecentPlaylist, Snapshot,
+    SnapshotEntry, SnapshotRecord, SyncRunRecord, TrackRecord,
 };
+pub use soniq_core::ReviewState;
 pub use paths::{normalize_path_display, normalize_path_key, title_from_path};
 pub use settings::{
     get_setting, load_app_settings, load_download_settings, load_metadata_settings,
@@ -43,10 +45,10 @@ pub use settings::{
     KEY_SPOTIFY_VENV, KEY_YT_DLP,
 };
 
-/// Versión del esquema aplicada por las migraciones iniciales.
-pub const SCHEMA_VERSION: i64 = 3;
+/// Versión del esquema aplicada por las migraciones.
+pub const SCHEMA_VERSION: i64 = 4;
 
-/// SQL de las migraciones iniciales, embebido en el binario.
+/// SQL de las migraciones base (001–003), embebido en el binario.
 pub const INIT_SQL: &str = concat!(
     include_str!("../migrations/001_init.sql"),
     "\n",
@@ -54,6 +56,26 @@ pub const INIT_SQL: &str = concat!(
     "\n",
     include_str!("../migrations/003_downloads.sql"),
 );
+
+/// SQL de índices de la migración 004 (Etapa 9 rediseñada).
+pub const STAGE9_SQL: &str = include_str!("../migrations/004_stage9_redesign.sql");
+
+/// Columnas añadidas por la migración 004: (tabla, columna, definición).
+const STAGE9_COLUMNS: &[(&str, &str, &str)] = &[
+    ("playlists", "youtube_url", "TEXT"),
+    ("playlist_tracks", "in_m3u", "INTEGER NOT NULL DEFAULT 0"),
+    ("playlist_tracks", "m3u_position", "INTEGER"),
+    (
+        "playlist_tracks",
+        "review_state",
+        "TEXT NOT NULL DEFAULT 'auto'",
+    ),
+    ("playlist_tracks", "approved_at", "INTEGER"),
+    ("tracks", "cover_width", "INTEGER"),
+    ("tracks", "cover_height", "INTEGER"),
+    ("tracks", "lyrics_provider", "TEXT"),
+    ("tracks", "metadata_provider", "TEXT"),
+];
 
 /// Error del crate `soniq-storage`.
 #[derive(Debug, thiserror::Error)]
@@ -128,18 +150,50 @@ impl Database {
         Ok(database)
     }
 
-    /// Aplica la migración inicial si aún no se ha ejecutado.
+    /// Aplica las migraciones pendientes de forma idempotente.
     pub fn migrate(&self) -> Result<()> {
         let version: i64 = self
             .conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))?;
         if version < SCHEMA_VERSION {
-            // El script no abre transacción explícita porque incluye PRAGMAs.
-            self.conn.execute_batch(INIT_SQL)?;
+            if version < 3 {
+                // El script no abre transacción explícita porque incluye PRAGMAs.
+                self.conn.execute_batch(INIT_SQL)?;
+            }
+            if version < 4 {
+                self.apply_stage9_migration()?;
+            }
             self.conn
                 .pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         Ok(())
+    }
+
+    fn apply_stage9_migration(&self) -> Result<()> {
+        for &(table, column, definition) in STAGE9_COLUMNS {
+            if !self.has_column(table, column)? {
+                // `table`, `column` y `definition` son constantes del binario.
+                let sql = format!("ALTER TABLE {table} ADD COLUMN {column} {definition}");
+                self.conn.execute_batch(&sql)?;
+            }
+        }
+        self.conn.execute_batch(STAGE9_SQL)?;
+        Ok(())
+    }
+
+    /// `true` si la tabla indicada tiene la columna pedida.
+    pub fn has_column(&self, table: &str, column: &str) -> Result<bool> {
+        let mut statement = self
+            .conn
+            .prepare(&format!("PRAGMA table_info({table})"))?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let name: String = row.get("name")?;
+            if name == column {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Acceso de solo lectura a la conexión subyacente.
